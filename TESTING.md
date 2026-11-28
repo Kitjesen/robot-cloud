@@ -1,6 +1,22 @@
 # 接入测试
 
-更新：2026-11-17。本页汇总实际验证和可复现入口；每节按其当次源码、部署与硬件范围解释。当前功能状态及产品顺序见 [PROGRESS.md](PROGRESS.md)，本轮真实机器狗交付记录见 [docs/DELIVERY_STATUS_20261113.md](docs/DELIVERY_STATUS_20261113.md)。视频四项验收的单独矩阵见 [docs/VIDEO_ACCEPTANCE_20261115.md](docs/VIDEO_ACCEPTANCE_20261115.md)。
+更新：2026-11-29。本页汇总实际验证和可复现入口；每节按其当次源码、部署与硬件范围解释。当前功能状态及产品顺序见 [PROGRESS.md](PROGRESS.md)，本轮真实机器狗交付记录见 [docs/DELIVERY_STATUS_20261113.md](docs/DELIVERY_STATUS_20261113.md)。视频四项验收的单独矩阵见 [docs/VIDEO_ACCEPTANCE_20261115.md](docs/VIDEO_ACCEPTANCE_20261115.md)。
+
+## 2026-11-29 Rust 工具链与 MSRV 验证
+
+本轮把 workspace 默认 `rust-version` 由 `1.88` 对齐为 `1.94`（`robot`、`tools/lab` 早已各自覆盖为 `1.94`），并新增 `rust-toolchain.toml` 固定工具链，消除「清单写 1.88、文档写 1.94、实际 CI 用 1.94」的三方不一致。
+
+| 检查 | 本轮结果与范围 |
+| --- | --- |
+| 依赖侧 MSRV 扫描 | `Cargo.lock` 248 个包中无任何依赖要求高于 `1.94`；最高为 `uuid 1.29.0`（`1.89`），其余含 `wasip2 1.87`、`wit-bindgen/hashbrown 1.85` |
+| `cargo test --workspace --locked --offline`（Rust **1.94.0**） | 173 passed / 0 failed / 1 ignored，与 1.100.1 结果逐包一致 |
+| `cargo fmt --all -- --check`（Rust 1.94.0） | 退出 0 |
+| `cargo clippy --workspace --all-targets -- -D warnings`（Rust 1.94.0） | 退出 0，零告警 |
+| `cargo clippy ... -- -D warnings`（Rust 1.100.1，对照） | 2 项 `clippy::result_large_err`（`cloud/media/src/lib.rs:71`、`:138`），命令失败 |
+
+对照结论：这两条 `result_large_err` 由较新 clippy 收紧触发，不是源码缺陷；固定工具链后本页承诺的质量门（`fmt` + `clippy -D warnings`）重新成立。
+
+范围说明：以上均为 Windows 11 + `x86_64-pc-windows-gnu` + GCC 15.2.0(MinGW-w64 UCRT) + protoc 29.3 的本地构建验证，**不涉及 Linux 目标、真机与线上部署**；POSIX 专属用例在 Windows 上按既有规则跳过。
 
 ## 2026-11-17 GPS 接口与上传验证
 
