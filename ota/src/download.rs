@@ -136,6 +136,47 @@ pub fn copy_verified(source: &Path, destination: &Path, size: u64, hash: &str) -
     Ok(())
 }
 
+/// Returns true if a download error indicates an expired/forbidden presigned URL (`403` / `410`
+/// or local `artifact_url_expired` pre-check).
+pub fn is_url_expiry_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
+            && let Some(status) = req_err.status()
+            && matches!(
+                status,
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::GONE
+            )
+        {
+            return true;
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("artifact_url_expired") || msg.contains("manifest_expired")
+}
+
+/// Returns true if a download error is transient and eligible for bounded retry.
+pub fn is_retryable_download_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if let Some(status) = req_err.status() {
+                return status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status.is_server_error();
+            }
+            // Connection reset, timeout, body/decode transport glitch.
+            return req_err.is_timeout()
+                || req_err.is_connect()
+                || req_err.is_body()
+                || req_err.is_request();
+        }
+        if cause.downcast_ref::<std::io::Error>().is_some() {
+            return true;
+        }
+    }
+    let msg = format!("{err:#}");
+    msg.contains("download_incomplete") || msg.contains("partial_length_mismatch")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

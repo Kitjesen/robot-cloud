@@ -598,7 +598,7 @@ fn validate_sha256_hex(hash: &str, code: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_artifact_url(raw: &str, allow_http_loopback: bool) -> Result<()> {
+pub(crate) fn validate_artifact_url(raw: &str, allow_http_loopback: bool) -> Result<()> {
     let url = url::Url::parse(raw).context("artifact_url_invalid")?;
     ensure!(
         url.scheme() == "https"

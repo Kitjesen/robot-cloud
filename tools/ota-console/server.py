@@ -55,6 +55,16 @@ MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 65536
 ANDROID_CHANNELS = ("prod", "qa", "beta")
+ALLOWED_REMOTE_COMMAND_KINDS = frozenset(
+    {
+        "collect_logs",
+        "ops_tunnel_ensure",
+        "restart_service",
+        "status_refresh",
+        "rollback_firmware",
+        "clear_recovery",
+    }
+)
 
 CONFIG_KEYS = (
     "DOSO_OTA_CLOUD_URL",
@@ -487,14 +497,14 @@ class JobTracker:
             return [dict(j) for j in self._jobs]
 
 
-def raw_http_json(
+def raw_http_json_with_headers(
     base_url: str,
     method: str,
     path: str,
     token: str | None = None,
     body: dict[str, Any] | None = None,
     timeout_s: int = 20,
-) -> tuple[int, Any]:
+) -> tuple[int, Any, dict[str, str]]:
     url = base_url.rstrip("/") + path
     headers = {"Accept": "application/json"}
     data: bytes | None = None
@@ -508,18 +518,45 @@ def raw_http_json(
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read()
             parsed = json.loads(raw.decode("utf-8")) if raw else None
-            return resp.status, parsed
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, parsed, resp_hdrs
     except urllib.error.HTTPError as err:
         raw = err.read()
         try:
             parsed = json.loads(raw.decode("utf-8")) if raw else {"error": f"http_{err.code}"}
         except ValueError:
             parsed = {"error": raw.decode("utf-8", errors="replace") or f"http_{err.code}"}
-        return err.code, parsed
+        resp_hdrs = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+        return err.code, parsed, resp_hdrs
     except urllib.error.URLError as err:
         raise ops.OpsError(f"无法连接云端服务: {err.reason}") from err
     except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as err:
         raise ops.OpsError(f"云端请求超时或中断: {err}") from err
+
+
+def raw_http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    token: str | None = None,
+    body: dict[str, Any] | None = None,
+    timeout_s: int = 20,
+) -> tuple[int, Any]:
+    st, parsed, _ = raw_http_json_with_headers(
+        base_url, method, path, token=token, body=body, timeout_s=timeout_s
+    )
+    return st, parsed
+
+
+def _parse_bool_header(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    s = str(val or "").strip().lower()
+    if s in ("1", "true", "yes"):
+        return True
+    if s in ("0", "false", "no"):
+        return False
+    return None
 
 
 def detect_local_artifacts() -> dict[str, list[dict[str, Any]]]:
@@ -826,6 +863,7 @@ class ConsoleContext:
             "cloudReachable": False,
             "cloudService": None,
             "cloudVersion": None,
+            "rolloutAutoDispatch": None,
             "tokenConfigured": bool(token),
             "ossConfigured": bool(cfg["DOSO_OSS_ACCESS_KEY_ID"] and cfg["DOSO_OSS_ACCESS_KEY_SECRET"]),
             "authOk": False,
@@ -838,6 +876,8 @@ class ConsoleContext:
                 res["cloudReachable"] = True
                 res["cloudService"] = body.get("service")
                 res["cloudVersion"] = body.get("version")
+                if "rolloutAutoDispatch" in body:
+                    res["rolloutAutoDispatch"] = bool(body["rolloutAutoDispatch"])
             else:
                 res["error"] = f"健康检查异常 (HTTP {st})"
                 return res
@@ -921,6 +961,7 @@ class ConsoleContext:
             "cloudReachable": False,
             "authOk": False,
             "releasesApiReady": False,
+            "rolloutAutoDispatch": None,
             "swasPending": False,
             "androidPending": False,
             "devices": [],
@@ -948,6 +989,21 @@ class ConsoleContext:
                 return st, body, None
             except ops.OpsError as exc:
                 return None, None, str(exc)
+
+        def _safe_get_hdrs(
+            path: str, use_token: bool = False, timeout_s: int = 12
+        ) -> tuple[int | None, Any, dict[str, str], str | None]:
+            try:
+                st, body, hdrs = raw_http_json_with_headers(
+                    base_url,
+                    "GET",
+                    path,
+                    token=token if use_token else None,
+                    timeout_s=timeout_s,
+                )
+                return st, body, hdrs, None
+            except ops.OpsError as exc:
+                return None, None, {}, str(exc)
 
         cached_android: dict[str, Any] | None = None
         if not force:
@@ -986,7 +1042,7 @@ class ConsoleContext:
             f_dev = pool.submit(_safe_get, "/v1/devices/status", True, http_timeout) if token else None
             f_reg = pool.submit(_safe_get, "/v1/devices", True, http_timeout) if token else None
             f_rel = pool.submit(_safe_get, "/v1/releases", True, http_timeout) if token else None
-            f_ro = pool.submit(_safe_get, "/v1/rollouts", True, http_timeout) if token else None
+            f_ro = pool.submit(_safe_get_hdrs, "/v1/rollouts", True, http_timeout) if token else None
             f_jobs_all = pool.submit(_safe_get, "/v1/jobs?limit=100", True, http_timeout) if token else None
             f_swas = (
                 pool.submit(self._get_swas_snapshot_cached, cfg, force and not light)
@@ -1007,8 +1063,10 @@ class ConsoleContext:
                 if token and tracked.get("deviceId") and tracked.get("jobId")
             ]
 
-            st_h, _, err_h = f_health.result()
+            st_h, body_h, err_h = f_health.result()
             out["cloudReachable"] = st_h == 200
+            if st_h == 200 and isinstance(body_h, dict) and "rolloutAutoDispatch" in body_h:
+                out["rolloutAutoDispatch"] = bool(body_h["rolloutAutoDispatch"])
             if err_h:
                 out["warnings"].append(err_h)
                 swas_snap = swas_fast_snap if fast else (f_swas.result() if f_swas is not None else None)
@@ -1078,9 +1136,18 @@ class ConsoleContext:
             else:
                 out["warnings"].append(f"读取版本库失败 (HTTP {st_r})")
 
-            st_ro, body_ro, _ = f_ro.result()  # type: ignore[union-attr]
-            if st_ro == 200 and isinstance(body_ro, list):
-                out["rollouts"] = body_ro
+            st_ro, body_ro, hdrs_ro, _ = f_ro.result()  # type: ignore[union-attr]
+            if st_ro == 200:
+                if isinstance(body_ro, list):
+                    out["rollouts"] = body_ro
+                elif isinstance(body_ro, dict):
+                    if isinstance(body_ro.get("rollouts"), list):
+                        out["rollouts"] = body_ro["rollouts"]
+                    if "rolloutAutoDispatch" in body_ro:
+                        out["rolloutAutoDispatch"] = bool(body_ro["rolloutAutoDispatch"])
+                hdr_flag = _parse_bool_header(hdrs_ro.get("x-rollout-auto-dispatch"))
+                if hdr_flag is not None and out["rolloutAutoDispatch"] is None:
+                    out["rolloutAutoDispatch"] = hdr_flag
 
             cloud_jobs: list[dict[str, Any]] = []
             if f_jobs_all is not None:
@@ -1132,6 +1199,95 @@ class ConsoleContext:
             with self._cache_lock:
                 self._overview_cache = (time.monotonic(), dict(out))
         return out
+
+    def get_preflight_summary(self, device_ids: list[str]) -> dict[str, Any]:
+        """Compute live preflight safety summary for target devices using enriched heartbeat + cloud jobs."""
+        cfg = self.config_store.effective()
+        token = self._require_token(cfg)
+        base_url = cfg["DOSO_OTA_CLOUD_URL"]
+        clean_ids = [ops.validate_device_id(str(d).strip()) for d in device_ids if str(d).strip()]
+        if not clean_ids:
+            raise fleet_ops.FleetOpsError("请至少选择 1 台机器狗")
+
+        def _fetch(path: str) -> tuple[int | None, Any, str | None]:
+            try:
+                st, body = raw_http_json(base_url, "GET", path, token=token, timeout_s=8)
+                return st, body, None
+            except Exception as exc:
+                return None, None, str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_st = pool.submit(_fetch, "/v1/devices/status")
+            f_jb = pool.submit(_fetch, "/v1/jobs?limit=100")
+            st_code, statuses, st_err = f_st.result()
+            jb_code, jobs, jb_err = f_jb.result()
+
+        if st_err or st_code != 200 or not isinstance(statuses, list):
+            detail = st_err or f"HTTP {st_code}"
+            raise fleet_ops.FleetOpsError(f"无法读取设备安全状态 ({detail})")
+        if jb_err or (jb_code not in (200, 404)):
+            detail = jb_err or f"HTTP {jb_code}"
+            raise fleet_ops.FleetOpsError(f"无法读取升级任务状态 ({detail})")
+        if jb_code != 200 or not isinstance(jobs, list):
+            jobs = []
+
+        st_by_id = {
+            str(s["deviceId"]): s for s in (statuses if isinstance(statuses, list) else []) if isinstance(s, dict) and s.get("deviceId")
+        }
+        jobs_by_id: dict[str, list[dict[str, Any]]] = {}
+        for j in (jobs if isinstance(jobs, list) else []):
+            if isinstance(j, dict) and j.get("deviceId"):
+                jobs_by_id.setdefault(str(j["deviceId"]), []).append(j)
+        for dev_jobs in jobs_by_id.values():
+            dev_jobs.sort(
+                key=lambda x: max(int(x.get("updatedAtMs") or 0), int(x.get("createdAtMs") or 0)),
+                reverse=True,
+            )
+
+        items: list[dict[str, Any]] = []
+        blocked_count = 0
+        warn_count = 0
+        ready_count = 0
+        for did in clean_ids:
+            st = st_by_id.get(did)
+            dev_jobs = jobs_by_id.get(did, [])
+            latest_job = dev_jobs[0] if dev_jobs else None
+            active_job = next((j for j in dev_jobs if str(j.get("phase") or "") in fleet_ops.ACTIVE_JOB_PHASES), None)
+            ota_age = (st or {}).get("lastSeenAgeMs")
+            ota_online = isinstance(ota_age, (int, float)) and ota_age <= 120_000
+            pf = fleet_ops.evaluate_device_preflight(
+                {
+                    "deviceId": did,
+                    "otaOnline": ota_online,
+                    "otaStatus": st,
+                    "safety": (st or {}).get("safety") if isinstance((st or {}).get("safety"), dict) else None,
+                    "localJob": (st or {}).get("localJob") if isinstance((st or {}).get("localJob"), dict) else None,
+                    "latestJob": latest_job,
+                    "activeJob": active_job,
+                }
+            )
+            if pf["status"] == "blocked":
+                blocked_count += 1
+            elif pf["status"] == "warn":
+                warn_count += 1
+            else:
+                ready_count += 1
+            items.append(
+                {
+                    "deviceId": did,
+                    "firmwareVersion": (st or {}).get("firmwareVersion"),
+                    "agentVersion": (st or {}).get("agentVersion"),
+                    "agentGitSha": (st or {}).get("agentGitSha"),
+                    "preflight": pf,
+                }
+            )
+        return {
+            "devices": items,
+            "blockedCount": blocked_count,
+            "warnCount": warn_count,
+            "readyCount": ready_count,
+            "unsafeCount": blocked_count,
+        }
 
     def publish_robot_release(self, payload: dict[str, Any]) -> dict[str, Any]:
         cfg = self.config_store.effective()
@@ -1496,28 +1652,41 @@ class ConsoleContext:
             "verifiedLatest": verified,
         }
 
+    @staticmethod
+    def _extract_oss_key_from_url(raw_url: Any) -> str:
+        url_str = str(raw_url or "").strip()
+        if not url_str:
+            return ""
+        parsed = urllib.parse.urlparse(url_str)
+        host = (parsed.hostname or "").lower()
+        if not host or host == "placeholder.invalid":
+            return ""
+        return urllib.parse.unquote(parsed.path or "").lstrip("/")
+
     def _collect_oss_key_guards(
         self, cfg: dict[str, str], *, require_releases: bool = False
     ) -> tuple[dict[str, str], dict[str, str]]:
-        """Collect OSS object keys referenced by live releases so prod/stable artifacts stay protected."""
-        protected: dict[str, str] = {}
+        """Collect OSS object keys referenced by live releases so prod/stable/registered artifacts stay protected."""
+        protected: dict[str, str] = {"prefix:apps/android/prod/": "正式版 App"}
         referenced: dict[str, str] = {}
         base_url = cfg.get("DOSO_OTA_CLOUD_URL", "").strip()
         token = cfg.get("DOSO_RELEASE_API_TOKEN", "").strip()
         if require_releases and (not base_url or not token):
             raise ops.OpsError("请先配置云端地址与发布令牌后再清理闲置包")
         if not base_url:
+            protected["prefix:apps/android/"] = "App 存储保护"
             return protected, referenced
 
-        def _fetch(path: str, use_token: bool) -> Any:
+        def _fetch(path: str, use_token: bool) -> tuple[int | None, Any]:
             try:
                 st, body = raw_http_json(base_url, "GET", path, token=token if use_token else None, timeout_s=6)
-                return body if st == 200 else None
+                return st, body
             except Exception:
-                return None
+                return None, None
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             f_rel = pool.submit(_fetch, "/v1/releases", True) if token else None
+            f_app_all = pool.submit(_fetch, "/v1/apps/android/releases", True) if token else None
             f_app = {
                 ch: pool.submit(
                     _fetch,
@@ -1526,39 +1695,100 @@ class ConsoleContext:
                 )
                 for ch in ANDROID_CHANNELS
             }
-            rels = f_rel.result() if f_rel else None
-            if require_releases and not isinstance(rels, list):
+            st_rel, rels = f_rel.result() if f_rel else (None, None)
+            if require_releases and (st_rel != 200 or not isinstance(rels, list)):
                 raise ops.OpsError("无法读取云端版本列表，已取消清理以保护线上资源")
-            if isinstance(rels, list):
+            if st_rel == 200 and isinstance(rels, list):
                 for r in rels:
                     if not isinstance(r, dict):
                         continue
                     rid = str(r.get("releaseId") or "").strip()
                     ch = str(r.get("channel") or "").strip()
                     ver = str(r.get("version") or "").strip()
-                    if not rid or not ch:
-                        continue
-                    candidate_keys = [
-                        str(r.get("objectKey") or "").strip().lstrip("/"),
-                        f"firmware/{ch}/{rid}.tar.gz",
-                        f"rid:{rid}",
-                    ]
+                    ref_tag = f"固件 {ch} v{ver}" if (ch and ver) else (f"固件 {ch}" if ch else (f"固件 {rid}" if rid else "已登记固件"))
+                    prot_reason = "线上稳定版" if ch == "stable" else (f"已登记固件 ({ch})" if ch else "已登记固件")
+
+                    candidate_keys: list[str] = []
+                    direct_key = str(r.get("objectKey") or "").strip().lstrip("/")
+                    if direct_key:
+                        candidate_keys.append(direct_key)
+                    bundle_keys = r.get("bundleObjectKeys")
+                    if isinstance(bundle_keys, list):
+                        for bk in bundle_keys:
+                            clean_bk = str(bk or "").strip().lstrip("/")
+                            if clean_bk:
+                                candidate_keys.append(clean_bk)
+                    for url_field in ("artifactUrl", "downloadUrl"):
+                        fallback_key = self._extract_oss_key_from_url(r.get(url_field))
+                        if fallback_key:
+                            candidate_keys.append(fallback_key)
+                    bundle_items = r.get("bundleItems")
+                    if isinstance(bundle_items, list):
+                        for item in bundle_items:
+                            if not isinstance(item, dict):
+                                continue
+                            ik = str(item.get("objectKey") or "").strip().lstrip("/")
+                            if ik:
+                                candidate_keys.append(ik)
+                            for url_field in ("artifactUrl", "downloadUrl"):
+                                ifk = self._extract_oss_key_from_url(item.get(url_field))
+                                if ifk:
+                                    candidate_keys.append(ifk)
+                            item_rid = str(item.get("releaseId") or "").strip()
+                            if item_rid:
+                                candidate_keys.append(f"rid:{item_rid}")
+                    if rid and ch:
+                        candidate_keys.append(f"firmware/{ch}/{rid}.tar.gz")
+                    if rid:
+                        candidate_keys.append(f"rid:{rid}")
+
                     for key in candidate_keys:
                         if not key:
                             continue
-                        referenced[key] = f"固件 {ch} v{ver}" if ver else f"固件 {ch}"
-                        if ch == "stable":
-                            protected[key] = "线上稳定版"
+                        if ch == "stable" or key not in referenced:
+                            referenced[key] = ref_tag
+                        if ch == "stable" or key not in protected:
+                            protected[key] = prot_reason
+
+            st_app_all, body_app_all = f_app_all.result() if f_app_all else (None, None)
+            android_releases: list[Any] | None = None
+            if st_app_all == 200:
+                if isinstance(body_app_all, dict) and isinstance(body_app_all.get("releases"), list):
+                    android_releases = body_app_all["releases"]
+                elif isinstance(body_app_all, list):
+                    android_releases = body_app_all
+
+            if android_releases is None:
+                # Fail safe when /v1/apps/android/releases is unavailable (e.g., older SWAS or network error).
+                protected["prefix:apps/android/"] = "App 存储保护"
+            else:
+                for item in android_releases:
+                    if not isinstance(item, dict):
+                        continue
+                    ch = str(item.get("channel") or "").strip()
+                    ver_name = str(item.get("versionName") or "").strip()
+                    ver_code = item.get("versionCode")
+                    obj_key = str(item.get("objectKey") or "").strip().lstrip("/")
+                    if not obj_key:
+                        obj_key = self._extract_oss_key_from_url(item.get("downloadUrl"))
+                    if not obj_key:
+                        continue
+                    if ver_name and ver_code is not None:
+                        tag = f"App {ch} v{ver_name} ({ver_code})" if ch else f"App v{ver_name} ({ver_code})"
+                    elif ver_name:
+                        tag = f"App {ch} v{ver_name}" if ch else f"App v{ver_name}"
+                    else:
+                        tag = f"App {ch}" if ch else "已登记 App"
+                    referenced[obj_key] = tag
+                    protected[obj_key] = "线上正式版" if ch == "prod" else (f"已登记 App ({ch})" if ch else "已登记 App")
 
             for ch, fut in f_app.items():
-                app_rel = fut.result()
-                if not isinstance(app_rel, dict):
+                st_a, app_rel = fut.result()
+                if st_a != 200 or not isinstance(app_rel, dict):
                     continue
                 obj_key = str(app_rel.get("objectKey") or "").strip().lstrip("/")
-                if not obj_key and app_rel.get("downloadUrl"):
-                    obj_key = urllib.parse.unquote(
-                        urllib.parse.urlparse(str(app_rel["downloadUrl"])).path
-                    ).lstrip("/")
+                if not obj_key:
+                    obj_key = self._extract_oss_key_from_url(app_rel.get("downloadUrl"))
                 ver_name = str(app_rel.get("versionName") or "").strip()
                 ver_code = app_rel.get("versionCode")
                 if not obj_key:
@@ -1566,6 +1796,8 @@ class ConsoleContext:
                 referenced[obj_key] = f"App {ch} v{ver_name} ({ver_code})" if ver_name else f"App {ch}"
                 if ch == "prod":
                     protected[obj_key] = "线上正式版"
+                elif obj_key not in protected:
+                    protected[obj_key] = f"已登记 App ({ch})"
 
         return protected, referenced
 
@@ -2018,7 +2250,10 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     cfg = ctx.config_store.effective()
                     token = ctx._require_token(cfg)
                     dev_id = ops.validate_device_id(urllib.parse.unquote(m_dev_cmd.group(1)))
-                    cmd_payload: dict[str, Any] = {"kind": str(body.get("kind") or "").strip()}
+                    cmd_kind = str(body.get("kind") or "").strip()
+                    if not cmd_kind or cmd_kind not in ALLOWED_REMOTE_COMMAND_KINDS:
+                        raise ops.OpsError(f"不支持的远控指令: {cmd_kind or 'empty'}")
+                    cmd_payload: dict[str, Any] = {"kind": cmd_kind}
                     if body.get("unit"):
                         cmd_payload["unit"] = str(body["unit"]).strip()
                     if body.get("lines") is not None:
@@ -2034,6 +2269,7 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                         token,
                         body=cmd_payload,
                     )
+                    ctx.invalidate_overview_cache()
                     self._send_json(HTTPStatus.ACCEPTED if st_c == 202 else HTTPStatus.OK, created)
                     return
 
@@ -2117,6 +2353,12 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, {"ring": ring, "results": results})
                     return
 
+                if path == "/api/fleet/preflight":
+                    dev_ids = [str(d).strip() for d in (body.get("deviceIds") or []) if str(d).strip()]
+                    res = ctx.get_preflight_summary(dev_ids)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 if path == "/api/fleet/batch-push":
                     cfg = ctx.config_store.effective()
                     token = ctx._require_token(cfg)
@@ -2124,10 +2366,39 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     dev_ids = [str(d).strip() for d in (body.get("deviceIds") or []) if str(d).strip()]
                     if not dev_ids:
                         raise fleet_ops.FleetOpsError("请至少选择 1 台机器狗")
+                    skip_unsafe = bool(body.get("skipUnsafe", False))
+                    preflight_by_id: dict[str, dict[str, Any]] = {}
+                    unsafe_count = 0
+                    if skip_unsafe:
+                        pf_res = ctx.get_preflight_summary(dev_ids)
+                        unsafe_count = int(pf_res.get("unsafeCount") or 0)
+                        for item in pf_res.get("devices") or []:
+                            preflight_by_id[str(item["deviceId"])] = item["preflight"]
+                    else:
+                        try:
+                            pf_res = ctx.get_preflight_summary(dev_ids)
+                            unsafe_count = int(pf_res.get("unsafeCount") or 0)
+                            for item in pf_res.get("devices") or []:
+                                preflight_by_id[str(item["deviceId"])] = item["preflight"]
+                        except Exception:
+                            pass
                     ts_key = int(time.time())
                     results = []
                     for raw_id in dev_ids:
                         did = ops.validate_device_id(raw_id)
+                        pf = preflight_by_id.get(did)
+                        if skip_unsafe and pf and pf.get("status") == "blocked":
+                            reasons = "、".join(b["label"] for b in (pf.get("blockers") or []))
+                            results.append(
+                                {
+                                    "deviceId": did,
+                                    "ok": False,
+                                    "skipped": True,
+                                    "error": reasons or "预检未通过",
+                                    "preflight": pf,
+                                }
+                            )
+                            continue
                         idem = f"batch-{release_id}-{did[:8]}-{ts_key}"
                         try:
                             _, job = ops.api_call(
@@ -2139,10 +2410,28 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                             )
                             if isinstance(job, dict):
                                 ctx.jobs.record(job)
-                            results.append({"deviceId": did, "ok": True, "jobId": (job or {}).get("jobId")})
+                            results.append(
+                                {
+                                    "deviceId": did,
+                                    "ok": True,
+                                    "jobId": (job or {}).get("jobId"),
+                                    **({"preflight": pf} if pf is not None else {}),
+                                }
+                            )
                         except Exception as exc:
-                            results.append({"deviceId": did, "ok": False, "error": str(exc)})
-                    self._send_json(HTTPStatus.OK, {"releaseId": release_id, "results": results})
+                            results.append(
+                                {
+                                    "deviceId": did,
+                                    "ok": False,
+                                    "error": str(exc),
+                                    **({"preflight": pf} if pf is not None else {}),
+                                }
+                            )
+                    ctx.invalidate_overview_cache()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"releaseId": release_id, "unsafeCount": unsafe_count, "results": results},
+                    )
                     return
 
                 if path == "/api/ops/error-logs":

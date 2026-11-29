@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use doso_ota_release::{Config, run};
+use doso_ota_release::{Config, parse_rollout_auto_dispatch, run};
 use std::{env, net::SocketAddr, path::PathBuf};
 
 fn required(name: &str) -> Result<String> {
@@ -40,6 +40,9 @@ async fn main() -> Result<()> {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
+        rollout_auto_dispatch: parse_rollout_auto_dispatch(
+            env::var("DOSO_ROLLOUT_AUTO_DISPATCH").ok().as_deref(),
+        ),
     };
     let bind = env::var("DOSO_RELEASE_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8140".into())

@@ -120,6 +120,9 @@ async fn main() -> Result<()> {
                 Some("1" | "true" | "TRUE" | "yes")
             );
             let health = SystemHealthCheck::from_env().ok();
+            if let Some(ref h) = health {
+                updater = updater.with_health_check(Arc::new(h.clone()));
+            }
             let cloud = CloudPollConfig::from_env();
             serve_with_options(
                 updater,

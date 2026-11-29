@@ -59,6 +59,11 @@ class MockCloudState:
         self.commands: dict[str, dict[str, Any]] = {}
         self.rollouts: dict[str, dict[str, Any]] = {}
         self.android: dict[str, dict[str, Any]] = {}
+        self.android_releases: list[dict[str, Any]] | None = None
+        self.android_releases_endpoint_enabled: bool = True
+        self.rollout_auto_dispatch: bool | None = False
+        self.health_expose_rollout_flag: bool = True
+        self.fail_devices_status: bool = False
 
 
 def start_mock_cloud(state: MockCloudState) -> tuple[ThreadingHTTPServer, str]:
@@ -66,11 +71,13 @@ def start_mock_cloud(state: MockCloudState) -> tuple[ThreadingHTTPServer, str]:
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send(self, code: int, obj: Any) -> None:
+        def _send(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -88,7 +95,10 @@ def start_mock_cloud(state: MockCloudState) -> tuple[ThreadingHTTPServer, str]:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if path == "/health":
-                self._send(200, {"service": "doso-ota-release", "version": "0.1.0", "ready": True})
+                payload: dict[str, Any] = {"service": "doso-ota-release", "version": "0.1.0", "ready": True}
+                if state.health_expose_rollout_flag and state.rollout_auto_dispatch is not None:
+                    payload["rolloutAutoDispatch"] = state.rollout_auto_dispatch
+                self._send(200, payload)
                 return
             if path == "/v1/apps/android/latest":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -112,17 +122,32 @@ def start_mock_cloud(state: MockCloudState) -> tuple[ThreadingHTTPServer, str]:
 
             if not self._check_auth():
                 return
+            if path == "/v1/apps/android/releases":
+                if not state.android_releases_endpoint_enabled:
+                    self._send(404, {"error": "not_found"})
+                    return
+                items = state.android_releases if state.android_releases is not None else list(state.android.values())
+                self._send(200, {"releases": items})
+                return
             if path == "/v1/devices":
                 self._send(200, list(state.registered_devices.values()))
                 return
             if path == "/v1/devices/status":
+                if state.fail_devices_status:
+                    self._send(500, {"error": "status_unavailable"})
+                    return
                 self._send(200, state.devices)
                 return
             if path == "/v1/releases":
                 self._send(200, list(state.releases.values()))
                 return
             if path == "/v1/rollouts":
-                self._send(200, list(state.rollouts.values()))
+                hdrs = (
+                    {"X-Rollout-Auto-Dispatch": "true" if state.rollout_auto_dispatch else "false"}
+                    if state.rollout_auto_dispatch is not None
+                    else None
+                )
+                self._send(200, list(state.rollouts.values()), extra_headers=hdrs)
                 return
             if path == "/v1/jobs":
                 self._send(200, list(state.jobs.values()))
@@ -1660,6 +1685,594 @@ class OtaConsoleTests(unittest.TestCase):
         self.assertEqual(bnd_res["requires"], {"brainstem": "0.0.7"})
         self.assertEqual(bnd_res["changelog"], "整机含平地策略")
         self.assertIn("policy-flat-1.2.0-stable-s90", bnd_res["sourceReleaseIds"])
+
+    def test_p0_1_oss_cleanup_protects_releases_bundles_android_and_fails_safe(self) -> None:
+        self._configure_console()
+        co = console.cloud_ops
+
+        # Releases: one bundle with bundleObjectKeys, one legacy release lacking objectKey (URL fallback only).
+        self.cloud_state.releases["bundle-2.0.0-qa"] = {
+            "releaseId": "bundle-2.0.0-qa",
+            "version": "2.0.0",
+            "sequence": 200,
+            "channel": "qa",
+            "model": "THUNDER 01",
+            "hardwareRevision": "arm64-universal",
+            "artifactSizeBytes": 0,
+            "artifactSha256": "",
+            "artifactType": "release_bundle",
+            "bundleObjectKeys": [
+                "firmware/custom/brainstem-sub.tar.gz",
+                "policies/locomotion/flat-v2.tar.gz",
+            ],
+        }
+        self.cloud_state.releases["legacy-rel-1"] = {
+            "releaseId": "legacy-rel-1",
+            "version": "0.9.0",
+            "sequence": 90,
+            "channel": "qa",
+            "model": "THUNDER 01",
+            "hardwareRevision": "rdk-s100p",
+            "artifactSizeBytes": 1024,
+            "artifactSha256": "d" * 64,
+            "artifactType": "brainstem_release",
+            "artifactUrl": "https://doso-ota.oss-cn-shanghai.aliyuncs.com/firmware/custom/legacy-path.tar.gz?Expires=1&Signature=x",
+        }
+        # Android releases endpoint returns two stored releases (including an older QA APK not in /latest).
+        self.cloud_state.android = {}
+        self.cloud_state.android_releases_endpoint_enabled = True
+        self.cloud_state.android_releases = [
+            {
+                "channel": "qa",
+                "versionName": "0.1.0",
+                "versionCode": 10,
+                "objectKey": "apps/android/qa/doso-qa-0.1.0-10.apk",
+                "sha256": "1" * 64,
+                "publishedAtMs": 1764200000000,
+            },
+            {
+                "channel": "qa",
+                "versionName": "0.1.1",
+                "versionCode": 11,
+                "objectKey": "apps/android/qa/doso-qa-0.1.1-11.apk",
+                "sha256": "2" * 64,
+                "publishedAtMs": 1764200100000,
+            },
+        ]
+
+        sample_items = [
+            {"key": "firmware/custom/brainstem-sub.tar.gz", "sizeBytes": 1000, "lastModified": "2026-11-28T00:00:00Z"},
+            {"key": "policies/locomotion/flat-v2.tar.gz", "sizeBytes": 2000, "lastModified": "2026-11-28T00:00:00Z"},
+            {"key": "firmware/custom/legacy-path.tar.gz", "sizeBytes": 3000, "lastModified": "2026-11-28T00:00:00Z"},
+            {"key": "apps/android/qa/doso-qa-0.1.0-10.apk", "sizeBytes": 4000, "lastModified": "2026-11-28T00:00:00Z"},
+            {"key": "apps/android/qa/doso-qa-0.1.1-11.apk", "sizeBytes": 4500, "lastModified": "2026-11-28T00:00:00Z"},
+            # Unlisted prod APK MUST ALWAYS be protected by hard guard even with empty prod metadata!
+            {"key": "apps/android/prod/doso-prod-unlisted.apk", "sizeBytes": 5000, "lastModified": "2026-11-28T00:00:00Z"},
+            # Truly unreferenced QA APK & scratch file
+            {"key": "apps/android/qa/orphan-old.apk", "sizeBytes": 600, "lastModified": "2026-11-20T00:00:00Z"},
+            {"key": "files/orphan.txt", "sizeBytes": 100, "lastModified": "2026-11-20T00:00:00Z"},
+        ]
+
+        with mock.patch.object(co, "_oss_list_page", return_value=(sample_items, False, "")):
+            st_dry, dry = self._req("POST", "/api/cloud/oss/cleanup-unused", body={"dryRun": True})
+            self.assertEqual(st_dry, 200)
+            self.assertEqual(
+                sorted(c["key"] for c in dry["candidates"]),
+                ["apps/android/qa/orphan-old.apk", "files/orphan.txt"],
+            )
+            self.assertEqual(dry["skippedCount"], 6)
+
+            # Direct delete of unlisted prod APK MUST be blocked by hard guard
+            st_prod_del, prod_err = self._req(
+                "POST",
+                "/api/cloud/oss/delete",
+                body={"objectKey": "apps/android/prod/doso-prod-unlisted.apk"},
+            )
+            self.assertEqual(st_prod_del, 400)
+            self.assertIn("受保护", prod_err["error"])
+
+            # Direct delete of bundle sub-artifact MUST be blocked
+            st_bnd_del, _ = self._req(
+                "POST",
+                "/api/cloud/oss/delete",
+                body={"objectKey": "policies/locomotion/flat-v2.tar.gz"},
+            )
+            self.assertEqual(st_bnd_del, 400)
+
+            # Older SWAS lacking GET /v1/apps/android/releases MUST fail SAFE and protect ALL apps/android/*
+            self.cloud_state.android_releases_endpoint_enabled = False
+            st_safe, safe_dry = self._req("POST", "/api/cloud/oss/cleanup-unused", body={"dryRun": True})
+            self.assertEqual(st_safe, 200)
+            self.assertEqual([c["key"] for c in safe_dry["candidates"]], ["files/orphan.txt"])
+            self.assertEqual(safe_dry["skippedCount"], 7)
+
+            st_qa_del, qa_err = self._req(
+                "POST",
+                "/api/cloud/oss/delete",
+                body={"objectKey": "apps/android/qa/orphan-old.apk"},
+            )
+            self.assertEqual(st_qa_del, 400)
+            self.assertIn("受保护", qa_err["error"])
+
+    def test_p0_2_rollout_auto_dispatch_visibility(self) -> None:
+        self._configure_console()
+
+        # Default false from /health propagates to /api/health & /api/overview
+        self.cloud_state.rollout_auto_dispatch = False
+        self.cloud_state.health_expose_rollout_flag = True
+        st_h, h = self._req("GET", "/api/health")
+        self.assertEqual(st_h, 200)
+        self.assertIs(h["rolloutAutoDispatch"], False)
+
+        st_ov, ov = self._req("GET", "/api/overview")
+        self.assertEqual(st_ov, 200)
+        self.assertIs(ov["rolloutAutoDispatch"], False)
+
+        # Header fallback when /health omits rolloutAutoDispatch
+        self.cloud_state.health_expose_rollout_flag = False
+        self.cloud_state.rollout_auto_dispatch = True
+        self.console_srv.console_ctx.invalidate_caches()
+        st_ov2, ov2 = self._req("GET", "/api/overview?force=1")
+        self.assertEqual(st_ov2, 200)
+        self.assertIs(ov2["rolloutAutoDispatch"], True)
+
+    def test_p0_3_provision_run_doso_perms_no_runtime_dir_and_version_sync(self) -> None:
+        po = console.provision_ops
+        self.assertEqual(po.DOSO_TMPFILES_CONF, "d /run/doso 0775 root sunrise -\n")
+        self.assertNotIn("RuntimeDirectory=doso", po.OTA_SYSTEMD_UNIT)
+        self.assertNotIn("RuntimeDirectoryPreserve", po.OTA_SYSTEMD_UNIT)
+        self.assertIn("ReadWritePaths=/opt/doso /ota /var/lib/doso-ota -/run/doso", po.OTA_SYSTEMD_UNIT)
+
+        # Version resolver prefers live health version, falls back to /opt/doso/current symlink target
+        self.assertEqual(po.resolve_installed_brainstem_version("v0.0.8-qa.1", "/opt/doso/releases/v0.0.7"), "0.0.8-qa.1")
+        self.assertEqual(po.resolve_installed_brainstem_version("", "/opt/doso/releases/brainstem-0.0.7-stable-s20"), "0.0.7")
+        self.assertEqual(po.resolve_installed_brainstem_version("", "/opt/doso/releases/v0.0.6"), "0.0.6")
+        self.assertEqual(po.resolve_installed_brainstem_version("", "", ""), "")
+
+        # Mock SSH/SFTP execution of _install_ota_on_robot (fresh unit install + version sync)
+        fake_aarch64_elf = b"\x7fELF" + b"\x00" * 14 + (183).to_bytes(2, "little") + b"DOSO_OTA_LAN_SIGNED_ONLY" + b"\x00" * 16
+        uploaded_files: dict[str, bytes] = {}
+        sudo_scripts: list[str] = []
+
+        class FakeSftpFile:
+            def __init__(self, path: str) -> None:
+                self._path = path
+                self._buf = bytearray()
+
+            def write(self, data: bytes) -> int:
+                self._buf.extend(data)
+                return len(data)
+
+            def __enter__(self) -> "FakeSftpFile":
+                return self
+
+            def __exit__(self, *args: Any) -> bool:
+                uploaded_files[self._path] = bytes(self._buf)
+                return False
+
+        fake_sftp = mock.MagicMock()
+        fake_sftp.open.side_effect = lambda p, mode="rb": FakeSftpFile(p)
+        fake_client = mock.MagicMock()
+        fake_client.open_sftp.return_value = fake_sftp
+
+        def fake_exec_sudo(_client: Any, _cfg: Any, script: str, **_kw: Any) -> tuple[int, str, str]:
+            sudo_scripts.append(script)
+            if "cat /etc/doso/brainstem.env" in script:
+                return 0, "", ""
+            return 0, "STATE=active\nHEALTH={}\n", ""
+
+        with (
+            mock.patch.object(
+                console.robot_ops,
+                "_exec_cmd",
+                return_value=(0, "BIN=0\nUNIT=0\nLAN=0\nCUR_TARGET=/opt/doso/releases/brainstem-0.0.9-stable-s30\nHEALTH_VER=0.0.9\n", ""),
+            ),
+            mock.patch.object(console.robot_ops, "_exec_sudo", side_effect=fake_exec_sudo),
+        ):
+            res = po._install_ota_on_robot(
+                fake_client,
+                {},
+                {"mode": "direct", "host": "192.168.66.195"},
+                device_id="44444444-4444-4444-8444-444444444444",
+                model="THUNDER 01",
+                hardware_revision="rdk-s100p",
+                brainstem_version="",
+                cloud_url="https://api.dosorobotics.com/ota",
+                cloud_token="tok",
+                ota_pub_pem="-----BEGIN PUBLIC KEY-----\nPUB\n-----END PUBLIC KEY-----\n",
+                ota_bin_bytes=fake_aarch64_elf,
+            )
+
+        self.assertEqual(res["state"], "active")
+        self.assertEqual(res["syncedBrainstemVersion"], "0.0.9")
+
+        unit_blobs = [v.decode("utf-8") for k, v in uploaded_files.items() if ".doso_ota_unit_" in k]
+        self.assertEqual(len(unit_blobs), 1)
+        self.assertNotIn("RuntimeDirectory=doso", unit_blobs[0])
+
+        tmpfiles_blobs = [v.decode("utf-8") for k, v in uploaded_files.items() if ".doso_tmpfiles_" in k]
+        self.assertEqual(tmpfiles_blobs, ["d /run/doso 0775 root sunrise -\n"])
+        self.assertFalse(any("dropin" in k for k in uploaded_files))
+
+        install_script = sudo_scripts[-1]
+        self.assertIn("install -d -m 0775 -o root -g sunrise /run/doso", install_script)
+        self.assertIn("sed -i 's/ root sunrise -$/ root root -/' /etc/tmpfiles.d/doso.conf", install_script)
+        self.assertLess(
+            install_script.index("sed -i 's/ root sunrise -$/ root root -/' /etc/tmpfiles.d/doso.conf"),
+            install_script.index("systemd-tmpfiles --create /etc/tmpfiles.d/doso.conf"),
+        )
+        self.assertNotIn(" -m 0755 /etc/doso /etc/tmpfiles.d /etc/systemd/system/doso-ota.service.d /var/lib/doso-ota /ota/staging /run/doso", install_script)
+        self.assertIn("rm -f /etc/systemd/system/doso-ota.service.d/runtime-dir.conf", install_script)
+        self.assertIn("/var/lib/doso-ota/current-version", install_script)
+        self.assertIn("/var/lib/doso-ota/components/brainstem/current-version", install_script)
+        self.assertIn("0.0.9", install_script)
+
+        # Re-provisioning an existing unit (UNIT=1) must strip legacy RuntimeDirectory= lines
+        sudo_scripts.clear()
+        with (
+            mock.patch.object(
+                console.robot_ops,
+                "_exec_cmd",
+                return_value=(0, "BIN=1\nUNIT=1\nLAN=1\nCUR_TARGET=/opt/doso/releases/v0.0.8\nHEALTH_VER=\n", ""),
+            ),
+            mock.patch.object(console.robot_ops, "_exec_sudo", side_effect=fake_exec_sudo),
+        ):
+            res2 = po._install_ota_on_robot(
+                fake_client,
+                {},
+                {"mode": "direct", "host": "192.168.66.195"},
+                device_id="44444444-4444-4444-8444-444444444444",
+                model="THUNDER 01",
+                hardware_revision="rdk-s100p",
+                brainstem_version="",
+                cloud_url="https://api.dosorobotics.com/ota",
+                cloud_token="tok",
+                ota_pub_pem="-----BEGIN PUBLIC KEY-----\nPUB\n-----END PUBLIC KEY-----\n",
+            )
+        self.assertEqual(res2["syncedBrainstemVersion"], "0.0.8")
+        self.assertIn("RuntimeDirectory=/d", sudo_scripts[-1])
+
+    def test_p0_4_5_6_phases_clear_recovery_and_preflight_safety(self) -> None:
+        self._configure_console()
+
+        # P0-4: Exact canonical active / terminal / cancellable phase sets across backend & frontend
+        expected_active = frozenset(
+            {
+                "scheduled",
+                "downloading",
+                "verifying",
+                "waiting_safe_window",
+                "installing",
+                "rebooting",
+                "health_checking",
+                "rollback_pending",
+                "rolling_back",
+            }
+        )
+        expected_terminal = frozenset(
+            {
+                "succeeded",
+                "failed",
+                "rolled_back",
+                "recovery_required",
+                "cancelled",
+            }
+        )
+        expected_cancellable = frozenset(
+            {
+                "scheduled",
+                "downloading",
+                "verifying",
+                "waiting_safe_window",
+            }
+        )
+        self.assertEqual(console.fleet_ops.ACTIVE_JOB_PHASES, expected_active)
+        self.assertEqual(console.fleet_ops.TERMINAL_JOB_PHASES, expected_terminal)
+        self.assertEqual(console.fleet_ops.CANCELLABLE_JOB_PHASES, expected_cancellable)
+        self.assertTrue(expected_active.isdisjoint(expected_terminal))
+        self.assertNotIn("restarting", console.fleet_ops.ACTIVE_JOB_PHASES)
+
+        # Frontend web/app.js phase sets must match backend 100%
+        app_js = (Path(__file__).resolve().parent / "web" / "app.js").read_text(encoding="utf-8")
+        import re as _re
+
+        m_can = _re.search(r"const CANCELLABLE_PHASES = new Set\(\[([^\]]+)\]\)", app_js)
+        self.assertIsNotNone(m_can)
+        js_cancellable = frozenset(_re.findall(r'"([a-z_]+)"', m_can.group(1)))  # type: ignore[union-attr]
+        self.assertEqual(js_cancellable, expected_cancellable)
+
+        m_act = _re.search(r"const ACTIVE_PHASES = new Set\(\[([^\]]+)\]\)", app_js)
+        self.assertIsNotNone(m_act)
+        js_active = frozenset(_re.findall(r'"([a-z_]+)"', m_act.group(1)))  # type: ignore[union-attr]
+        self.assertEqual(js_active, expected_active)
+
+        # P0-5: clear_recovery command routing & invalid kind rejection
+        st_cr, cr_cmd = self._req(
+            "POST",
+            "/api/devices/dog-01/commands",
+            body={"kind": "clear_recovery"},
+        )
+        self.assertEqual(st_cr, 202)
+        self.assertEqual(cr_cmd["kind"], "clear_recovery")
+        self.assertEqual(cr_cmd["deviceId"], "dog-01")
+
+        st_bad_cmd, bad_cmd = self._req(
+            "POST",
+            "/api/devices/dog-01/commands",
+            body={"kind": "drop_all_tables"},
+        )
+        self.assertEqual(st_bad_cmd, 400)
+        self.assertIn("不支持的远控指令", bad_cmd["error"])
+
+        # P0-6: Enriched DeviceStatusReport consumption, preflight safety summary, & skipUnsafe batch push
+        self.cloud_state.registered_devices = {
+            "dog-safe": {
+                "deviceId": "dog-safe",
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "enabled": True,
+                "ring": "canary",
+                "tags": ["dog1"],
+            },
+            "dog-unsafe": {
+                "deviceId": "dog-unsafe",
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "enabled": True,
+                "ring": "canary",
+                "tags": ["dog2"],
+            },
+            "dog-locked": {
+                "deviceId": "dog-locked",
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "enabled": True,
+                "ring": "canary",
+                "tags": ["dog3"],
+            },
+        }
+        self.cloud_state.devices = [
+            {
+                "deviceId": "dog-safe",
+                "reportedAtMs": 1764200000000,
+                "lastSeenAgeMs": 3000,
+                "firmwareVersion": "0.1.0",
+                "brainstemReady": True,
+                "strategyReady": True,
+                "canReadOnly": False,
+                "agentVersion": "0.2.0",
+                "agentGitSha": "abcdef123456",
+                "safety": {
+                    "motorOutputEnabled": False,
+                    "cmsState": "grounded",
+                    "vbusMinV": 49.6,
+                    "batteryPercent": 88,
+                    "onlineMask": 65535,
+                    "imuFresh": True,
+                },
+            },
+            {
+                "deviceId": "dog-unsafe",
+                "reportedAtMs": 1764200000000,
+                "lastSeenAgeMs": 4000,
+                "firmwareVersion": "0.1.0",
+                "brainstemReady": True,
+                "strategyReady": True,
+                "canReadOnly": False,
+                "agentVersion": "0.2.0",
+                "safety": {
+                    "motorOutputEnabled": True,
+                    "cmsState": "standing",
+                    "vbusMinV": 41.2,
+                    "batteryPercent": 14,
+                    "onlineMask": 65535,
+                    "imuFresh": False,
+                },
+            },
+            {
+                "deviceId": "dog-locked",
+                "reportedAtMs": 1764200000000,
+                "lastSeenAgeMs": 5000,
+                "firmwareVersion": "0.1.0",
+                "brainstemReady": True,
+                "strategyReady": True,
+                "canReadOnly": False,
+                "agentVersion": "0.2.0",
+                "safety": {
+                    "motorOutputEnabled": False,
+                    "cmsState": "grounded",
+                    "vbusMinV": 48.5,
+                    "batteryPercent": 70,
+                    "onlineMask": 65535,
+                    "imuFresh": True,
+                },
+                "localJob": {
+                    "jobId": "local-j-9",
+                    "origin": "cloud",
+                    "releaseId": "brainstem-0.1.1-qa",
+                    "phase": "recovery_required",
+                    "error": "rollback_failed",
+                },
+            },
+        ]
+        self.cloud_state.releases["brainstem-0.2.0-qa"] = {
+            "releaseId": "brainstem-0.2.0-qa",
+            "version": "0.2.0",
+            "sequence": 20,
+            "channel": "qa",
+            "model": "THUNDER 01",
+            "hardwareRevision": "rdk-s100p",
+            "artifactSizeBytes": 1024,
+            "artifactSha256": "e" * 64,
+            "artifactType": "brainstem_release",
+        }
+        self.console_srv.console_ctx.invalidate_caches()
+
+        st_ov, ov = self._req("GET", "/api/overview?force=1")
+        self.assertEqual(st_ov, 200)
+        fleet_by_id = {d["deviceId"]: d for d in ov["fleet"]}
+        self.assertEqual(fleet_by_id["dog-safe"]["agentVersion"], "0.2.0")
+        self.assertEqual(fleet_by_id["dog-safe"]["agentGitSha"], "abcdef123456")
+        self.assertEqual(fleet_by_id["dog-safe"]["preflight"]["status"], "ok")
+        self.assertTrue(fleet_by_id["dog-safe"]["preflight"]["ready"])
+
+        self.assertEqual(fleet_by_id["dog-unsafe"]["preflight"]["status"], "blocked")
+        unsafe_codes = {b["code"] for b in fleet_by_id["dog-unsafe"]["preflight"]["blockers"]}
+        self.assertTrue({"motor_enabled", "unsafe_pose", "low_vbus", "low_battery"}.issubset(unsafe_codes))
+        self.assertTrue(any(w["code"] == "imu_stale" for w in fleet_by_id["dog-unsafe"]["preflight"]["warnings"]))
+
+        self.assertTrue(fleet_by_id["dog-locked"]["recoveryRequired"])
+        self.assertEqual(fleet_by_id["dog-locked"]["preflight"]["status"], "blocked")
+        self.assertTrue(any(b["code"] == "recovery_required" for b in fleet_by_id["dog-locked"]["preflight"]["blockers"]))
+
+        # Live /api/fleet/preflight summary
+        st_pf, pf = self._req(
+            "POST",
+            "/api/fleet/preflight",
+            body={"deviceIds": ["dog-safe", "dog-unsafe", "dog-locked"]},
+        )
+        self.assertEqual(st_pf, 200)
+        self.assertEqual(pf["readyCount"], 1)
+        self.assertEqual(pf["blockedCount"], 2)
+        self.assertEqual(pf["unsafeCount"], 2)
+
+        # Batch push with skipUnsafe skips blocked devices and dispatches only to dog-safe
+        st_bp, bp = self._req(
+            "POST",
+            "/api/fleet/batch-push",
+            body={
+                "releaseId": "brainstem-0.2.0-qa",
+                "deviceIds": ["dog-safe", "dog-unsafe", "dog-locked"],
+                "skipUnsafe": True,
+            },
+        )
+        self.assertEqual(st_bp, 200)
+        self.assertEqual(bp["unsafeCount"], 2)
+        res_by_id = {r["deviceId"]: r for r in bp["results"]}
+        self.assertTrue(res_by_id["dog-safe"]["ok"])
+        self.assertFalse(res_by_id["dog-unsafe"]["ok"])
+        self.assertTrue(res_by_id["dog-unsafe"]["skipped"])
+        self.assertFalse(res_by_id["dog-locked"]["ok"])
+        self.assertTrue(res_by_id["dog-locked"]["skipped"])
+
+    def test_p0_recovery_cleared_by_newer_p0_heartbeat_and_skip_unsafe_fail_closed(self) -> None:
+        self._configure_console()
+        fo = console.fleet_ops
+
+        # 1. Newer P0 heartbeat without local recovery_required clears stale cloud recovery_required
+        cleared_unified = fo.build_unified_fleet(
+            registered_devices=[
+                {"deviceId": "dog-cleared", "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": True, "ring": "canary", "tags": []},
+                {"deviceId": "dog-legacy", "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": True, "ring": "canary", "tags": []},
+                {"deviceId": "dog-stale-hb", "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": True, "ring": "canary", "tags": []},
+                {"deviceId": "dog-still-locked", "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": True, "ring": "canary", "tags": []},
+            ],
+            ota_statuses=[
+                {
+                    "deviceId": "dog-cleared",
+                    "reportedAtMs": 5000,
+                    "lastSeenAgeMs": 2000,
+                    "firmwareVersion": "0.1.0",
+                    "brainstemReady": True,
+                    "strategyReady": True,
+                    "canReadOnly": False,
+                    "agentVersion": "0.2.0",
+                    "safety": {"motorOutputEnabled": False, "cmsState": "grounded", "vbusMinV": 49.2, "batteryPercent": 80, "imuFresh": True},
+                },
+                {
+                    "deviceId": "dog-legacy",
+                    "reportedAtMs": 5000,
+                    "lastSeenAgeMs": 2000,
+                    "firmwareVersion": "0.1.0",
+                    "brainstemReady": True,
+                    "strategyReady": True,
+                    "canReadOnly": False,
+                },
+                {
+                    "deviceId": "dog-stale-hb",
+                    "reportedAtMs": 1500,
+                    "lastSeenAgeMs": 2000,
+                    "firmwareVersion": "0.1.0",
+                    "brainstemReady": True,
+                    "strategyReady": True,
+                    "canReadOnly": False,
+                    "agentVersion": "0.2.0",
+                    "safety": {"motorOutputEnabled": False, "cmsState": "grounded", "vbusMinV": 49.2, "batteryPercent": 80, "imuFresh": True},
+                },
+                {
+                    "deviceId": "dog-still-locked",
+                    "reportedAtMs": 5000,
+                    "lastSeenAgeMs": 2000,
+                    "firmwareVersion": "0.1.0",
+                    "brainstemReady": True,
+                    "strategyReady": True,
+                    "canReadOnly": False,
+                    "agentVersion": "0.2.0",
+                    "safety": {"motorOutputEnabled": False, "cmsState": "grounded", "vbusMinV": 49.2, "batteryPercent": 80, "imuFresh": True},
+                    "localJob": {"jobId": "j-loc", "origin": "cloud", "releaseId": "rel-1", "phase": "recovery_required", "error": "still_locked"},
+                },
+            ],
+            jobs=[
+                {"jobId": "j1", "deviceId": "dog-cleared", "releaseId": "rel-1", "phase": "recovery_required", "updatedAtMs": 2000},
+                {"jobId": "j2", "deviceId": "dog-legacy", "releaseId": "rel-1", "phase": "recovery_required", "updatedAtMs": 2000},
+                {"jobId": "j3", "deviceId": "dog-stale-hb", "releaseId": "rel-1", "phase": "recovery_required", "updatedAtMs": 2000},
+                {"jobId": "j4", "deviceId": "dog-still-locked", "releaseId": "rel-1", "phase": "recovery_required", "updatedAtMs": 2000},
+            ],
+            releases=[],
+        )
+        by_id = {d["deviceId"]: d for d in cleared_unified["fleet"]}
+
+        # Cleared P0 device: no longer blocked or flagged with ota_recovery_required
+        self.assertFalse(by_id["dog-cleared"]["recoveryRequired"])
+        self.assertEqual(by_id["dog-cleared"]["preflight"]["status"], "ok")
+        self.assertFalse(any(a["code"] == "ota_recovery_required" for a in by_id["dog-cleared"]["anomalies"]))
+
+        # Legacy agent (no agentVersion/safety) stays locked
+        self.assertTrue(by_id["dog-legacy"]["recoveryRequired"])
+        self.assertEqual(by_id["dog-legacy"]["preflight"]["status"], "blocked")
+        self.assertTrue(any(a["code"] == "ota_recovery_required" for a in by_id["dog-legacy"]["anomalies"]))
+
+        # Stale P0 heartbeat (reportedAtMs <= job updatedAtMs) stays locked
+        self.assertTrue(by_id["dog-stale-hb"]["recoveryRequired"])
+        self.assertEqual(by_id["dog-stale-hb"]["preflight"]["status"], "blocked")
+
+        # Newer P0 heartbeat with localJob still recovery_required stays locked
+        self.assertTrue(by_id["dog-still-locked"]["recoveryRequired"])
+        self.assertEqual(by_id["dog-still-locked"]["preflight"]["status"], "blocked")
+
+        # 2. skipUnsafe MUST fail closed (HTTP 400, zero jobs pushed) when /v1/devices/status fails
+        self.cloud_state.releases["brainstem-0.2.0-qa"] = {
+            "releaseId": "brainstem-0.2.0-qa",
+            "version": "0.2.0",
+            "sequence": 20,
+            "channel": "qa",
+            "model": "THUNDER 01",
+            "hardwareRevision": "rdk-s100p",
+            "artifactSizeBytes": 1024,
+            "artifactSha256": "f" * 64,
+            "artifactType": "brainstem_release",
+        }
+        self.cloud_state.jobs.clear()
+        self.cloud_state.fail_devices_status = True
+        try:
+            st_pf_err, pf_err = self._req(
+                "POST",
+                "/api/fleet/preflight",
+                body={"deviceIds": ["dog-01"]},
+            )
+            self.assertEqual(st_pf_err, 400)
+            self.assertIn("安全状态", pf_err["error"])
+
+            st_bp_err, bp_err = self._req(
+                "POST",
+                "/api/fleet/batch-push",
+                body={"releaseId": "brainstem-0.2.0-qa", "deviceIds": ["dog-01"], "skipUnsafe": True},
+            )
+            self.assertEqual(st_bp_err, 400)
+            self.assertIn("安全状态", bp_err["error"])
+            self.assertEqual(len(self.cloud_state.jobs), 0)
+        finally:
+            self.cloud_state.fail_devices_status = False
 
 
 if __name__ == "__main__":

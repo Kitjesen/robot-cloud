@@ -516,6 +516,131 @@ class DosoOtaOpsTests(unittest.TestCase):
                 else:
                     os.environ[k] = old
 
+    def test_package_and_publish_ota_component_release_contract(self) -> None:
+        # 1. Both bin/doso-ota and flat doso-ota layouts package with 0755 mode and SHA256SUMS.
+        bin_src = self.root / "ota_bin_src"
+        (bin_src / "bin").mkdir(parents=True)
+        (bin_src / "bin" / "doso-ota").write_bytes(b"\x7fELFota-bin")
+        bin_tar = self.root / "ota-bin.tar.gz"
+        meta_bin = ops.build_package(bin_src, bin_tar, "component_release", component="ota")
+        self.assertEqual(meta_bin["component"], "ota")
+        with tarfile.open(bin_tar, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertIn("bin/doso-ota", names)
+            self.assertIn("SHA256SUMS", names)
+            self.assertEqual(tf.getmember("bin/doso-ota").mode & 0o777, 0o755)
+
+        flat_src = self.root / "ota_flat_src"
+        flat_src.mkdir()
+        (flat_src / "doso-ota").write_bytes(b"non-elf-ota-binary")
+        flat_tar = self.root / "ota-flat.tar.gz"
+        ops.build_package(flat_src, flat_tar, "component_release", component="ota")
+        with tarfile.open(flat_tar, "r:gz") as tf:
+            self.assertIn("doso-ota", tf.getnames())
+            self.assertEqual(tf.getmember("doso-ota").mode & 0o777, 0o755)
+
+        # 2. Missing or empty doso-ota binary is rejected before upload.
+        bad_src = self.root / "ota_bad_src"
+        (bad_src / "bin").mkdir(parents=True)
+        (bad_src / "bin" / "other").write_bytes(b"not-ota")
+        with self.assertRaises(ops.OpsError):
+            ops.build_package(bad_src, self.root / "ota-bad.tar.gz", "component_release", component="ota")
+
+        empty_src = self.root / "ota_empty_src"
+        (empty_src / "bin").mkdir(parents=True)
+        (empty_src / "bin" / "doso-ota").write_bytes(b"")
+        with self.assertRaises(ops.OpsError):
+            ops.build_package(empty_src, self.root / "ota-empty.tar.gz", "component_release", component="ota")
+
+        # 3. Template rendering defaults systemdUnit to doso-ota.service and allows explicit override.
+        parser = ops.build_parser()
+        tpl_args = parser.parse_args(
+            [
+                "render-template",
+                "--release-id",
+                "ota-v0.1.1",
+                "--version",
+                "0.1.1",
+                "--sequence",
+                "10",
+                "--channel",
+                "qa",
+                "--type",
+                "component_release",
+                "--component",
+                "ota",
+                "--hardware-revision",
+                "arm64-universal",
+                "--object-key",
+                ops.default_robot_object_key("component_release", "qa", "ota-v0.1.1", component="ota"),
+                "--artifact",
+                str(bin_tar),
+            ]
+        )
+        tpl = ops.render_template(tpl_args)
+        self.assertEqual(tpl["objectKey"], "components/ota/qa/ota-v0.1.1/ota.tar.gz")
+        self.assertEqual(tpl["manifest"]["artifactType"], "component_release")
+        self.assertEqual(tpl["manifest"]["component"], "ota")
+        self.assertEqual(tpl["manifest"]["systemdUnit"], "doso-ota.service")
+
+        override_args = parser.parse_args(
+            [
+                "render-template",
+                "--release-id",
+                "ota-v0.1.2",
+                "--version",
+                "0.1.2",
+                "--sequence",
+                "11",
+                "--channel",
+                "qa",
+                "--type",
+                "component_release",
+                "--component",
+                "ota",
+                "--systemd-unit",
+                "doso-ota-canary.service",
+                "--object-key",
+                "components/ota/qa/ota-v0.1.2/ota.tar.gz",
+                "--artifact",
+                str(bin_tar),
+            ]
+        )
+        override_tpl = ops.render_template(override_args)
+        self.assertEqual(override_tpl["manifest"]["systemdUnit"], "doso-ota-canary.service")
+
+        # 4. Dry-run publish builds package + template with expected ota self-upgrade fields.
+        saved_tpl = self.root / "ota-saved.json"
+        rc_dry = ops.main(
+            [
+                "publish",
+                "--type",
+                "component_release",
+                "--component",
+                "ota",
+                "--source-dir",
+                str(bin_src),
+                "--release-id",
+                "ota-v0.1.1",
+                "--version",
+                "0.1.1",
+                "--sequence",
+                "10",
+                "--channel",
+                "qa",
+                "--hardware-revision",
+                "arm64-universal",
+                "--save-template",
+                str(saved_tpl),
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc_dry, 0)
+        saved = json.loads(saved_tpl.read_text(encoding="utf-8"))
+        self.assertEqual(saved["objectKey"], "components/ota/qa/ota-v0.1.1/ota.tar.gz")
+        self.assertEqual(saved["manifest"]["component"], "ota")
+        self.assertEqual(saved["manifest"]["systemdUnit"], "doso-ota.service")
+
 
 if __name__ == "__main__":
     unittest.main()

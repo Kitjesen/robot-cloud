@@ -23,7 +23,38 @@ PRIMARY_ADMIN_EMAIL = "995632531@qq.com"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
-ACTIVE_JOB_PHASES = frozenset({"scheduled", "downloading", "verifying", "waiting_safe_window", "installing", "restarting"})
+ACTIVE_JOB_PHASES = frozenset(
+    {
+        "scheduled",
+        "downloading",
+        "verifying",
+        "waiting_safe_window",
+        "installing",
+        "rebooting",
+        "health_checking",
+        "rollback_pending",
+        "rolling_back",
+    }
+)
+TERMINAL_JOB_PHASES = frozenset(
+    {
+        "succeeded",
+        "failed",
+        "rolled_back",
+        "recovery_required",
+        "cancelled",
+    }
+)
+CANCELLABLE_JOB_PHASES = frozenset(
+    {
+        "scheduled",
+        "downloading",
+        "verifying",
+        "waiting_safe_window",
+    }
+)
+MIN_SAFE_VBUS_V = 44.0
+MIN_SAFE_BATTERY_PERCENT = 20
 
 
 class FleetOpsError(ValueError):
@@ -149,6 +180,130 @@ FROM (
         jump.close()
 
 
+def _normalize_cms_state(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.upper().startswith("CMS_STATE_KIND_"):
+        text = text[len("CMS_STATE_KIND_") :]
+    return text.strip().lower()
+
+
+def is_recovery_required(
+    *,
+    ota_status: dict[str, Any] | None,
+    local_job: dict[str, Any] | None,
+    latest_job: dict[str, Any] | None,
+) -> bool:
+    """Determine if a device is actively locked in recovery_required.
+
+    After P0 agents execute clear_recovery, localJob is cleared while historical cloud
+    latestJob remains terminal recovery_required. A newer P0 heartbeat (with agentVersion
+    or safety and reportedAtMs > latestJob timestamp) clears the stale cloud lock.
+    """
+    st = ota_status if isinstance(ota_status, dict) else {}
+    lj = local_job if isinstance(local_job, dict) else (
+        st.get("localJob") if isinstance(st.get("localJob"), dict) else {}
+    )
+    if str((lj or {}).get("phase") or "").strip() == "recovery_required":
+        return True
+    cj = latest_job if isinstance(latest_job, dict) else {}
+    if str(cj.get("phase") or "").strip() != "recovery_required":
+        return False
+    has_p0_hb = bool(st.get("agentVersion")) or isinstance(st.get("safety"), dict)
+    hb_ts = int(st.get("reportedAtMs") or 0)
+    job_ts = int(cj.get("updatedAtMs") or cj.get("createdAtMs") or 0)
+    if has_p0_hb and job_ts > 0 and hb_ts > job_ts:
+        return False
+    return True
+
+
+def evaluate_device_preflight(dev: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate preflight OTA safety indicators from enriched heartbeat + cloud job state."""
+    ota_st = dev.get("otaStatus") or {}
+    ota_age = ota_st.get("lastSeenAgeMs")
+    ota_online = bool(dev.get("otaOnline")) or (
+        isinstance(ota_age, (int, float)) and ota_age <= 120_000
+    )
+    raw_safety = dev.get("safety")
+    if not isinstance(raw_safety, dict):
+        raw_safety = ota_st.get("safety") if isinstance(ota_st.get("safety"), dict) else {}
+    raw_local_job = dev.get("localJob")
+    if not isinstance(raw_local_job, dict):
+        raw_local_job = ota_st.get("localJob") if isinstance(ota_st.get("localJob"), dict) else {}
+    latest_job = dev.get("latestJob") if isinstance(dev.get("latestJob"), dict) else {}
+    active_job = dev.get("activeJob") if isinstance(dev.get("activeJob"), dict) else {}
+    tel = dev.get("telemetry") if isinstance(dev.get("telemetry"), dict) else {}
+
+    motor_enabled = raw_safety.get("motorOutputEnabled")
+    if motor_enabled is None:
+        motor_enabled = tel.get("motorOutputEnabled")
+    cms_state = _normalize_cms_state(raw_safety.get("cmsState") or tel.get("cmsState"))
+
+    vbus_raw = raw_safety.get("vbusMinV")
+    vbus_min_v = float(vbus_raw) if isinstance(vbus_raw, (int, float)) else None
+    bat_raw = raw_safety.get("batteryPercent")
+    battery_percent = int(bat_raw) if isinstance(bat_raw, (int, float)) and not isinstance(bat_raw, bool) else None
+    online_mask = raw_safety.get("onlineMask") if isinstance(raw_safety.get("onlineMask"), int) and not isinstance(raw_safety.get("onlineMask"), bool) else None
+    imu_fresh = raw_safety.get("imuFresh") if isinstance(raw_safety.get("imuFresh"), bool) else None
+    brainstem_ready = ota_st.get("brainstemReady") if isinstance(ota_st.get("brainstemReady"), bool) else None
+
+    local_phase = str(raw_local_job.get("phase") or "").strip()
+    active_phase = str(active_job.get("phase") or "").strip()
+    recovery_required = is_recovery_required(
+        ota_status=ota_st,
+        local_job=raw_local_job,
+        latest_job=latest_job,
+    )
+    has_active_job = (local_phase in ACTIVE_JOB_PHASES) or (active_phase in ACTIVE_JOB_PHASES)
+
+    blockers: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+
+    if recovery_required:
+        blockers.append({"code": "recovery_required", "level": "blocker", "label": "恢复锁定"})
+    if motor_enabled is True:
+        blockers.append({"code": "motor_enabled", "level": "blocker", "label": "电机使能"})
+    if cms_state and cms_state != "grounded":
+        blockers.append({"code": "unsafe_pose", "level": "blocker", "label": "未趴伏"})
+    if vbus_min_v is not None and 0 < vbus_min_v < MIN_SAFE_VBUS_V:
+        blockers.append({"code": "low_vbus", "level": "blocker", "label": f"欠压 {vbus_min_v:.1f}V"})
+    if battery_percent is not None and battery_percent < MIN_SAFE_BATTERY_PERCENT:
+        blockers.append({"code": "low_battery", "level": "blocker", "label": f"低电量 {battery_percent}%"})
+
+    if not ota_online:
+        warnings.append({"code": "ota_offline", "level": "warn", "label": "心跳离线"})
+    if ota_online and brainstem_ready is False:
+        warnings.append({"code": "brainstem_not_ready", "level": "warn", "label": "主控未就绪"})
+    if has_active_job:
+        warnings.append({"code": "job_in_progress", "level": "warn", "label": "任务进行中"})
+    if ota_online and imu_fresh is False:
+        warnings.append({"code": "imu_stale", "level": "warn", "label": "姿态过期"})
+
+    status = "blocked" if blockers else ("warn" if warnings else "ok")
+    return {
+        "status": status,
+        "safe": len(blockers) == 0,
+        "ready": len(blockers) == 0 and len(warnings) == 0,
+        "recoveryRequired": recovery_required,
+        "motorOutputEnabled": motor_enabled,
+        "cmsState": cms_state or None,
+        "vbusMinV": vbus_min_v,
+        "batteryPercent": battery_percent,
+        "onlineMask": online_mask,
+        "imuFresh": imu_fresh,
+        "brainstemReady": brainstem_ready,
+        "otaOnline": ota_online,
+        "localJobPhase": local_phase or None,
+        "localJobOrigin": str(raw_local_job.get("origin") or "").strip() or None,
+        "localJobReleaseId": str(raw_local_job.get("releaseId") or "").strip() or None,
+        "localJobError": str(raw_local_job.get("error") or "").strip() or None,
+        "blockers": blockers,
+        "warnings": warnings,
+        "issues": blockers + warnings,
+    }
+
+
 def diagnose_device(
     dev: dict[str, Any],
     latest_stable_versions: dict[tuple[str, str], str],
@@ -182,16 +337,24 @@ def diagnose_device(
             }
         )
 
-    # 2. OTA job failure / rollback / recovery / waiting safe window
+    # 2. OTA job failure / rollback / recovery / waiting safe window (cloud latestJob + localJob)
+    local_job = dev.get("localJob") or (ota_st.get("localJob") if isinstance(ota_st.get("localJob"), dict) else None) or {}
+    local_phase = str(local_job.get("phase") or "")
+    local_err = str(local_job.get("error") or "").strip()
     job_phase = str(latest_job.get("phase") or "")
     job_msg = str(latest_job.get("message") or "").strip()
-    if job_phase == "recovery_required":
+    recovery_active = is_recovery_required(
+        ota_status=ota_st,
+        local_job=local_job,
+        latest_job=latest_job,
+    )
+    if recovery_active:
         anomalies.append(
             {
                 "code": "ota_recovery_required",
                 "level": "critical",
-                "label": "OTA 需人工恢复",
-                "detail": job_msg or f"任务 {latest_job.get('releaseId', '')} 处于恢复状态",
+                "label": "恢复锁定",
+                "detail": local_err or job_msg or f"任务 {local_job.get('releaseId') or latest_job.get('releaseId', '')} 处于恢复锁定状态",
             }
         )
     elif job_phase in ("failed", "rolled_back"):
@@ -203,7 +366,7 @@ def diagnose_device(
                 "detail": job_msg or f"版本 {latest_job.get('releaseId', '')} 未能完成安装",
             }
         )
-    elif job_phase == "waiting_safe_window":
+    elif job_phase == "waiting_safe_window" or local_phase == "waiting_safe_window":
         anomalies.append(
             {
                 "code": "ota_waiting_safe_window",
@@ -213,7 +376,8 @@ def diagnose_device(
             }
         )
 
-    # 3. On-robot runtime health reported by doso-ota heartbeat
+    # 3. On-robot runtime health & safety snapshot reported by doso-ota heartbeat
+    safety = dev.get("safety") or (ota_st.get("safety") if isinstance(ota_st.get("safety"), dict) else None) or {}
     if ota_online:
         if ota_st.get("brainstemReady") is False:
             anomalies.append(
@@ -240,6 +404,16 @@ def diagnose_device(
                     "level": "warn",
                     "label": "CAN 只读模式",
                     "detail": "当前 CAN 处于只读保护模式",
+                }
+            )
+        vbus = safety.get("vbusMinV")
+        if isinstance(vbus, (int, float)) and 0 < vbus < MIN_SAFE_VBUS_V:
+            anomalies.append(
+                {
+                    "code": "low_vbus",
+                    "level": "warn",
+                    "label": f"欠压 {vbus:.1f}V",
+                    "detail": f"母线最低电压 {vbus:.1f}V 低于安全升级阈值 {MIN_SAFE_VBUS_V:.0f}V",
                 }
             )
 
@@ -391,6 +565,21 @@ def build_unified_fleet(
         ota_online = isinstance(ota_age, (int, float)) and ota_age <= 120_000
         cloud_reachable = bool((remote or {}).get("gatewayReachable"))
 
+        safety = (st or {}).get("safety") if isinstance((st or {}).get("safety"), dict) else None
+        local_job = (st or {}).get("localJob") if isinstance((st or {}).get("localJob"), dict) else None
+        agent_version = str((st or {}).get("agentVersion") or "").strip() or None
+        agent_git_sha = str((st or {}).get("agentGitSha") or "").strip() or None
+
+        eff_cms = _normalize_cms_state((safety or {}).get("cmsState")) if (ota_online and safety) else ""
+        if not eff_cms:
+            eff_cms = cms_state
+        eff_motor = (safety or {}).get("motorOutputEnabled") if (ota_online and safety and (safety or {}).get("motorOutputEnabled") is not None) else motor_enabled
+        recovery_required = is_recovery_required(
+            ota_status=st,
+            local_job=local_job,
+            latest_job=latest_job,
+        )
+
         entry: dict[str, Any] = {
             "deviceId": did,
             "robotNumber": robot_num,
@@ -409,12 +598,21 @@ def build_unified_fleet(
             "tags": tags,
             "otaOnline": ota_online,
             "otaStatus": st,
+            "agentVersion": agent_version,
+            "agentGitSha": agent_git_sha,
+            "safety": safety,
+            "localJob": local_job,
+            "recoveryRequired": recovery_required,
             "cloudReachable": cloud_reachable,
             "remoteState": remote,
             "telemetry": {
-                "cmsState": cms_state or None,
-                "motorOutputEnabled": motor_enabled,
+                "cmsState": eff_cms or None,
+                "motorOutputEnabled": eff_motor,
                 "criticalMotorFault": critical_fault,
+                "vbusMinV": (safety or {}).get("vbusMinV"),
+                "batteryPercent": (safety or {}).get("batteryPercent"),
+                "onlineMask": (safety or {}).get("onlineMask"),
+                "imuFresh": (safety or {}).get("imuFresh"),
                 "location": location,
                 "lastSeenAt": (remote or {}).get("lastSeenAt"),
             },
@@ -424,6 +622,7 @@ def build_unified_fleet(
             "recentJobs": dev_jobs[:15],
             "activeJob": next((j for j in dev_jobs if str(j.get("phase") or "") in ACTIVE_JOB_PHASES), None),
         }
+        entry["preflight"] = evaluate_device_preflight(entry)
         health_level, anomalies = diagnose_device(entry, latest_stable_versions)
         entry["healthLevel"] = health_level
         entry["anomalies"] = anomalies

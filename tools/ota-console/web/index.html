@@ -72,6 +72,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
           </button>
           <h1 class="page-title" id="page-title">车队总览</h1>
+          <span class="badge badge-warn hidden" id="dispatch-mode-badge">手动推送模式</span>
         </div>
         <div class="topbar-right">
           <button class="btn btn-ghost" id="btn-refresh" type="button">
@@ -91,8 +92,8 @@
         <div class="hub-tabs hidden" id="release-hub-tabs">
           <button type="button" class="hub-tab active" data-release-tab="releases">机器狗版本</button>
           <button type="button" class="hub-tab" data-release-tab="jobs">升级记录 <span class="tab-pill" id="tab-count-jobs">0</span></button>
-          <button type="button" class="hub-tab" data-release-tab="rollouts">灰度计划 <span class="tab-pill" id="tab-count-rollouts">0</span></button>
           <button type="button" class="hub-tab" data-release-tab="android">App 更新</button>
+          <button type="button" class="hub-tab hub-tab-secondary" data-release-tab="rollouts">灰度计划 <span class="tab-pill" id="tab-count-rollouts">0</span></button>
         </div>
 
         <!-- View 1: Unified Fleet Overview & Anomaly Diagnostics -->
@@ -137,13 +138,13 @@
               <h2>全部机器狗</h2>
               <div class="section-actions">
                 <input class="search-input" id="device-search" type="search" placeholder="搜索名称、序列号或邮箱" />
+                <button class="btn btn-primary btn-sm" id="btn-manual-push" type="button">手动推送</button>
                 <button class="btn btn-ghost btn-sm" id="btn-fleet-patrol" type="button">巡检</button>
-                <button class="btn btn-primary btn-sm" id="btn-open-provision" type="button">新机签发</button>
+                <button class="btn btn-ghost btn-sm" id="btn-open-provision" type="button">新机签发</button>
                 <details class="more-menu" id="fleet-more-menu">
                   <summary class="btn btn-ghost btn-sm">更多 ▾</summary>
                   <div class="more-menu-pop">
                     <button class="more-menu-item" id="btn-add-device" type="button">仅登记设备</button>
-                    <button class="more-menu-item" id="btn-manual-push" type="button">按编号推送</button>
                   </div>
                 </details>
               </div>
@@ -165,7 +166,10 @@
             </div>
 
             <div class="batch-bar hidden" id="batch-bar">
-              <strong id="batch-count-label">已选 0 台</strong>
+              <div class="batch-summary-group">
+                <strong id="batch-count-label">已选 0 台</strong>
+                <span id="batch-preflight-summary" class="batch-preflight"></span>
+              </div>
               <div class="batch-controls">
                 <select id="batch-ring-select" class="compact-select">
                   <option value="canary">canary</option>
@@ -174,6 +178,10 @@
                 </select>
                 <button class="btn btn-ghost btn-sm" id="btn-batch-ring" type="button">批量改分环</button>
                 <select id="batch-release-select" class="compact-select" style="max-width:220px;"></select>
+                <label class="checkbox-label sub-line hidden" id="batch-skip-unsafe-wrap">
+                  <input id="batch-skip-unsafe" type="checkbox" checked />
+                  <span>跳过异常机</span>
+                </label>
                 <button class="btn btn-primary btn-sm" id="btn-batch-push" type="button">批量推送</button>
                 <button class="btn btn-ghost btn-sm" id="btn-batch-clear" type="button">取消选择</button>
               </div>
@@ -267,7 +275,14 @@
         <section class="view" id="view-rollouts">
           <div class="section-block">
             <div class="section-head">
-              <h2>灰度计划</h2>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <h2>灰度计划</h2>
+                <span class="badge badge-warn hidden" id="rollout-dispatch-badge">自动灰度已关闭</span>
+              </div>
+              <div class="section-actions">
+                <button class="btn btn-primary btn-sm" id="btn-rollout-manual-push" type="button">手动推送</button>
+                <button class="btn btn-ghost btn-sm" id="btn-rollout-create" type="button">新建灰度</button>
+              </div>
             </div>
             <div class="rollout-list" id="rollout-list"></div>
           </div>
@@ -1098,7 +1113,7 @@
         </div>
 
         <div class="field hidden" id="pub-rollout-wrap">
-          <label for="pub-rollout-id">灰度编号</label>
+          <label for="pub-rollout-id">灰度编号 <span class="badge badge-warn hidden" id="pub-rollout-off-badge">自动灰度已关闭</span></label>
           <input id="pub-rollout-id" type="text" placeholder="留空自动生成" />
         </div>
 
@@ -1211,6 +1226,7 @@
       <div class="drawer-body">
         <div class="detail-actions-bar">
           <button class="btn btn-primary btn-sm" id="btn-det-push" type="button">推送升级</button>
+          <button class="btn btn-danger btn-sm hidden" id="btn-det-clear-recovery" type="button">解除恢复锁定</button>
           <button class="btn btn-ghost btn-sm" id="btn-det-ops" type="button">机载运维</button>
           <button class="btn btn-ghost btn-sm" id="btn-det-errlogs" type="button">拉取近期报错</button>
           <button class="btn btn-ghost btn-sm" id="btn-det-edit" type="button">编辑分环</button>
@@ -1252,6 +1268,7 @@
             <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-cloud-link.service" type="button">重启连云</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-brainstem.service" type="button">重启主控</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="status_refresh" type="button">刷新状态</button>
+            <button class="btn btn-danger btn-sm" data-remote-cmd="clear_recovery" type="button">解除恢复锁定</button>
             <button class="btn btn-danger btn-sm" data-remote-cmd="rollback_firmware" type="button">回滚上一版</button>
           </div>
           <div class="det-jobs-list" id="det-cmds-list"></div>
@@ -1461,13 +1478,14 @@
           <label for="push-device-id">设备编号</label>
           <input id="push-device-id" type="text" list="known-devices-list" required placeholder="例如 dog-01" />
         </div>
+        <div class="preflight-box hidden" id="push-preflight-box"></div>
         <div class="field">
           <label for="push-release-id">目标版本</label>
           <select id="push-release-id" required></select>
         </div>
         <div class="drawer-foot">
           <button class="btn btn-ghost" data-close-drawer="drawer-push" type="button">取消</button>
-          <button class="btn btn-primary" type="submit">立即推送</button>
+          <button class="btn btn-primary" id="btn-push-submit" type="submit">立即推送</button>
         </div>
       </form>
     </div>
@@ -1477,7 +1495,10 @@
   <div class="drawer-backdrop hidden" id="drawer-rollout">
     <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-rollout-title">
       <div class="drawer-head">
-        <h2 id="drawer-rollout-title">新建灰度发布</h2>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <h2 id="drawer-rollout-title">新建灰度发布</h2>
+          <span class="badge badge-warn hidden" id="ro-drawer-mode-badge">自动灰度已关闭</span>
+        </div>
         <button class="icon-btn" data-close-drawer="drawer-rollout" type="button" aria-label="关闭">
           <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>

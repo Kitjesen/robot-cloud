@@ -75,6 +75,15 @@ pub struct Config {
     pub signed_url_ttl_seconds: u64,
     pub app_download_base_url: Option<String>,
     pub app_download_accel_prefix: Option<String>,
+    pub rollout_auto_dispatch: bool,
+}
+
+fn parse_truthy_flag(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "yes"))
+}
+
+pub fn parse_rollout_auto_dispatch(raw: Option<&str>) -> bool {
+    parse_truthy_flag(raw)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +239,10 @@ pub struct ReleaseSummary {
     pub changelog: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle_object_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -316,6 +329,23 @@ struct ListJobsQuery {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AgentReadJobQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentJobStatusResponse {
+    pub job_id: String,
+    pub device_id: String,
+    pub phase: String,
+    pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ManifestEnvelope>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AndroidAppReleaseTemplate {
@@ -388,6 +418,23 @@ pub struct AndroidAppLatestResponse {
     pub apk_size_bytes: u64,
     pub download_url: String,
     pub published_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidAppReleaseSummary {
+    pub channel: String,
+    pub version_name: String,
+    pub version_code: u64,
+    pub object_key: String,
+    pub sha256: String,
+    pub published_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidAppReleasesResponse {
+    pub releases: Vec<AndroidAppReleaseSummary>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -484,6 +531,49 @@ pub struct DeviceRtLoopInfo {
     pub ticks: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSafetySnapshot {
+    #[serde(
+        default,
+        alias = "motor_output_enabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub motor_output_enabled: Option<bool>,
+    #[serde(default, alias = "cms_state", skip_serializing_if = "Option::is_none")]
+    pub cms_state: Option<String>,
+    #[serde(default, alias = "vbus_min_v", skip_serializing_if = "Option::is_none")]
+    pub vbus_min_v: Option<f32>,
+    #[serde(
+        default,
+        alias = "battery_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub battery_percent: Option<u8>,
+    #[serde(
+        default,
+        alias = "online_mask",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub online_mask: Option<u16>,
+    #[serde(default, alias = "imu_fresh", skip_serializing_if = "Option::is_none")]
+    pub imu_fresh: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLocalJobSnapshot {
+    #[serde(alias = "job_id")]
+    pub job_id: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(alias = "release_id")]
+    pub release_id: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceStatusReportRequest {
@@ -507,6 +597,22 @@ pub struct DeviceStatusReportRequest {
     pub policies: Vec<DevicePolicyInfo>,
     #[serde(default, alias = "rt_loop", skip_serializing_if = "Option::is_none")]
     pub rt_loop: Option<DeviceRtLoopInfo>,
+    #[serde(
+        default,
+        alias = "agent_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_version: Option<String>,
+    #[serde(
+        default,
+        alias = "agent_git_sha",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<DeviceSafetySnapshot>,
+    #[serde(default, alias = "local_job", skip_serializing_if = "Option::is_none")]
+    pub local_job: Option<DeviceLocalJobSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +639,14 @@ pub struct DeviceStatusRecord {
     pub policies: Vec<DevicePolicyInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rt_loop: Option<DeviceRtLoopInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<DeviceSafetySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_job: Option<DeviceLocalJobSnapshot>,
 }
 
 #[derive(Clone)]
@@ -588,7 +702,7 @@ pub fn build_router(config: Config) -> Result<Router> {
         .route("/v1/releases/bundle", post(create_bundle_release))
         .route(
             "/v1/apps/android/releases",
-            post(publish_android_app_release),
+            post(publish_android_app_release).get(list_android_app_releases),
         )
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/status", get(list_device_statuses))
@@ -626,6 +740,10 @@ pub fn build_router(config: Config) -> Result<Router> {
         .route(
             "/v1/agent/devices/{device_id}/next-job",
             get(agent_next_job),
+        )
+        .route(
+            "/v1/agent/devices/{device_id}/jobs/{job_id}",
+            get(agent_read_job),
         )
         .route(
             "/v1/agent/devices/{device_id}/jobs/{job_id}/report",
@@ -716,13 +834,14 @@ pub async fn run(config: Config, bind: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-async fn health() -> Response {
+async fn health(State(state): State<AppState>) -> Response {
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "service": "doso-ota-release",
             "version": env!("CARGO_PKG_VERSION"),
-            "ready": true
+            "ready": true,
+            "rolloutAutoDispatch": state.config.rollout_auto_dispatch
         })),
     )
         .into_response()
@@ -940,6 +1059,88 @@ async fn publish_android_app_release(
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
     (StatusCode::OK, Json(template)).into_response()
+}
+
+fn load_all_android_app_releases(root: &FsPath) -> Result<Vec<AndroidAppReleaseSummary>> {
+    let base_dir = root.join("apps").join("android");
+    if !base_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut by_key: BTreeMap<(String, u64, String), AndroidAppReleaseSummary> = BTreeMap::new();
+    for channel_entry in fs::read_dir(&base_dir)? {
+        let channel_entry = channel_entry?;
+        let channel_name = channel_entry.file_name();
+        if channel_name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let channel_path = channel_entry.path();
+        if !channel_path.is_dir() {
+            continue;
+        }
+        for file_entry in fs::read_dir(&channel_path)? {
+            let file_entry = file_entry?;
+            let fname = file_entry.file_name();
+            if fname.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = file_entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(tpl) = serde_json::from_slice::<AndroidAppReleaseTemplate>(&bytes) else {
+                continue;
+            };
+            let object_key = tpl.object_key.trim().trim_start_matches('/').to_string();
+            if object_key.is_empty() {
+                continue;
+            }
+            let channel = if tpl.channel.trim().is_empty() {
+                channel_name.to_string_lossy().into_owned()
+            } else {
+                tpl.channel.trim().to_string()
+            };
+            let dedup_key = (channel.clone(), tpl.version_code, object_key.clone());
+            let candidate = AndroidAppReleaseSummary {
+                channel,
+                version_name: tpl.version_name,
+                version_code: tpl.version_code,
+                object_key,
+                sha256: tpl.apk_sha256.to_ascii_lowercase(),
+                published_at_ms: tpl.published_at_ms,
+            };
+            by_key
+                .entry(dedup_key)
+                .and_modify(|existing| {
+                    if candidate.published_at_ms > existing.published_at_ms {
+                        *existing = candidate.clone();
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+    let mut releases: Vec<AndroidAppReleaseSummary> = by_key.into_values().collect();
+    releases.sort_by(|a, b| {
+        a.channel
+            .cmp(&b.channel)
+            .then_with(|| b.version_code.cmp(&a.version_code))
+            .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+            .then_with(|| a.object_key.cmp(&b.object_key))
+    });
+    Ok(releases)
+}
+
+async fn list_android_app_releases(State(state): State<AppState>) -> Response {
+    match load_all_android_app_releases(&state.config.root) {
+        Ok(releases) => (
+            StatusCode::OK,
+            Json(AndroidAppReleasesResponse { releases }),
+        )
+            .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
 }
 
 fn validate_public_selector(raw: Option<&str>, default_val: &str, code: &str) -> Result<String> {
@@ -1529,6 +1730,10 @@ async fn agent_report_device_status(
         slots: report.slots,
         policies: report.policies,
         rt_loop: report.rt_loop,
+        agent_version: report.agent_version,
+        agent_git_sha: report.agent_git_sha,
+        safety: report.safety,
+        local_job: report.local_job,
     };
     if let Err(error) = persist_device_status(&state.config.root, &record) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
@@ -1629,7 +1834,32 @@ fn summary_from_template(template: &ReleaseTemplate) -> ReleaseSummary {
         bundle_items,
         changelog: template.changelog.clone(),
         published_at_ms: template.published_at_ms,
+        object_key: None,
+        bundle_object_keys: Vec::new(),
     }
+}
+
+fn summary_with_object_keys(template: &ReleaseTemplate) -> ReleaseSummary {
+    let mut summary = summary_from_template(template);
+    let clean_obj = template.object_key.trim().trim_start_matches('/');
+    if !clean_obj.is_empty() {
+        summary.object_key = Some(clean_obj.to_string());
+    }
+    let mut bundle_keys = BTreeSet::new();
+    for val in template.bundle_object_keys.values() {
+        let clean = val.trim().trim_start_matches('/');
+        if !clean.is_empty() {
+            bundle_keys.insert(clean.to_string());
+        }
+    }
+    if let Some(delta_key) = template.delta_object_key.as_deref() {
+        let clean = delta_key.trim().trim_start_matches('/');
+        if !clean.is_empty() {
+            bundle_keys.insert(clean.to_string());
+        }
+    }
+    summary.bundle_object_keys = bundle_keys.into_iter().collect();
+    summary
 }
 
 fn normalize_requires_map(raw: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
@@ -1846,14 +2076,27 @@ fn validate_and_normalize_release_template(
                 );
             }
             if template.manifest.artifact_type == ArtifactType::ComponentRelease {
-                ensure!(
-                    template
-                        .manifest
-                        .component
-                        .as_deref()
-                        .is_some_and(|c| !c.trim().is_empty() && c.trim() != "ota"),
-                    "component_invalid"
-                );
+                let comp = template
+                    .manifest
+                    .component
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .context("component_invalid")?;
+                doso_ota::validate_component_name(comp)
+                    .map_err(|_| anyhow::anyhow!("component_invalid"))?;
+                let comp_owned = comp.to_string();
+                template.manifest.component = Some(comp_owned.clone());
+                if let Some(raw_unit) = template.manifest.systemd_unit.take() {
+                    let trimmed = raw_unit.trim();
+                    if !trimmed.is_empty() {
+                        doso_ota::validate_unit_name(trimmed)?;
+                        template.manifest.systemd_unit = Some(trimmed.to_string());
+                    }
+                }
+                if comp_owned == "ota" && template.manifest.systemd_unit.is_none() {
+                    template.manifest.systemd_unit = Some(doso_ota::DEFAULT_OTA_UNIT.to_string());
+                }
             }
         }
     }
@@ -2423,10 +2666,7 @@ async fn cancel_job(
     if job.phase == "cancelled" {
         return (StatusCode::OK, Json(job)).into_response();
     }
-    if !matches!(
-        job.phase.as_str(),
-        "scheduled" | "downloading" | "waiting_safe_window"
-    ) {
+    if !is_pre_switch_phase(&job.phase) {
         return error_response(StatusCode::CONFLICT, "job_not_cancellable");
     }
     let now = now_ms();
@@ -2454,6 +2694,77 @@ async fn cancel_job(
     (StatusCode::OK, Json(cancelled_job)).into_response()
 }
 
+async fn agent_read_job(
+    State(state): State<AppState>,
+    Path((device_id, job_id)): Path<(String, String)>,
+    Query(query): Query<AgentReadJobQuery>,
+) -> Response {
+    let clean_id = match validate_device_id(&device_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let registry = match load_effective_registry(&state.config.root, &state.config.device_registry)
+    {
+        Ok(reg) => reg,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
+    let Some(device) = registry.get(&clean_id).filter(|d| d.enabled).cloned() else {
+        return error_response(StatusCode::NOT_FOUND, "device_not_found");
+    };
+
+    let want_refresh = parse_truthy_flag(query.refresh.as_deref());
+    let mut jobs = state.jobs.lock().await;
+    let Some(job) = jobs
+        .get_mut(&job_id)
+        .filter(|job| job.device_id == clean_id)
+    else {
+        return error_response(StatusCode::NOT_FOUND, "job_not_found");
+    };
+
+    let terminal = is_terminal_phase(&job.phase);
+    let manifest = if want_refresh && !terminal && is_pre_switch_phase(&job.phase) {
+        let now = now_ms();
+        let template = match load_release_template(&state.config.root, &job.release_id) {
+            Ok(template) => template,
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        let envelope = match build_signed_envelope(
+            &state.config,
+            &state.signing_key,
+            template,
+            now,
+            Some(&device.hardware_revision),
+        ) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        job.manifest = envelope.clone();
+        job.updated_at_ms = now;
+        if let Err(error) = persist_job(&state.config.root, job) {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        }
+        Some(envelope)
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(AgentJobStatusResponse {
+            job_id: job.job_id.clone(),
+            device_id: job.device_id.clone(),
+            phase: job.phase.clone(),
+            terminal,
+            manifest,
+        }),
+    )
+        .into_response()
+}
+
 async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<String>) -> Response {
     let clean_id = match validate_device_id(&device_id) {
         Ok(id) => id.to_string(),
@@ -2472,7 +2783,9 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
     if let Some(next_id) = jobs
         .values()
         .filter(|job| {
-            job.device_id == clean_id && matches!(job.phase.as_str(), "scheduled" | "downloading")
+            job.device_id == clean_id
+                && matches!(job.phase.as_str(), "scheduled" | "downloading")
+                && (state.config.rollout_auto_dispatch || job.rollout_id.is_none())
         })
         .min_by_key(|job| job.created_at_ms)
         .map(|job| job.job_id.clone())
@@ -2504,6 +2817,11 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
             }
         }
         return (StatusCode::OK, Json(job.clone())).into_response();
+    }
+
+    // Server-side kill-switch: never auto-dispatch rollout jobs unless explicitly enabled.
+    if !state.config.rollout_auto_dispatch {
+        return StatusCode::NO_CONTENT.into_response();
     }
 
     // Do not auto-assign a rollout job if the device already has another active job in flight.
@@ -2635,7 +2953,18 @@ async fn agent_report_job(
         return error_response(StatusCode::NOT_FOUND, "job_not_found");
     };
     if is_terminal_phase(&job.phase) && job.phase != report.phase {
-        return error_response(StatusCode::CONFLICT, "job_already_terminal");
+        let cloud_phase = job.phase.clone();
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "job_already_terminal",
+                    "message": format!("job is already in terminal phase '{cloud_phase}'"),
+                    "cloudPhase": cloud_phase
+                }
+            })),
+        )
+            .into_response();
     }
     let now = now_ms();
     job.phase = report.phase;
@@ -2731,7 +3060,11 @@ async fn create_rollout(
         target_tags: req.target_tags,
         stages: req.stages,
         circuit_breaker: req.circuit_breaker,
-        status: RolloutStatus::Active,
+        status: if state.config.rollout_auto_dispatch {
+            RolloutStatus::Active
+        } else {
+            RolloutStatus::PausedManual
+        },
         current_stage_index: 0,
         created_at_ms: now,
         updated_at_ms: now,
@@ -2768,7 +3101,16 @@ async fn list_rollouts(State(state): State<AppState>) -> Response {
         views.push(build_rollout_view(campaign));
     }
     views.sort_by_key(|v| (v.campaign.created_at_ms, v.campaign.rollout_id.clone()));
-    (StatusCode::OK, Json(views)).into_response()
+    let mut resp = (StatusCode::OK, Json(views)).into_response();
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-rollout-auto-dispatch"),
+        header::HeaderValue::from_static(if state.config.rollout_auto_dispatch {
+            "true"
+        } else {
+            "false"
+        }),
+    );
+    resp
 }
 
 async fn get_rollout(State(state): State<AppState>, Path(rollout_id): Path<String>) -> Response {
@@ -3058,6 +3400,13 @@ async fn agent_report_command(
     (StatusCode::OK, Json(updated)).into_response()
 }
 
+fn is_pre_switch_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "scheduled" | "downloading" | "verifying" | "waiting_safe_window"
+    )
+}
+
 fn is_active_phase(phase: &str) -> bool {
     matches!(
         phase,
@@ -3186,15 +3535,26 @@ fn build_signed_envelope(
         // before Ed25519 signing so legacy on-robot doso-ota binaries verify seamlessly.
         template.manifest.hardware_revision = dev_hw.to_string();
     }
-    let default_ttl_ms = (config.signed_url_ttl_seconds.max(60) as i64).saturating_mul(1000);
+    if template.manifest.artifact_type == ArtifactType::ComponentRelease
+        && template.manifest.component.as_deref().map(str::trim) == Some("ota")
+        && template
+            .manifest
+            .systemd_unit
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        template.manifest.systemd_unit = Some(doso_ota::DEFAULT_OTA_UNIT.to_string());
+    }
+    let signed_url_ttl_ms = (config.signed_url_ttl_seconds.max(60) as i64).saturating_mul(1000);
     let template_ttl_ms = template
         .manifest
         .expires_at_ms
         .saturating_sub(template.manifest.issued_at_ms);
     let ttl_ms = if template_ttl_ms > 0 {
-        template_ttl_ms
+        template_ttl_ms.min(signed_url_ttl_ms)
     } else {
-        default_ttl_ms
+        signed_url_ttl_ms
     };
     let now_secs = now_ms / 1000;
     template.manifest.issued_at_ms = now_ms.saturating_sub(MANIFEST_CLOCK_SKEW_LEEWAY_MS);
@@ -3282,7 +3642,7 @@ fn load_all_releases(root: &FsPath) -> Result<Vec<ReleaseSummary>> {
             continue;
         }
         let template: ReleaseTemplate = serde_json::from_slice(&fs::read(path)?)?;
-        output.push(summary_from_template(&template));
+        output.push(summary_with_object_keys(&template));
     }
     output.sort_by(|a, b| {
         a.sequence
@@ -3483,6 +3843,7 @@ mod tests {
             signed_url_ttl_seconds: 1800,
             app_download_base_url: None,
             app_download_accel_prefix: None,
+            rollout_auto_dispatch: false,
         };
         (config, key)
     }
@@ -3528,6 +3889,7 @@ mod tests {
             signed_url_ttl_seconds: 600,
             app_download_base_url: None,
             app_download_accel_prefix: None,
+            rollout_auto_dispatch: false,
         };
         let url = oss_signed_url(&config, "firmware/qa/a.bundle", 1_700_000_000).unwrap();
         assert!(
@@ -4121,13 +4483,14 @@ mod tests {
             "prod-2": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod", "tags": ["dog3"] },
             "prod-legacy": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
         });
-        let (config, _key) = write_test_env(
+        let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
             base_template_manifest("rel-canary-1", 0, 0),
             "firmware/qa/rel-canary-1/brainstem.tar.gz",
             "rel-canary-1",
         );
+        config.rollout_auto_dispatch = true;
         let token = config.verify_api_token.clone();
         let app = build_router(config.clone()).unwrap();
 
@@ -4486,13 +4849,14 @@ mod tests {
             "canary-a": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary", "tags": [] },
             "prod-a": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod", "tags": [] }
         });
-        let (config, _key) = write_test_env(
+        let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
             base_template_manifest("rel-auto-1", 0, 0),
             "firmware/qa/rel-auto-1/brainstem.tar.gz",
             "rel-auto-1",
         );
+        config.rollout_auto_dispatch = true;
         let token = config.verify_api_token.clone();
         let app = build_router(config).unwrap();
 
@@ -4775,13 +5139,14 @@ mod tests {
         let devices = serde_json::json!({
             "prod-only": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod" }
         });
-        let (config, _key) = write_test_env(
+        let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
             base_template_manifest("rel-empty-stage", 0, 0),
             "firmware/qa/rel-empty-stage/brainstem.tar.gz",
             "rel-empty-stage",
         );
+        config.rollout_auto_dispatch = true;
         let token = config.verify_api_token.clone();
         let app = build_router(config).unwrap();
 
@@ -4883,13 +5248,14 @@ mod tests {
         let devices = serde_json::json!({
             "canary-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary" }
         });
-        let (config, _key) = write_test_env(
+        let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
             base_template_manifest("rel-cancel-1", 0, 0),
             "firmware/qa/rel-cancel-1/brainstem.tar.gz",
             "rel-cancel-1",
         );
+        config.rollout_auto_dispatch = true;
         let token = config.verify_api_token.clone();
         let app = build_router(config).unwrap();
 
@@ -5959,7 +6325,7 @@ mod tests {
     {
         let dir = TestDir::new();
         let token = "test-bearer-token-1234567890";
-        let (cfg, signing_key) = write_test_env(
+        let (mut cfg, signing_key) = write_test_env(
             dir.path(),
             serde_json::json!({
                 "dog-rdk": {
@@ -6000,6 +6366,7 @@ mod tests {
             "firmware/qa/brainstem-0.0.6-qa/brainstem.tar.gz",
             "brainstem-0.0.6-qa",
         );
+        cfg.rollout_auto_dispatch = true;
         let verifying_key = signing_key.verifying_key();
         let app = build_router(cfg).unwrap();
 
@@ -6490,5 +6857,1581 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn releases_endpoint_exposes_object_keys_while_public_firmware_latest_never_does() {
+        let dir = TestDir::new();
+        let mut stable_bs = base_template_manifest("rel-bs-stable", 0, 0);
+        stable_bs["channel"] = serde_json::json!("stable");
+        stable_bs["sequence"] = serde_json::json!(10);
+        let (config, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dev-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            stable_bs,
+            "firmware/stable/rel-bs-stable/brainstem.tar.gz",
+            "rel-bs-stable",
+        );
+        let token = config.verify_api_token.clone();
+        let app = build_router(config).unwrap();
+
+        let mut voice_m = base_template_manifest("rel-voice-stable", 0, 0);
+        voice_m["channel"] = serde_json::json!("stable");
+        voice_m["artifactType"] = serde_json::json!("component_release");
+        voice_m["component"] = serde_json::json!("voice");
+        voice_m["version"] = serde_json::json!("0.7.0");
+        voice_m["sequence"] = serde_json::json!(11);
+        let r_voice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": voice_m,
+                            "objectKey": "components/voice/stable/rel-voice-stable/voice.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_voice.status(), StatusCode::CREATED);
+
+        let r_bundle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bundle")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "bundle-stable-p01",
+                            "version": "2.1.0",
+                            "sequence": 20,
+                            "channel": "stable",
+                            "sourceReleaseIds": ["rel-bs-stable", "rel-voice-stable"]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle.status(), StatusCode::CREATED);
+
+        // Authenticated GET /v1/releases populates objectKey & bundleObjectKeys.
+        let r_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_all.status(), StatusCode::OK);
+        let all_json: Vec<serde_json::Value> = serde_json::from_slice(
+            &axum::body::to_bytes(r_all.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let bs_entry = all_json
+            .iter()
+            .find(|r| r["releaseId"] == "rel-bs-stable")
+            .unwrap();
+        assert_eq!(
+            bs_entry["objectKey"],
+            "firmware/stable/rel-bs-stable/brainstem.tar.gz"
+        );
+        assert!(bs_entry.get("bundleObjectKeys").is_none());
+
+        let bundle_entry = all_json
+            .iter()
+            .find(|r| r["releaseId"] == "bundle-stable-p01")
+            .unwrap();
+        assert!(bundle_entry.get("objectKey").is_none());
+        let bundle_keys: Vec<&str> = bundle_entry["bundleObjectKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            bundle_keys,
+            vec![
+                "components/voice/stable/rel-voice-stable/voice.tar.gz",
+                "firmware/stable/rel-bs-stable/brainstem.tar.gz",
+            ]
+        );
+
+        // Device-scoped releases route does NOT expose internal object keys.
+        let r_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/devices/dev-1/firmware/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dev.status(), StatusCode::OK);
+        let dev_text = String::from_utf8(
+            axum::body::to_bytes(r_dev.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!dev_text.contains("objectKey"));
+        assert!(!dev_text.contains("bundleObjectKeys"));
+
+        // CRITICAL: Unauthenticated GET /v1/public/firmware/latest NEVER exposes objectKey or bundleObjectKeys.
+        let r_pub = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER+01&hardware_revision=rdk-s100p")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub.status(), StatusCode::OK);
+        let pub_bytes = axum::body::to_bytes(r_pub.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let pub_text = String::from_utf8(pub_bytes.to_vec()).unwrap();
+        assert!(!pub_text.contains("\"objectKey\""));
+        assert!(!pub_text.contains("\"bundleObjectKeys\""));
+        let pub_json: serde_json::Value = serde_json::from_slice(&pub_bytes).unwrap();
+        assert!(pub_json["release"].get("objectKey").is_none());
+        assert!(pub_json["release"].get("bundleObjectKeys").is_none());
+        for rel in pub_json["availableReleases"].as_array().unwrap() {
+            assert!(rel.get("objectKey").is_none());
+            assert!(rel.get("bundleObjectKeys").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn android_app_releases_admin_endpoint_scans_all_channels_and_requires_auth() {
+        let dir = TestDir::new();
+        let (config, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({}),
+            base_template_manifest("rel-1", 0, 0),
+            "firmware/qa/rel-1/brainstem.tar.gz",
+            "rel-1",
+        );
+        let token = config.verify_api_token.clone();
+        let app = build_router(config).unwrap();
+
+        // 1. Unauthenticated GET /v1/apps/android/releases -> 401.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/apps/android/releases")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Empty directory -> 200 OK { "releases": [] }.
+        let r_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/apps/android/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), StatusCode::OK);
+        let empty_body: AndroidAppReleasesResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_empty.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(empty_body.releases.is_empty());
+
+        // 3. Publish prod + qa releases, plus a historical manifest and a corrupt file.
+        for (ch, ver_name, ver_code, key, sha) in [
+            (
+                "prod",
+                "1.2.0",
+                120u64,
+                "apps/android/prod/1.2.0/doso-1.2.0-vc120.apk",
+                "1".repeat(64),
+            ),
+            (
+                "qa",
+                "1.3.0-qa",
+                130u64,
+                "apps/android/qa/1.3.0-qa/doso-1.3.0-vc130.apk",
+                "2".repeat(64),
+            ),
+        ] {
+            let r_pub = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/apps/android/releases")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "channel": ch,
+                                "versionName": ver_name,
+                                "versionCode": ver_code,
+                                "apkSha256": sha,
+                                "apkSizeBytes": 20_000_000,
+                                "objectKey": key
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_pub.status(), StatusCode::OK);
+        }
+
+        // Write an additional historical prod manifest and a malformed file.
+        let prod_dir = dir.path().join("apps").join("android").join("prod");
+        fs::write(
+            prod_dir.join("vc110.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "channel": "prod",
+                "versionName": "1.1.0",
+                "versionCode": 110,
+                "apkSha256": "3".repeat(64),
+                "apkSizeBytes": 19_000_000,
+                "objectKey": "apps/android/prod/1.1.0/doso-1.1.0-vc110.apk",
+                "publishedAtMs": 1_700_000_000_000i64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(prod_dir.join("corrupt.json"), b"{not-json").unwrap();
+
+        let r_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/apps/android/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_list.status(), StatusCode::OK);
+        let list_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_list.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let arr = list_val["releases"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["channel"], "prod");
+        assert_eq!(arr[0]["versionName"], "1.2.0");
+        assert_eq!(arr[0]["versionCode"], 120);
+        assert_eq!(
+            arr[0]["objectKey"],
+            "apps/android/prod/1.2.0/doso-1.2.0-vc120.apk"
+        );
+        assert_eq!(arr[0]["sha256"], "1".repeat(64));
+        assert!(arr[0]["publishedAtMs"].as_i64().unwrap() > 0);
+        assert_eq!(arr[1]["channel"], "prod");
+        assert_eq!(arr[1]["versionCode"], 110);
+        assert_eq!(arr[2]["channel"], "qa");
+        assert_eq!(arr[2]["versionCode"], 130);
+
+        // Existing GET /v1/apps/android/latest still works unchanged.
+        let r_latest = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/apps/android/latest?channel=prod&version_code=100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_latest.status(), StatusCode::OK);
+        let latest: AndroidAppLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_latest.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(latest.version_code, 120);
+        assert!(latest.update_available);
+    }
+
+    #[test]
+    fn parse_rollout_auto_dispatch_defaults_false_and_accepts_only_explicit_truthy_values() {
+        for raw in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some("no"),
+            Some("True"),
+            Some("YES"),
+            Some("2"),
+        ] {
+            assert!(
+                !parse_rollout_auto_dispatch(raw),
+                "expected false for {raw:?}"
+            );
+        }
+        for raw in [
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some(" true "),
+        ] {
+            assert!(
+                parse_rollout_auto_dispatch(raw),
+                "expected true for {raw:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollout_auto_dispatch_disabled_by_default_blocks_rollout_jobs_but_allows_manual_push()
+    {
+        let dir = TestDir::new();
+        let devices = serde_json::json!({
+            "canary-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary" },
+            "manual-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod" }
+        });
+        let (config, _key) = write_test_env(
+            dir.path(),
+            devices,
+            base_template_manifest("rel-killswitch", 0, 0),
+            "firmware/qa/rel-killswitch/brainstem.tar.gz",
+            "rel-killswitch",
+        );
+        assert!(!config.rollout_auto_dispatch);
+        let token = config.verify_api_token.clone();
+        let app = build_router(config.clone()).unwrap();
+
+        // /health exposes rolloutAutoDispatch=false.
+        let r_health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_health.status(), StatusCode::OK);
+        let health_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_health.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health_json["rolloutAutoDispatch"], false);
+
+        // Creating a rollout when disabled starts in paused_manual.
+        let r_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "rolloutId": "ro-paused-default",
+                            "releaseId": "rel-killswitch",
+                            "stages": [{ "name": "canary", "ring": "canary", "percent": 100 }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_create.status(), StatusCode::CREATED);
+        let created: RolloutView = serde_json::from_slice(
+            &axum::body::to_bytes(r_create.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.campaign.status, RolloutStatus::PausedManual);
+
+        // GET /v1/rollouts preserves array body and sets X-Rollout-Auto-Dispatch header.
+        let r_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/rollouts")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_list.status(), StatusCode::OK);
+        assert_eq!(
+            r_list.headers().get("x-rollout-auto-dispatch").unwrap(),
+            "false"
+        );
+
+        // Even if the rollout is resumed to Active, agent_next_job MUST NOT dispatch rollout jobs.
+        let r_resume = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts/ro-paused-default/resume")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_resume.status(), StatusCode::OK);
+
+        let r_next_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/canary-1/next-job")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_next_blocked.status(), StatusCode::NO_CONTENT);
+
+        // Explicit single-device manual job STILL dispatches normally.
+        let r_manual = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/manual-1/firmware/jobs")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"releaseId":"rel-killswitch","idempotencyKey":"idem-manual-1"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_manual.status(), StatusCode::ACCEPTED);
+        let manual_job: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_manual.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let r_manual_next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/manual-1/next-job")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_manual_next.status(), StatusCode::OK);
+        let polled_manual: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_manual_next.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(polled_manual.job_id, manual_job.job_id);
+        assert!(polled_manual.rollout_id.is_none());
+
+        // When enabled on reload, /health and /v1/rollouts reflect true and rollout job dispatches,
+        // and if disabled again while that rollout job is still scheduled, next-job blocks it too.
+        let mut enabled_cfg = config.clone();
+        enabled_cfg.rollout_auto_dispatch = true;
+        let app_enabled = build_router(enabled_cfg).unwrap();
+        let r_health_on = app_enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let health_on: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_health_on.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health_on["rolloutAutoDispatch"], true);
+
+        let r_rollout_job = app_enabled
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/canary-1/next-job")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rollout_job.status(), StatusCode::OK);
+
+        // Reload with rollout_auto_dispatch=false: existing scheduled rollout job is NOT dispatched.
+        let app_disabled_again = build_router(config).unwrap();
+        let r_existing_ro_blocked = app_disabled_again
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/canary-1/next-job")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_existing_ro_blocked.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn agent_job_status_sync_refresh_verifying_cancel_409_cloud_phase_and_ttl_clamp() {
+        let dir = TestDir::new();
+        // Template TTL (24h) is much longer than signed_url_ttl_seconds (600s) -> must be clamped.
+        let long_ttl_manifest = base_template_manifest("rel-p04", 1_000, 1_000 + 86_400_000);
+        let (mut config, key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dev-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true },
+                "dev-2": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            long_ttl_manifest,
+            "firmware/qa/rel-p04/brainstem.tar.gz",
+            "rel-p04",
+        );
+        config.signed_url_ttl_seconds = 600;
+        let token = config.verify_api_token.clone();
+        let app = build_router(config).unwrap();
+
+        let before_ms = now_ms();
+        let r_start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dev-1/firmware/jobs")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"releaseId":"rel-p04","idempotencyKey":"idem-p04-1"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_ms = now_ms();
+        assert_eq!(r_start.status(), StatusCode::ACCEPTED);
+        let job1: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_start.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let m1 = job1.manifest.decode(&key.verifying_key()).unwrap();
+        assert!(
+            m1.expires_at_ms >= before_ms + 600_000 && m1.expires_at_ms <= after_ms + 600_000,
+            "manifest expires_at_ms={} must be clamped to signed_url_ttl_ms (600_000)",
+            m1.expires_at_ms
+        );
+
+        // Unauthenticated agent job status -> 401.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/agent/devices/dev-1/jobs/{}", job1.job_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong device or nonexistent job -> 404.
+        let r_wrong_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/agent/devices/dev-2/jobs/{}", job1.job_id))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_wrong_dev.status(), StatusCode::NOT_FOUND);
+
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/dev-1/jobs/nonexistent-job")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        // Without ?refresh=1 -> returns status without manifest.
+        let r_status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/agent/devices/dev-1/jobs/{}", job1.job_id))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_status.status(), StatusCode::OK);
+        let status_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_status.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_val["jobId"], job1.job_id);
+        assert_eq!(status_val["deviceId"], "dev-1");
+        assert_eq!(status_val["phase"], "scheduled");
+        assert_eq!(status_val["terminal"], false);
+        assert!(status_val.get("manifest").is_none());
+
+        // Move job1 to "verifying" and request ?refresh=1 -> returns freshly signed manifest.
+        let r_verifying = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/agent/devices/dev-1/jobs/{}/report",
+                        job1.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"phase":"verifying"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_verifying.status(), StatusCode::OK);
+
+        let refresh_before = now_ms();
+        let r_refreshed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/agent/devices/dev-1/jobs/{}?refresh=1",
+                        job1.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let refresh_after = now_ms();
+        assert_eq!(r_refreshed.status(), StatusCode::OK);
+        let refreshed: AgentJobStatusResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_refreshed.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refreshed.phase, "verifying");
+        assert!(!refreshed.terminal);
+        let env = refreshed.manifest.expect("manifest present on refresh=1");
+        let decoded = env.decode(&key.verifying_key()).unwrap();
+        assert_eq!(decoded.release_id, "rel-p04");
+        assert!(decoded.artifact_url.contains("Expires="));
+        assert!(
+            decoded.expires_at_ms >= refresh_before + 600_000
+                && decoded.expires_at_ms <= refresh_after + 600_000
+        );
+
+        // Cancel while in "verifying" -> 200 OK, phase="cancelled".
+        let r_cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/devices/dev-1/firmware/jobs/{}/cancel",
+                        job1.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cancel.status(), StatusCode::OK);
+        let cancelled: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_cancel.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancelled.phase, "cancelled");
+
+        // ?refresh=1 on terminal job omits manifest and returns terminal=true.
+        let r_term = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/agent/devices/dev-1/jobs/{}?refresh=1",
+                        job1.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_term.status(), StatusCode::OK);
+        let term_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_term.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(term_val["phase"], "cancelled");
+        assert_eq!(term_val["terminal"], true);
+        assert!(term_val.get("manifest").is_none());
+
+        // Reporting a non-matching phase to terminal job returns 409 with error.cloudPhase.
+        let r_conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/agent/devices/dev-1/jobs/{}/report",
+                        job1.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"phase":"waiting_safe_window"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_conflict.status(), StatusCode::CONFLICT);
+        let err_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_conflict.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_json["error"]["code"], "job_already_terminal");
+        assert_eq!(err_json["error"]["cloudPhase"], "cancelled");
+        assert!(
+            err_json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
+        );
+
+        // Start job2 and move to post-switch phase "installing": ?refresh=1 MUST NOT include manifest,
+        // and cancel MUST reject with 409.
+        let r_start2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dev-1/firmware/jobs")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"releaseId":"rel-p04","idempotencyKey":"idem-p04-2"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_start2.status(), StatusCode::ACCEPTED);
+        let job2: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_start2.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let r_inst = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/agent/devices/dev-1/jobs/{}/report",
+                        job2.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"phase":"installing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_inst.status(), StatusCode::OK);
+
+        let r_post_switch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/agent/devices/dev-1/jobs/{}?refresh=1",
+                        job2.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_post_switch.status(), StatusCode::OK);
+        let post_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_post_switch.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(post_val["phase"], "installing");
+        assert_eq!(post_val["terminal"], false);
+        assert!(post_val.get("manifest").is_none());
+
+        let r_cancel_inst = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/devices/dev-1/firmware/jobs/{}/cancel",
+                        job2.job_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cancel_inst.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn clear_recovery_remote_command_http_roundtrip() {
+        let dir = TestDir::new();
+        let (cfg, _) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dog-rec-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            base_template_manifest("rel-rec-1", 0, 0),
+            "firmware/stable/rel-rec-1/brainstem.tar.gz",
+            "rel-rec-1",
+        );
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        let r_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dog-rec-1/commands")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"clear_recovery","ttlSeconds":120}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_create.status(), StatusCode::ACCEPTED);
+        let created: RemoteCommand = serde_json::from_slice(
+            &axum::body::to_bytes(r_create.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.kind, RemoteCommandKind::ClearRecovery);
+        assert!(created.unit.is_none());
+        assert!(created.component.is_none());
+
+        let r_next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/dog-rec-1/next-command")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_next.status(), StatusCode::OK);
+        let next_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_next.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(next_val["kind"], "clear_recovery");
+        assert_eq!(next_val["status"], "dispatched");
+
+        let r_rep = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/agent/devices/dog-rec-1/commands/{}/report",
+                        created.command_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"status":"succeeded","output":"recovery cleared"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rep.status(), StatusCode::OK);
+        let done: RemoteCommand = serde_json::from_slice(
+            &axum::body::to_bytes(r_rep.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(done.status, RemoteCommandStatus::Succeeded);
+        assert_eq!(done.output.as_deref(), Some("recovery cleared"));
+    }
+
+    #[tokio::test]
+    async fn enriched_device_status_report_and_legacy_backward_compat() {
+        let dir = TestDir::new();
+        let (config, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dog-legacy": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true },
+                "dog-p06": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            base_template_manifest("rel-p06", 0, 0),
+            "firmware/qa/rel-p06/brainstem.tar.gz",
+            "rel-p06",
+        );
+        let token = config.verify_api_token.clone();
+        let app = build_router(config).unwrap();
+
+        // 1. Legacy agent omits agentVersion/agentGitSha/safety/localJob -> 200 OK, fields omitted.
+        let r_legacy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/agent/devices/dog-legacy/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "bootId": "boot-old",
+                            "firmwareVersion": "0.0.5",
+                            "brainstemReady": true,
+                            "strategyReady": true,
+                            "canReadOnly": false
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_legacy.status(), StatusCode::OK);
+        let legacy_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_legacy.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(legacy_val.get("agentVersion").is_none());
+        assert!(legacy_val.get("agentGitSha").is_none());
+        assert!(legacy_val.get("safety").is_none());
+        assert!(legacy_val.get("localJob").is_none());
+
+        // 2. Enriched agent POST with safety + agentVersion + agentGitSha + localJob.
+        let r_rich = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/agent/devices/dog-p06/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "bootId": "boot-rich",
+                            "firmwareVersion": "0.0.6",
+                            "releaseId": "rel-p06",
+                            "brainstemReady": true,
+                            "strategyReady": true,
+                            "canReadOnly": false,
+                            "agentVersion": "0.2.0",
+                            "agentGitSha": "99b917a",
+                            "safety": {
+                                "motorOutputEnabled": false,
+                                "cmsState": "grounded",
+                                "vbusMinV": 49.5,
+                                "batteryPercent": 82,
+                                "onlineMask": 4095,
+                                "imuFresh": true
+                            },
+                            "localJob": {
+                                "jobId": "job-local-1",
+                                "origin": "cloud",
+                                "releaseId": "rel-p06",
+                                "phase": "waiting_safe_window",
+                                "error": "vbus_below_44v"
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rich.status(), StatusCode::OK);
+
+        let r_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/devices/dog-p06/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_get.status(), StatusCode::OK);
+        let rec: DeviceStatusRecord = serde_json::from_slice(
+            &axum::body::to_bytes(r_get.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec.agent_version.as_deref(), Some("0.2.0"));
+        assert_eq!(rec.agent_git_sha.as_deref(), Some("99b917a"));
+        let safety = rec.safety.expect("safety present");
+        assert_eq!(safety.motor_output_enabled, Some(false));
+        assert_eq!(safety.cms_state.as_deref(), Some("grounded"));
+        assert_eq!(safety.vbus_min_v, Some(49.5));
+        assert_eq!(safety.battery_percent, Some(82));
+        assert_eq!(safety.online_mask, Some(4095));
+        assert_eq!(safety.imu_fresh, Some(true));
+        let local_job = rec.local_job.expect("localJob present");
+        assert_eq!(local_job.job_id, "job-local-1");
+        assert_eq!(local_job.origin, "cloud");
+        assert_eq!(local_job.release_id, "rel-p06");
+        assert_eq!(local_job.phase, "waiting_safe_window");
+        assert_eq!(local_job.error.as_deref(), Some("vbus_below_44v"));
+
+        // 3. Degraded heartbeat (brainstem down, no safety snapshot, localJob in recovery_required).
+        let r_degraded = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/agent/devices/dog-p06/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "firmwareVersion": "0.0.6",
+                            "brainstemReady": false,
+                            "strategyReady": false,
+                            "canReadOnly": false,
+                            "agentVersion": "0.2.0",
+                            "agentGitSha": "99b917a",
+                            "localJob": {
+                                "jobId": "job-rec-9",
+                                "origin": "cloud",
+                                "releaseId": "rel-p06",
+                                "phase": "recovery_required",
+                                "error": "rollback_health_failed"
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_degraded.status(), StatusCode::OK);
+        let deg_rec: DeviceStatusRecord = serde_json::from_slice(
+            &axum::body::to_bytes(r_degraded.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!deg_rec.brainstem_ready);
+        assert!(deg_rec.safety.is_none());
+        assert_eq!(
+            deg_rec.local_job.as_ref().map(|j| j.phase.as_str()),
+            Some("recovery_required")
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_standalone_ota_self_upgrade_registration_dispatch_and_strict_isolation() {
+        let dir = TestDir::new();
+        let (mut cfg, signing_key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dog-3": {
+                    "model": "THUNDER 01",
+                    "hardwareRevision": "rdk-s100p",
+                    "enabled": true,
+                    "ring": "canary",
+                    "tags": ["dog3"]
+                }
+            }),
+            serde_json::json!({
+                "manifestVersion": 1,
+                "releaseId": "brainstem-1.0.0-stable",
+                "channel": "stable",
+                "sequence": 100,
+                "version": "1.0.0",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "https://placeholder.invalid/bs",
+                "artifactSizeBytes": 4096,
+                "artifactSha256": "a".repeat(64),
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "brainstem_release"
+            }),
+            "firmware/stable/brainstem-1.0.0-stable/brainstem.tar.gz",
+            "brainstem-1.0.0-stable",
+        );
+        cfg.app_download_base_url = Some("https://api.dosorobotics.com/ota".into());
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        let ota_payload = serde_json::json!({
+            "manifest": {
+                "manifestVersion": 1,
+                "releaseId": "ota-0.1.1-stable",
+                "channel": "stable",
+                "sequence": 900,
+                "version": "0.1.1",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "arm64-universal",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "https://placeholder.invalid/signed-at-dispatch",
+                "artifactSizeBytes": 6_500_000,
+                "artifactSha256": "e".repeat(64),
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "component_release",
+                "component": "ota"
+            },
+            "objectKey": "components/ota/stable/ota-0.1.1-stable/ota.tar.gz"
+        });
+
+        // 1. Unauthenticated registration is rejected with 401.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ota_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Admin standalone component == "ota" registers cleanly and defaults systemdUnit to doso-ota.service.
+        let r_reg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ota_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_reg.status(), StatusCode::CREATED);
+        let summary: ReleaseSummary = serde_json::from_slice(
+            &axum::body::to_bytes(r_reg.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary.release_id, "ota-0.1.1-stable");
+        assert_eq!(summary.artifact_type, ArtifactType::ComponentRelease);
+        assert_eq!(summary.component.as_deref(), Some("ota"));
+
+        // Persisted template must have normalized systemdUnit = doso-ota.service.
+        let stored_tpl = load_release_template(dir.path(), "ota-0.1.1-stable").unwrap();
+        assert_eq!(
+            stored_tpl.manifest.systemd_unit.as_deref(),
+            Some("doso-ota.service")
+        );
+
+        // Idempotent retry succeeds with 200 OK.
+        let r_retry = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ota_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_retry.status(), StatusCode::OK);
+
+        // Explicit custom systemdUnit override is preserved when valid.
+        let mut custom_unit_payload = ota_payload.clone();
+        custom_unit_payload["manifest"]["releaseId"] = serde_json::json!("ota-0.1.2-qa");
+        custom_unit_payload["manifest"]["channel"] = serde_json::json!("qa");
+        custom_unit_payload["manifest"]["systemdUnit"] =
+            serde_json::json!("doso-ota-canary.service");
+        custom_unit_payload["objectKey"] =
+            serde_json::json!("components/ota/qa/ota-0.1.2-qa/ota.tar.gz");
+        let r_custom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&custom_unit_payload).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_custom.status(), StatusCode::CREATED);
+        let stored_custom = load_release_template(dir.path(), "ota-0.1.2-qa").unwrap();
+        assert_eq!(
+            stored_custom.manifest.systemd_unit.as_deref(),
+            Some("doso-ota-canary.service")
+        );
+
+        // Invalid systemdUnit or invalid component name is rejected with 400.
+        let mut bad_unit_payload = ota_payload.clone();
+        bad_unit_payload["manifest"]["releaseId"] = serde_json::json!("ota-bad-unit");
+        bad_unit_payload["manifest"]["systemdUnit"] = serde_json::json!("../evil.service");
+        let r_bad_unit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_unit_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_unit.status(), StatusCode::BAD_REQUEST);
+
+        let mut bad_comp_payload = ota_payload.clone();
+        bad_comp_payload["manifest"]["releaseId"] = serde_json::json!("ota-bad-comp");
+        bad_comp_payload["manifest"]["component"] = serde_json::json!("BadComp");
+        let r_bad_comp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_comp_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_comp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Single-device manual job dispatch succeeds with signed OSS URL and doso-ota.service.
+        let r_job = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dog-3/firmware/jobs")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "ota-0.1.1-stable",
+                            "idempotencyKey": "idem-ota-self-upgrade-dog3"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_job.status(), StatusCode::ACCEPTED);
+        let job: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_job.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(job.release_id, "ota-0.1.1-stable");
+        assert_eq!(job.phase, "scheduled");
+        let decoded = job.manifest.decode(&signing_key.verifying_key()).unwrap();
+        assert_eq!(decoded.artifact_type, ArtifactType::ComponentRelease);
+        assert_eq!(decoded.component.as_deref(), Some("ota"));
+        assert_eq!(decoded.systemd_unit.as_deref(), Some("doso-ota.service"));
+        assert_eq!(decoded.hardware_revision, "rdk-s100p");
+        assert!(
+            decoded
+                .artifact_url
+                .contains("/components/ota/stable/ota-0.1.1-stable/ota.tar.gz?")
+        );
+        // LAN direct OTA / public catalog must still reject component == "ota".
+        assert!(!doso_ota::is_public_direct_ota_allowed(&decoded));
+
+        // 4. ReleaseBundle containing component == "ota" is strictly rejected via BOTH endpoints.
+        let r_bundle_compose = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bundle")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "bundle-with-ota-1",
+                            "version": "1.1.0",
+                            "sequence": 910,
+                            "channel": "stable",
+                            "sourceReleaseIds": ["brainstem-1.0.0-stable", "ota-0.1.1-stable"]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_compose.status(), StatusCode::BAD_REQUEST);
+        let err_compose: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_bundle_compose.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_compose["error"]["code"], "bundle_component_invalid");
+
+        let direct_ota_bundle = serde_json::json!({
+            "manifest": {
+                "manifestVersion": 1,
+                "releaseId": "bundle-direct-ota-1",
+                "channel": "stable",
+                "sequence": 911,
+                "version": "1.1.1",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "",
+                "artifactSizeBytes": 0,
+                "artifactSha256": "",
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "release_bundle",
+                "bundleItems": [
+                    {
+                        "component": "ota",
+                        "version": "0.1.1",
+                        "artifactUrl": "https://placeholder.invalid/ota",
+                        "artifactSizeBytes": 6_500_000,
+                        "artifactSha256": "e".repeat(64),
+                        "artifactType": "component_release"
+                    }
+                ]
+            },
+            "objectKey": "",
+            "bundleObjectKeys": {
+                "ota": "components/ota/stable/ota-0.1.1-stable/ota.tar.gz"
+            }
+        });
+        let r_bundle_direct = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&direct_ota_bundle).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_direct.status(), StatusCode::BAD_REQUEST);
+        let err_direct: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_bundle_direct.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_direct["error"]["code"], "bundle_item_invalid");
+
+        // 5. Unauthenticated GET /v1/public/firmware/latest & /download strictly exclude component == "ota"
+        // even though ota-0.1.1-stable is channel=stable with higher sequence (900 > 100).
+        let r_pub_latest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(
+                        "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_latest.status(), StatusCode::OK);
+        let pub_latest: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_pub_latest.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pub_latest.release.release_id, "brainstem-1.0.0-stable");
+        assert!(
+            pub_latest
+                .available_releases
+                .iter()
+                .all(|r| r.component.as_deref() != Some("ota"))
+        );
+
+        let r_pub_by_id = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&release_id=ota-0.1.1-stable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_by_id.status(), StatusCode::NOT_FOUND);
+
+        let r_pub_dl = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/download?release_id=ota-0.1.1-stable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_dl.status(), StatusCode::NOT_FOUND);
     }
 }

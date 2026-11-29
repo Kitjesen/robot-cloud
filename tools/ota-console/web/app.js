@@ -45,13 +45,14 @@
     cloudShellHistory: [],
     cloudShellHistIdx: -1,
     fileEditScope: "robot",
+    pushPreflight: null,
   };
 
   const VIEW_META = {
     devices: { title: "车队总览", cta: "发布固件" },
     jobs: { title: "版本发版", cta: "发布固件" },
     releases: { title: "版本发版", cta: "发布固件" },
-    rollouts: { title: "版本发版", cta: "新建灰度" },
+    rollouts: { title: "版本发版", cta: "手动推送" },
     android: { title: "版本发版", cta: null },
     ops: { title: "机载运维", cta: null },
     cloud: { title: "云端与 OSS", cta: "上传文件" },
@@ -69,15 +70,18 @@
 
   const PHASE_MAP = {
     scheduled: { label: "已调度", pct: 15, cls: "badge-info" },
-    downloading: { label: "下载中", pct: 38, cls: "badge-info" },
-    waiting_safe_window: { label: "等待安全窗口", pct: 55, cls: "badge-warn" },
+    downloading: { label: "下载中", pct: 35, cls: "badge-info" },
+    verifying: { label: "校验中", pct: 48, cls: "badge-info" },
+    waiting_safe_window: { label: "等待安全窗", pct: 55, cls: "badge-warn" },
     installing: { label: "安装中", pct: 72, cls: "badge-info" },
     rebooting: { label: "重启中", pct: 85, cls: "badge-info" },
-    health_checking: { label: "健康检查", pct: 94, cls: "badge-info" },
+    health_checking: { label: "健康检查", pct: 92, cls: "badge-info" },
+    rollback_pending: { label: "准备回滚", pct: 90, cls: "badge-warn" },
+    rolling_back: { label: "回滚中", pct: 95, cls: "badge-warn" },
     succeeded: { label: "已完成", pct: 100, cls: "badge-ok" },
     failed: { label: "失败", pct: 100, cls: "badge-err" },
     rolled_back: { label: "已回滚", pct: 100, cls: "badge-err" },
-    recovery_required: { label: "需人工恢复", pct: 100, cls: "badge-err" },
+    recovery_required: { label: "恢复锁定", pct: 100, cls: "badge-err" },
     cancelled: { label: "已取消", pct: 100, cls: "badge-neutral" },
   };
 
@@ -89,14 +93,24 @@
     aborted: { label: "已中止", cls: "badge-neutral" },
   };
 
-  const CANCELLABLE_PHASES = new Set(["scheduled", "downloading", "waiting_safe_window"]);
+  const CANCELLABLE_PHASES = new Set(["scheduled", "downloading", "verifying", "waiting_safe_window"]);
   const ACTIVE_PHASES = new Set([
     "scheduled",
     "downloading",
+    "verifying",
     "waiting_safe_window",
     "installing",
     "rebooting",
     "health_checking",
+    "rollback_pending",
+    "rolling_back",
+  ]);
+  const TERMINAL_PHASES = new Set([
+    "succeeded",
+    "failed",
+    "rolled_back",
+    "recovery_required",
+    "cancelled",
   ]);
 
   const $ = (id) => document.getElementById(id);
@@ -269,6 +283,120 @@
     $(id).classList.add("hidden");
   }
 
+  function isDeviceRecoveryRequired(dev) {
+    const st = dev?.otaStatus || {};
+    const localJob = dev?.localJob || st.localJob || null;
+    if (String(localJob?.phase || "") === "recovery_required") return true;
+    const latestJob = dev?.latestJob || null;
+    if (String(latestJob?.phase || "") !== "recovery_required") return false;
+    const hasP0Hb = Boolean(st.agentVersion) || Boolean(st.safety && typeof st.safety === "object");
+    const hbTs = Number(st.reportedAtMs || 0);
+    const jobTs = Number(latestJob?.updatedAtMs || latestJob?.createdAtMs || 0);
+    if (hasP0Hb && jobTs > 0 && hbTs > jobTs) return false;
+    return true;
+  }
+
+  function getDevicePreflight(dev) {
+    if (dev?.preflight && typeof dev.preflight === "object") {
+      return dev.preflight;
+    }
+    const st = dev?.otaStatus || {};
+    const safety = dev?.safety || st.safety || {};
+    const localJob = dev?.localJob || st.localJob || {};
+    const tel = dev?.telemetry || {};
+    const otaOnline = Boolean(dev?.otaOnline);
+    const motorEnabled = safety.motorOutputEnabled ?? tel.motorOutputEnabled ?? null;
+    const rawCms = String(safety.cmsState || tel.cmsState || "").replace(/^CMS_STATE_KIND_/i, "").trim().toLowerCase();
+    const vbusMinV = typeof safety.vbusMinV === "number" ? safety.vbusMinV : null;
+    const batteryPercent = typeof safety.batteryPercent === "number" ? safety.batteryPercent : null;
+    const localPhase = String(localJob.phase || "");
+    const activePhase = String(dev?.activeJob?.phase || "");
+    const recoveryRequired = isDeviceRecoveryRequired(dev);
+    const hasActiveJob = ACTIVE_PHASES.has(localPhase) || ACTIVE_PHASES.has(activePhase);
+
+    const blockers = [];
+    const warnings = [];
+    if (recoveryRequired) blockers.push({ code: "recovery_required", level: "blocker", label: "恢复锁定" });
+    if (motorEnabled === true) blockers.push({ code: "motor_enabled", level: "blocker", label: "电机使能" });
+    if (rawCms && rawCms !== "grounded") blockers.push({ code: "unsafe_pose", level: "blocker", label: "未趴伏" });
+    if (vbusMinV !== null && vbusMinV > 0 && vbusMinV < 44.0) blockers.push({ code: "low_vbus", level: "blocker", label: `欠压 ${vbusMinV.toFixed(1)}V` });
+    if (batteryPercent !== null && batteryPercent < 20) blockers.push({ code: "low_battery", level: "blocker", label: `低电量 ${batteryPercent}%` });
+
+    if (!otaOnline) warnings.push({ code: "ota_offline", level: "warn", label: "心跳离线" });
+    if (otaOnline && st.brainstemReady === false) warnings.push({ code: "brainstem_not_ready", level: "warn", label: "主控未就绪" });
+    if (hasActiveJob) warnings.push({ code: "job_in_progress", level: "warn", label: "任务进行中" });
+    if (otaOnline && safety.imuFresh === false) warnings.push({ code: "imu_stale", level: "warn", label: "姿态过期" });
+
+    return {
+      status: blockers.length ? "blocked" : warnings.length ? "warn" : "ok",
+      safe: blockers.length === 0,
+      ready: blockers.length === 0 && warnings.length === 0,
+      recoveryRequired,
+      motorOutputEnabled: motorEnabled,
+      cmsState: rawCms || null,
+      vbusMinV,
+      batteryPercent,
+      onlineMask: typeof safety.onlineMask === "number" ? safety.onlineMask : null,
+      imuFresh: typeof safety.imuFresh === "boolean" ? safety.imuFresh : null,
+      brainstemReady: typeof st.brainstemReady === "boolean" ? st.brainstemReady : null,
+      otaOnline,
+      localJobPhase: localPhase || null,
+      localJobOrigin: localJob.origin || null,
+      localJobReleaseId: localJob.releaseId || null,
+      localJobError: localJob.error || null,
+      blockers,
+      warnings,
+      issues: [...blockers, ...warnings],
+    };
+  }
+
+  function renderDispatchModeBadges(ov) {
+    const mode = ov?.rolloutAutoDispatch;
+    const isOff = mode === false;
+    const isOn = mode === true;
+    const topBadge = $("dispatch-mode-badge");
+    if (topBadge) {
+      topBadge.classList.toggle("hidden", !isOff);
+      topBadge.textContent = "手动推送模式";
+    }
+    const roBadge = $("rollout-dispatch-badge");
+    if (roBadge) {
+      if (isOff) {
+        roBadge.className = "badge badge-warn";
+        roBadge.textContent = "自动灰度已关闭";
+      } else if (isOn) {
+        roBadge.className = "badge badge-ok";
+        roBadge.textContent = "自动灰度已开启";
+      } else {
+        roBadge.className = "badge badge-warn hidden";
+      }
+    }
+    $("pub-rollout-off-badge")?.classList.toggle("hidden", !isOff);
+    $("ro-drawer-mode-badge")?.classList.toggle("hidden", !isOff);
+  }
+
+  async function sendClearRecoveryCommand(deviceId, triggerBtn = null) {
+    const cleanId = String(deviceId || "").trim();
+    if (!cleanId) return;
+    if (!window.confirm("确认下发「解除恢复锁定」指令？")) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      await apiFetch(`/api/devices/${encodeURIComponent(cleanId)}/commands`, {
+        method: "POST",
+        json: { kind: "clear_recovery" },
+      });
+      toast("已下发解除恢复锁定指令", "ok");
+      if (STATE.detailDeviceId === cleanId) {
+        await loadDeviceCommands(cleanId);
+      }
+      await refreshAll(true);
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
   function mergeFleetDevices(ov) {
     if (Array.isArray(ov?.fleet) && ov.fleet.length) {
       return ov.fleet;
@@ -283,7 +411,8 @@
       seen.add(reg.deviceId);
       const st = statusMap.get(reg.deviceId);
       const online = st && st.lastSeenAgeMs !== null && st.lastSeenAgeMs !== undefined && st.lastSeenAgeMs <= 120000;
-      merged.push({
+      const localJob = st?.localJob || null;
+      const entry = {
         deviceId: reg.deviceId,
         displayName: reg.deviceId.slice(0, 8),
         serialNumber: "",
@@ -298,17 +427,25 @@
         tags: reg.tags || [],
         otaOnline: Boolean(online),
         otaStatus: st || null,
+        agentVersion: st?.agentVersion || null,
+        agentGitSha: st?.agentGitSha || null,
+        safety: st?.safety || null,
+        localJob,
+        recoveryRequired: localJob?.phase === "recovery_required",
         cloudReachable: false,
         tunnelPort: null,
         healthLevel: online ? "ok" : "offline",
         anomalies: [],
         hasAnomaly: false,
         recentJobs: [],
-      });
+      };
+      entry.preflight = getDevicePreflight(entry);
+      merged.push(entry);
     }
     for (const st of ov?.devices || []) {
       if (!seen.has(st.deviceId)) {
-        merged.push({
+        const localJob = st?.localJob || null;
+        const entry = {
           deviceId: st.deviceId,
           displayName: st.deviceId.slice(0, 8),
           serialNumber: "",
@@ -323,13 +460,20 @@
           tags: [],
           otaOnline: true,
           otaStatus: st,
+          agentVersion: st?.agentVersion || null,
+          agentGitSha: st?.agentGitSha || null,
+          safety: st?.safety || null,
+          localJob,
+          recoveryRequired: localJob?.phase === "recovery_required",
           cloudReachable: false,
           tunnelPort: null,
           healthLevel: "ok",
           anomalies: [],
           hasAnomaly: false,
           recentJobs: [],
-        });
+        };
+        entry.preflight = getDevicePreflight(entry);
+        merged.push(entry);
       }
     }
     return merged;
@@ -445,6 +589,11 @@
             <div style="display:flex;align-items:center;gap:12px;">
               <div class="progress-track"><div class="progress-fill" style="width:${info.pct}%"></div></div>
               ${
+                j.phase === "recovery_required"
+                  ? `<button class="btn btn-sm btn-danger" data-clear-recovery-dev="${esc(j.deviceId)}" type="button">解除恢复锁定</button>`
+                  : ""
+              }
+              ${
                 canCancel
                   ? `<button class="btn btn-sm btn-danger" data-cancel-job="${esc(j.jobId)}" data-cancel-dev="${esc(
                       j.deviceId
@@ -469,6 +618,44 @@
     const count = STATE.selectedDevices.size;
     $("batch-count-label").textContent = `已选 ${count} 台`;
     $("batch-bar").classList.toggle("hidden", count === 0);
+    const pfWrap = $("batch-preflight-summary");
+    const skipWrap = $("batch-skip-unsafe-wrap");
+    if (!pfWrap || count === 0) {
+      if (pfWrap) pfWrap.innerHTML = "";
+      skipWrap?.classList.add("hidden");
+      return;
+    }
+    const fleetMap = new Map(mergeFleetDevices(STATE.overview).map((d) => [d.deviceId, d]));
+    const blocked = [];
+    const warned = [];
+    for (const did of STATE.selectedDevices) {
+      const dev = fleetMap.get(did);
+      const pf = getDevicePreflight(dev || { deviceId: did, otaOnline: false });
+      if (pf.status === "blocked") {
+        blocked.push({
+          name: dev?.displayName || did.slice(0, 8),
+          reasons: (pf.blockers || []).map((b) => b.label).join("、"),
+        });
+      } else if (pf.status === "warn") {
+        warned.push(dev?.displayName || did.slice(0, 8));
+      }
+    }
+    if (blocked.length) {
+      const preview = blocked
+        .slice(0, 2)
+        .map((x) => `${x.name}: ${x.reasons}`)
+        .join("；");
+      pfWrap.innerHTML = `<span class="badge badge-err">风险 ${blocked.length} 台</span><span class="sub-line">${esc(preview)}${
+        blocked.length > 2 ? ` 等` : ""
+      }</span>`;
+      skipWrap?.classList.remove("hidden");
+    } else if (warned.length) {
+      pfWrap.innerHTML = `<span class="badge badge-warn">注意 ${warned.length} 台</span>`;
+      skipWrap?.classList.add("hidden");
+    } else {
+      pfWrap.innerHTML = `<span class="badge badge-ok">预检通过</span>`;
+      skipWrap?.classList.add("hidden");
+    }
   }
 
   function renderDevices(ov) {
@@ -510,6 +697,7 @@
     tbody.innerHTML = filtered
       .map((d) => {
         const st = d.otaStatus || d.status;
+        const pf = getDevicePreflight(d);
         const primaryAnom = (d.anomalies || []).find((a) => a.level === "critical" || a.level === "warn");
         const extraAnomCount = (d.anomalies || []).filter((a) => a.level === "critical" || a.level === "warn").length - 1;
         const ringCls = d.ring === "prod" ? "badge-info" : d.ring === "canary" ? "badge-warn" : "badge-neutral";
@@ -525,6 +713,11 @@
           ? `<span class="link-pill on">:${esc(d.tunnelPort)}</span>`
           : `<span class="link-pill">隧道</span>`;
         const hbAge = st?.lastSeenAgeMs !== undefined ? formatAge(st.lastSeenAgeMs) : d.telemetry?.lastSeenAt ? formatTime(Date.parse(d.telemetry.lastSeenAt)) : "未上报";
+        const safetyTags = (pf.blockers || [])
+          .filter((b) => !primaryAnom || b.label !== primaryAnom.label)
+          .slice(0, 2)
+          .map((b) => `<span class="badge badge-err">${esc(b.label)}</span>`)
+          .join("");
 
         return `
           <tr class="row-clickable" data-row-device="${esc(d.deviceId)}">
@@ -536,6 +729,7 @@
             <td>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 ${healthBadgeHtml(d)}
+                ${safetyTags}
                 <span class="sub-line">${esc(hbAge)}</span>
               </div>
               ${
@@ -550,16 +744,23 @@
             <td>
               <span class="badge ${ringCls}">${esc(d.ring)}</span>
               <span style="margin-left:6px;">${esc(st?.firmwareVersion || "—")}</span>
-              <div class="sub-line mono">${esc(d.hardwareRevision || d.model || "")}</div>
+              <div class="sub-line mono">${esc(d.hardwareRevision || d.model || "")}${
+                typeof pf.vbusMinV === "number" && pf.vbusMinV > 0 ? ` · ${pf.vbusMinV.toFixed(1)}V` : ""
+              }</div>
             </td>
             <td class="col-actions">
+              ${
+                pf.recoveryRequired
+                  ? `<button class="btn btn-sm btn-danger" data-clear-recovery-dev="${esc(d.deviceId)}" type="button">解除锁定</button>`
+                  : ""
+              }
               <button class="btn btn-sm btn-ghost" data-detail-device="${esc(d.deviceId)}" type="button">详情</button>
               ${
                 d.tunnelPort
                   ? `<button class="btn btn-sm btn-ghost" data-jump-ops-port="${esc(d.tunnelPort)}" type="button">运维</button>`
                   : ""
               }
-              <button class="btn btn-sm btn-ghost" data-push-device="${esc(d.deviceId)}" type="button">升级</button>
+              <button class="btn btn-sm btn-primary" data-push-device="${esc(d.deviceId)}" type="button">推送</button>
             </td>
           </tr>`;
       })
@@ -601,6 +802,7 @@
         const info = PHASE_MAP[j.phase] || { label: j.phase, cls: "badge-neutral" };
         const canCancel = CANCELLABLE_PHASES.has(j.phase);
         const canRetry = ["failed", "rolled_back", "cancelled"].includes(j.phase);
+        const showClearRec = j.phase === "recovery_required" && (!dev || getDevicePreflight(dev).recoveryRequired);
         return `
           <tr>
             <td>
@@ -615,6 +817,11 @@
             </td>
             <td>${esc(formatTime(j.updatedAtMs || j.createdAtMs))}</td>
             <td class="col-actions">
+              ${
+                showClearRec
+                  ? `<button class="btn btn-sm btn-danger" data-clear-recovery-dev="${esc(j.deviceId)}" type="button">解除恢复锁定</button>`
+                  : ""
+              }
               ${
                 canCancel
                   ? `<button class="btn btn-sm btn-danger" data-cancel-job="${esc(j.jobId)}" data-cancel-dev="${esc(
@@ -696,6 +903,12 @@
     $("det-errlogs-section").classList.add("hidden");
     $("btn-det-ops").disabled = !d.tunnelPort;
     $("btn-det-errlogs").disabled = !d.tunnelPort;
+    const pf = getDevicePreflight(d);
+    const clearRecBtn = $("btn-det-clear-recovery");
+    if (clearRecBtn) {
+      clearRecBtn.classList.toggle("hidden", !pf.recoveryRequired);
+      clearRecBtn.disabled = !d.otaRegistered;
+    }
 
     // Anomalies
     const anomWrap = $("det-anomalies");
@@ -726,18 +939,38 @@
     // 3-Link live grid
     const st = d.otaStatus || {};
     const tel = d.telemetry || {};
+    const localJob = d.localJob || st.localJob || null;
+    const agentVer = d.agentVersion || st.agentVersion || "";
+    const agentSha = d.agentGitSha || st.agentGitSha || "";
+    const agentTxt = agentVer ? `${agentVer}${agentSha ? ` (${agentSha.slice(0, 7)})` : ""}` : "—";
+    const localJobInfo = localJob?.phase ? PHASE_MAP[localJob.phase]?.label || localJob.phase : "无";
+    const vbusTxt = typeof pf.vbusMinV === "number" && pf.vbusMinV > 0 ? `${pf.vbusMinV.toFixed(1)}V` : "—";
+    const batTxt = typeof pf.batteryPercent === "number" ? `${pf.batteryPercent}%` : "—";
+    const poseTxt = pf.cmsState === "grounded" ? "已趴伏" : pf.cmsState || "—";
     const locTxt = tel.location ? `${Number(tel.location.lat).toFixed(4)}, ${Number(tel.location.lon).toFixed(4)}` : "—";
     $("det-links-grid").innerHTML = `
       <div class="detail-link-card">
         <div><strong>OTA 链路</strong> ${d.otaOnline ? `<span class="badge badge-ok">在线</span>` : `<span class="badge badge-neutral">离线</span>`}</div>
         <div>固件：${esc(st.firmwareVersion || "—")}</div>
-        <div>主控：${st.brainstemReady === true ? "就绪" : st.brainstemReady === false ? "未就绪" : "—"}</div>
+        <div>代理：${esc(agentTxt)}</div>
+        <div>本地任务：${esc(localJobInfo)}${localJob?.error ? ` · ${esc(localJob.error)}` : ""}</div>
         <div>心跳：${esc(formatAge(st.lastSeenAgeMs))}</div>
       </div>
       <div class="detail-link-card">
-        <div><strong>云端遥测</strong> ${d.cloudReachable ? `<span class="badge badge-ok">在线</span>` : `<span class="badge badge-neutral">离线</span>`}</div>
-        <div>状态：${esc(tel.cmsState || "—")}</div>
-        <div>电机：${tel.motorOutputEnabled === true ? "已使能" : tel.motorOutputEnabled === false ? "未使能" : "—"}</div>
+        <div><strong>安全状态</strong> ${
+          pf.status === "blocked"
+            ? `<span class="badge badge-err">存在风险</span>`
+            : pf.status === "warn"
+            ? `<span class="badge badge-warn">注意</span>`
+            : `<span class="badge badge-ok">就绪</span>`
+        }</div>
+        <div>姿态：${esc(poseTxt)} · 电机：${
+          pf.motorOutputEnabled === true ? "使能中" : pf.motorOutputEnabled === false ? "已关闭" : "—"
+        }</div>
+        <div>电压：${esc(vbusTxt)} · 电量：${esc(batTxt)}</div>
+        <div>主控：${st.brainstemReady === true ? "就绪" : st.brainstemReady === false ? "未就绪" : "—"} · 云端：${
+          d.cloudReachable ? "在线" : "离线"
+        }</div>
         <div>位置：${esc(locTxt)}</div>
       </div>
       <div class="detail-link-card">
@@ -800,6 +1033,7 @@
     ops_tunnel_ensure: "恢复运维隧道",
     restart_service: "重启服务",
     status_refresh: "刷新状态",
+    clear_recovery: "解除恢复锁定",
     rollback_firmware: "回滚上一版",
   };
 
@@ -1012,7 +1246,7 @@
             <td class="mono">${esc(r.sequence)}</td>
             <td>${esc(formatBytes(r.artifactSizeBytes))}</td>
             <td class="col-actions">
-              <button class="btn btn-sm btn-ghost" data-push-release="${esc(r.releaseId)}" type="button">推送设备</button>
+              <button class="btn btn-sm btn-primary" data-push-release="${esc(r.releaseId)}" type="button">推送设备</button>
               <button class="btn btn-sm btn-ghost" data-rollout-release="${esc(r.releaseId)}" type="button">发起灰度</button>
             </td>
           </tr>`;
@@ -1219,6 +1453,7 @@
   function applyOverviewToDom(ov, deferInactive = false) {
     STATE.overview = ov;
     renderConnectionStatus(ov);
+    renderDispatchModeBadges(ov);
     renderMetrics(ov);
     const renderActiveOnly = () => {
       renderTrackedJobs(ov.trackedJobs);
@@ -1792,11 +2027,102 @@
     }
   }
 
+  function renderPushPreflight(deviceId, liveItem = null) {
+    const box = $("push-preflight-box");
+    if (!box) return;
+    const cleanId = String(deviceId || "").trim();
+    if (!cleanId) {
+      STATE.pushPreflight = null;
+      box.className = "preflight-box hidden";
+      box.innerHTML = "";
+      return;
+    }
+    const fleet = mergeFleetDevices(STATE.overview);
+    const dev = fleet.find((d) => d.deviceId === cleanId);
+    const pf = liveItem?.preflight || (dev ? getDevicePreflight(dev) : null);
+    STATE.pushPreflight = pf ? { deviceId: cleanId, preflight: pf } : null;
+    if (!pf) {
+      box.className = "preflight-box preflight-warn";
+      box.innerHTML = `<div class="preflight-head"><strong>安全预检</strong><span class="badge badge-warn">未上报心跳</span></div>`;
+      return;
+    }
+    const cls = pf.status === "blocked" ? "preflight-blocked" : pf.status === "warn" ? "preflight-warn" : "preflight-ok";
+    const statusBadge =
+      pf.status === "blocked"
+        ? `<span class="badge badge-err">存在风险</span>`
+        : pf.status === "warn"
+        ? `<span class="badge badge-warn">注意状态</span>`
+        : `<span class="badge badge-ok">安全就绪</span>`;
+    const issueBadges = (pf.issues || [])
+      .map((it) => `<span class="badge ${it.level === "blocker" ? "badge-err" : "badge-warn"}">${esc(it.label)}</span>`)
+      .join("");
+    const vbusNum = typeof pf.vbusMinV === "number" && pf.vbusMinV > 0 ? pf.vbusMinV : null;
+    const vbusCls = vbusNum !== null ? (vbusNum < 44.0 ? "v-err" : "v-ok") : "";
+    const vbusTxt =
+      vbusNum !== null
+        ? `${vbusNum.toFixed(1)}V${typeof pf.batteryPercent === "number" ? ` · ${pf.batteryPercent}%` : ""}`
+        : typeof pf.batteryPercent === "number"
+        ? `${pf.batteryPercent}%`
+        : "—";
+    const motorCls = pf.motorOutputEnabled === true ? "v-err" : pf.motorOutputEnabled === false ? "v-ok" : "";
+    const motorTxt = pf.motorOutputEnabled === true ? "使能中" : pf.motorOutputEnabled === false ? "已关闭" : "—";
+    const poseCls = pf.cmsState ? (pf.cmsState === "grounded" ? "v-ok" : "v-err") : "";
+    const poseTxt = pf.cmsState === "grounded" ? "已趴伏" : pf.cmsState || "—";
+    const recCls = pf.recoveryRequired ? "v-err" : "v-ok";
+    const recTxt = pf.recoveryRequired ? "恢复锁定" : "正常";
+    const fwVer = liveItem?.firmwareVersion || dev?.otaStatus?.firmwareVersion || "—";
+    const agVer = liveItem?.agentVersion || dev?.agentVersion || "";
+    const agSha = liveItem?.agentGitSha || dev?.agentGitSha || "";
+    const metaParts = [`当前固件 ${fwVer}`];
+    if (agVer) metaParts.push(`代理 ${agVer}${agSha ? ` (${agSha.slice(0, 7)})` : ""}`);
+    if (pf.localJobPhase) {
+      const phLabel = PHASE_MAP[pf.localJobPhase]?.label || pf.localJobPhase;
+      metaParts.push(`本地任务 ${phLabel}${pf.localJobError ? ` · ${pf.localJobError}` : ""}`);
+    }
+    box.className = `preflight-box ${cls}`;
+    box.innerHTML = `
+      <div class="preflight-head">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong>安全预检</strong>
+          ${statusBadge}
+          ${issueBadges}
+        </div>
+        ${
+          pf.recoveryRequired
+            ? `<button class="btn btn-sm btn-danger" data-clear-recovery-dev="${esc(cleanId)}" type="button">解除恢复锁定</button>`
+            : ""
+        }
+      </div>
+      <div class="preflight-grid">
+        <div class="preflight-kv"><span class="preflight-k">电压/电量</span><span class="preflight-v ${vbusCls}">${esc(vbusTxt)}</span></div>
+        <div class="preflight-kv"><span class="preflight-k">电机输出</span><span class="preflight-v ${motorCls}">${esc(motorTxt)}</span></div>
+        <div class="preflight-kv"><span class="preflight-k">当前姿态</span><span class="preflight-v ${poseCls}">${esc(poseTxt)}</span></div>
+        <div class="preflight-kv"><span class="preflight-k">恢复状态</span><span class="preflight-v ${recCls}">${esc(recTxt)}</span></div>
+      </div>
+      <div class="sub-line" style="margin-top:6px;">${esc(metaParts.join(" · "))}</div>
+    `;
+  }
+
+  async function refreshPushPreflightLive(deviceId) {
+    const cleanId = String(deviceId || "").trim();
+    if (!cleanId) return;
+    try {
+      const res = await apiFetch("/api/fleet/preflight", { json: { deviceIds: [cleanId] } });
+      if (($("push-device-id")?.value || "").trim() !== cleanId) return;
+      const item = (res.devices || []).find((x) => x.deviceId === cleanId);
+      if (item) renderPushPreflight(cleanId, item);
+    } catch {
+      // Keep cached overview preflight state
+    }
+  }
+
   async function openPushDrawer({ deviceId = "", releaseId = "" } = {}) {
     $("push-device-id").value = deviceId;
+    renderPushPreflight(deviceId);
     const select = $("push-release-id");
     let items = STATE.overview?.releases || [];
     if (deviceId) {
+      void refreshPushPreflightLive(deviceId);
       try {
         const compat = await apiFetch(`/api/devices/${encodeURIComponent(deviceId)}/releases`);
         if (Array.isArray(compat) && compat.length) items = compat;
@@ -2315,7 +2641,7 @@
 
     $("btn-primary-cta").addEventListener("click", () => {
       if (STATE.view === "rollouts") {
-        openRolloutDrawer();
+        openPushDrawer();
       } else if (STATE.view === "cloud") {
         setCloudTab("oss");
         $("oss-upload-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -2326,6 +2652,8 @@
         openDrawer("drawer-publish");
       }
     });
+    $("btn-rollout-manual-push")?.addEventListener("click", () => openPushDrawer());
+    $("btn-rollout-create")?.addEventListener("click", () => openRolloutDrawer());
 
     document.querySelectorAll("[data-close-drawer]").forEach((btn) => {
       btn.addEventListener("click", () => closeDrawer(btn.dataset.closeDrawer));
@@ -2597,11 +2925,64 @@
         toast("请先选择设备与目标版本", "err");
         return;
       }
-      if (!window.confirm(`确认向已选 ${ids.length} 台机器狗批量推送 ${releaseId}？`)) return;
+      let blockedDevices = [];
       try {
-        const res = await apiFetch("/api/fleet/batch-push", { json: { deviceIds: ids, releaseId } });
-        const okCnt = (res.results || []).filter((x) => x.ok).length;
-        toast(`批量推送已下发 ${okCnt}/${ids.length} 台`, "ok");
+        const pfRes = await apiFetch("/api/fleet/preflight", { json: { deviceIds: ids } });
+        const fleetMap = new Map(mergeFleetDevices(STATE.overview).map((d) => [d.deviceId, d]));
+        blockedDevices = (pfRes.devices || [])
+          .filter((x) => x.preflight?.status === "blocked")
+          .map((x) => ({
+            id: x.deviceId,
+            name: fleetMap.get(x.deviceId)?.displayName || x.deviceId.slice(0, 8),
+            reasons: (x.preflight.blockers || []).map((b) => b.label).join("、"),
+          }));
+      } catch {
+        const fleetMap = new Map(mergeFleetDevices(STATE.overview).map((d) => [d.deviceId, d]));
+        blockedDevices = ids
+          .map((did) => ({ did, dev: fleetMap.get(did) }))
+          .filter(({ dev }) => getDevicePreflight(dev).status === "blocked")
+          .map(({ did, dev }) => ({
+            id: did,
+            name: dev?.displayName || did.slice(0, 8),
+            reasons: (getDevicePreflight(dev).blockers || []).map((b) => b.label).join("、"),
+          }));
+      }
+      const skipUnsafe = Boolean(blockedDevices.length && $("batch-skip-unsafe")?.checked);
+      if (skipUnsafe && blockedDevices.length >= ids.length) {
+        toast("所选设备均存在风险", "err");
+        return;
+      }
+      let confirmMsg = `确认向已选 ${ids.length} 台机器狗批量推送 ${releaseId}？`;
+      if (blockedDevices.length) {
+        const listTxt = blockedDevices
+          .slice(0, 4)
+          .map((d) => `${d.name}（${d.reasons}）`)
+          .join("、");
+        confirmMsg = skipUnsafe
+          ? `检测到 ${blockedDevices.length} 台风险设备（${listTxt}），将自动跳过并推送其余 ${
+              ids.length - blockedDevices.length
+            } 台。确认继续？`
+          : `警告：${blockedDevices.length} 台设备预检未通过（${listTxt}），确认仍推送 ${releaseId}？`;
+      }
+      if (!window.confirm(confirmMsg)) return;
+      try {
+        const res = await apiFetch("/api/fleet/batch-push", {
+          json: { deviceIds: ids, releaseId, skipUnsafe },
+        });
+        const items = res.results || [];
+        const okCnt = items.filter((x) => x.ok).length;
+        const skipCnt = items.filter((x) => x.skipped).length;
+        const failedItems = items.filter((x) => !x.ok && !x.skipped);
+        const parts = [`批量推送已下发 ${okCnt}/${ids.length} 台`];
+        if (skipCnt) parts.push(`跳过 ${skipCnt} 台`);
+        if (failedItems.length) {
+          const errPreview = failedItems
+            .slice(0, 2)
+            .map((x) => x.error || "失败")
+            .join("；");
+          parts.push(`失败 ${failedItems.length} 台（${errPreview}）`);
+        }
+        toast(parts.join("，"), failedItems.length || okCnt === 0 ? "err" : "ok");
         STATE.selectedDevices.clear();
         await refreshAll(true);
       } catch (err) {
@@ -2616,6 +2997,11 @@
         if (cb.checked) STATE.selectedDevices.add(cb.value);
         else STATE.selectedDevices.delete(cb.value);
         syncBatchBar();
+        return;
+      }
+      const clearBtn = e.target.closest("[data-clear-recovery-dev]");
+      if (clearBtn) {
+        void sendClearRecoveryCommand(clearBtn.dataset.clearRecoveryDev, clearBtn);
         return;
       }
       const pushBtn = e.target.closest("[data-push-device]");
@@ -2651,6 +3037,10 @@
       if (!STATE.detailDeviceId) return;
       closeDrawer("drawer-device-detail");
       openPushDrawer({ deviceId: STATE.detailDeviceId });
+    });
+    $("btn-det-clear-recovery")?.addEventListener("click", () => {
+      if (!STATE.detailDeviceId) return;
+      void sendClearRecoveryCommand(STATE.detailDeviceId, $("btn-det-clear-recovery"));
     });
     $("btn-det-edit").addEventListener("click", () => {
       if (!STATE.detailDeviceId) return;
@@ -2721,6 +3111,8 @@
       const unit = btn.dataset.remoteUnit || "";
       if (kind === "rollback_firmware") {
         if (!confirm("确认下发远程回滚指令？机器狗将在电机失能后切换回上一版本并重启主控。")) return;
+      } else if (kind === "clear_recovery") {
+        if (!confirm("确认下发「解除恢复锁定」指令？")) return;
       } else if (kind === "restart_service" && unit === "doso-brainstem.service") {
         if (!confirm("确认远程重启主控服务？（若电机处于使能状态，机端会自动拒绝重启）")) return;
       }
@@ -2781,6 +3173,11 @@
     });
     $("jobs-search").addEventListener("input", () => renderJobsHistory(STATE.overview));
     $("jobs-history-tbody").addEventListener("click", async (e) => {
+      const clearBtn = e.target.closest("[data-clear-recovery-dev]");
+      if (clearBtn) {
+        void sendClearRecoveryCommand(clearBtn.dataset.clearRecoveryDev, clearBtn);
+        return;
+      }
       const cancelBtn = e.target.closest("[data-cancel-job]");
       if (cancelBtn) {
         cancelBtn.disabled = true;
@@ -3261,6 +3658,11 @@
     });
 
     $("job-list").addEventListener("click", async (e) => {
+      const clearBtn = e.target.closest("[data-clear-recovery-dev]");
+      if (clearBtn) {
+        void sendClearRecoveryCommand(clearBtn.dataset.clearRecoveryDev, clearBtn);
+        return;
+      }
       const btn = e.target.closest("[data-cancel-job]");
       if (!btn) return;
       btn.disabled = true;
@@ -3592,12 +3994,35 @@
     });
 
     // Push Job & Rollout Forms
+    $("push-device-id").addEventListener("input", () => {
+      renderPushPreflight($("push-device-id").value);
+    });
+    $("push-device-id").addEventListener("change", () => {
+      const did = $("push-device-id").value.trim();
+      renderPushPreflight(did);
+      if (did) void refreshPushPreflightLive(did);
+    });
+    $("push-preflight-box")?.addEventListener("click", (e) => {
+      const clearBtn = e.target.closest("[data-clear-recovery-dev]");
+      if (clearBtn) {
+        void sendClearRecoveryCommand(clearBtn.dataset.clearRecoveryDev, clearBtn);
+      }
+    });
     $("push-job-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const targetId = $("push-device-id").value.trim();
+      const pf =
+        STATE.pushPreflight?.deviceId === targetId
+          ? STATE.pushPreflight.preflight
+          : getDevicePreflight(mergeFleetDevices(STATE.overview).find((d) => d.deviceId === targetId));
+      if (pf?.status === "blocked") {
+        const reasons = (pf.blockers || []).map((b) => b.label).join("、");
+        if (!window.confirm(`设备存在安全风险（${reasons}），确认继续推送？`)) return;
+      }
       try {
         const job = await apiFetch("/api/jobs/start", {
           json: {
-            deviceId: $("push-device-id").value.trim(),
+            deviceId: targetId,
             releaseId: $("push-release-id").value,
           },
         });
@@ -3806,6 +4231,17 @@
           `<div class="step-row">${
             h.ossConfigured ? '<span class="badge badge-ok">已配置</span>' : '<span class="badge badge-warn">未配置</span>'
           }<strong>对象存储凭证</strong></div>`,
+          ...(typeof h.rolloutAutoDispatch === "boolean"
+            ? [
+                `<div class="step-row">${
+                  h.rolloutAutoDispatch
+                    ? '<span class="badge badge-ok">已开启</span>'
+                    : '<span class="badge badge-warn">已关闭</span>'
+                }<strong>自动灰度分发</strong><span class="sub-line">${
+                  h.rolloutAutoDispatch ? "灰度自动派发" : "手动推送模式"
+                }</span></div>`,
+              ]
+            : []),
         ];
         box.innerHTML = rows.join("");
       } catch (err) {
