@@ -1,4 +1,4 @@
-use crate::{Error, Gateway};
+use crate::{Error, Gateway, lock_or_recover};
 use robot_cloud_common::{
     encode_signed, now_ms, timestamp, topics,
     video::{Control, LEASE_MS},
@@ -23,7 +23,7 @@ impl Gateway {
         let connection_id = latest.connection_id.ok_or(Error::Unavailable)?;
         let now = now_ms();
         let expires_at = timestamp(now + LEASE_MS);
-        let mut sequences = self.video_seq.lock().unwrap();
+        let mut sequences = lock_or_recover(&self.video_seq);
         let previous = sequences.get(id).copied().unwrap_or(0);
         // shortcut: after clock rollback, renewals may wait for time to catch up; persist counters if clock resets are supported.
         let seq = (now.max(1) as u64).max(previous.checked_add(1).ok_or(Error::Unavailable)?);

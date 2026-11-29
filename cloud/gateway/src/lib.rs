@@ -24,11 +24,22 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot};
 use uuid::Uuid;
+
+/// Locks a `std::sync::Mutex`, recovering the guard if a previous holder panicked.
+///
+/// These mutexes only guard short-lived bookkeeping (pending queries, reporting projection,
+/// video sequence counters). Propagating poison would turn one panicking request into a gateway
+/// that fails every later request, so the guard is recovered instead.
+pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 const REPLY_FILTER: &str = "doso/v1/devices/+/status/replies";
@@ -103,7 +114,7 @@ struct PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        if let Some(pending) = self.gateway.session.lock().unwrap().as_mut() {
+        if let Some(pending) = lock_or_recover(&self.gateway.session).as_mut() {
             pending.remove(self.request_id);
         }
     }
@@ -178,9 +189,9 @@ impl Gateway {
     }
 
     pub fn disconnected(&self) {
-        let mut reporting = self.reporting.lock().unwrap();
+        let mut reporting = lock_or_recover(&self.reporting);
         reporting.disconnect();
-        self.session.lock().unwrap().take();
+        lock_or_recover(&self.session).take();
     }
 
     pub async fn read_status(&self, device_id: &str) -> Result<Snapshot, Error> {
@@ -188,7 +199,7 @@ impl Gateway {
         if !is_uuid(device_id) {
             return Err(Error::InvalidDevice);
         }
-        if self.session.lock().unwrap().is_none() {
+        if lock_or_recover(&self.session).is_none() {
             return Err(Error::Unavailable);
         }
         let key = self.device_key(device_id)?;
@@ -207,9 +218,9 @@ impl Gateway {
         let payload = encode_signed(&request, &self.signing_key).map_err(|_| Error::Unavailable)?;
         let (sender, receiver) = oneshot::channel();
         {
-            let reporting = self.reporting.lock().unwrap();
+            let reporting = lock_or_recover(&self.reporting);
             let permission = reporting.check_read(device_id)?;
-            let mut session = self.session.lock().unwrap();
+            let mut session = lock_or_recover(&self.session);
             let pending = session.as_mut().ok_or(Error::Unavailable)?;
             pending.insert(
                 request_id.clone(),
@@ -247,8 +258,8 @@ impl Gateway {
         if retained || payload.len() > robot_cloud_common::MAX_MESSAGE_BYTES {
             return;
         }
-        let reporting = self.reporting.lock().unwrap();
-        let mut session = self.session.lock().unwrap();
+        let reporting = lock_or_recover(&self.reporting);
+        let mut session = lock_or_recover(&self.session);
         let Some(pending) = session.as_mut() else {
             return;
         };

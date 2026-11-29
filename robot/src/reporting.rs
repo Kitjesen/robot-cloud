@@ -57,7 +57,8 @@ impl Reporting {
         let expired = self.lease.as_ref().is_some_and(|lease| {
             instant >= lease.deadline
                 || self.permission.as_ref().is_some_and(|permission| {
-                    parse_time(&permission.expires_at).is_ok_and(|expires| now >= expires)
+                    // Fail closed: an unparseable expiry must not extend the permission.
+                    parse_time(&permission.expires_at).map_or(true, |expires| now >= expires)
                 })
         });
         if expired {
@@ -227,6 +228,17 @@ mod tests {
         reporting.accept(&control, DEVICE, NOW, instant).unwrap();
         control.permission.enabled = true;
         assert!(reporting.accept(&control, DEVICE, NOW, instant).is_err());
+    }
+
+    #[test]
+    fn unparseable_permission_expiry_is_treated_as_expired() {
+        let (mut reporting, control, instant) = fixture();
+        reporting.accept(&control, DEVICE, NOW, instant).unwrap();
+        assert!(reporting.active().is_some());
+        // A corrupted or foreign expiry must not keep the lease alive.
+        reporting.permission.as_mut().unwrap().expires_at = "not-a-timestamp".into();
+        assert!(reporting.expire(NOW, instant));
+        assert!(reporting.active().is_none());
     }
 
     #[test]

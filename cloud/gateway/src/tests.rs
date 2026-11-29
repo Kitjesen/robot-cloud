@@ -15,6 +15,27 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[test]
+fn lock_or_recover_survives_a_poisoned_mutex() {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(7u32));
+    let poacher = {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let _guard = shared.lock().expect("first lock succeeds");
+            panic!("poison the mutex on purpose");
+        })
+    };
+    assert!(poacher.join().is_err(), "the poisoning thread must panic");
+
+    let mut value = super::lock_or_recover(&shared);
+    assert_eq!(*value, 7, "recovered guard still sees the guarded data");
+    *value += 1;
+    assert_eq!(*value, 8);
+
+    drop(value);
+    assert_eq!(*super::lock_or_recover(&shared), 8);
+}
+
 #[tokio::test]
 async fn video_requires_a_live_registered_device_and_no_commands() {
     let fixture = Fixture::new();

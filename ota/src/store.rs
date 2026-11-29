@@ -2365,7 +2365,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis() as i64
 }
 

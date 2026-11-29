@@ -1,4 +1,5 @@
 use super::{Config, control_reply_from_sdk};
+use crate::lock_or_recover;
 use anyhow::{Context, Result, ensure};
 use doso_sdk::rpc as sdk_rpc;
 use robot_cloud_common::control::rpc::{ControlReply, DeviceEvent, VelocityCommand, device_event};
@@ -166,7 +167,7 @@ impl TeleopBridge {
         };
         let local_seq = self.sequence + 1;
         let request_id = uuid::Uuid::new_v4().to_string();
-        self.pending.lock().unwrap().insert(
+        lock_or_recover(&self.pending).insert(
             local_seq,
             PendingTarget {
                 cloud_sequence,
@@ -198,14 +199,14 @@ impl TeleopBridge {
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.pending.lock().unwrap().remove(&local_seq);
+                lock_or_recover(&self.pending).remove(&local_seq);
                 Err(TeleopError {
                     reason: "velocity_queue_full".into(),
                     submission_unknown: false,
                 })
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.pending.lock().unwrap().remove(&local_seq);
+                lock_or_recover(&self.pending).remove(&local_seq);
                 self.healthy.store(false, Ordering::Release);
                 Err(TeleopError {
                     reason: "teleop_stream_closed".into(),
@@ -237,7 +238,7 @@ impl TeleopBridge {
         let local_seq = self.sequence + 1;
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(
+        lock_or_recover(&self.pending).insert(
             local_seq,
             PendingTarget {
                 cloud_sequence,
@@ -256,7 +257,7 @@ impl TeleopBridge {
             action: Some(action),
         };
         if sender.send(req).await.is_err() {
-            self.pending.lock().unwrap().remove(&local_seq);
+            lock_or_recover(&self.pending).remove(&local_seq);
             self.healthy.store(false, Ordering::Release);
             return Err(TeleopError {
                 reason: "teleop_request_stream_closed".into(),
@@ -275,7 +276,7 @@ impl TeleopBridge {
             }),
             Err(_) => {
                 // Cancellation closes both sides so native authority cannot outlive a timed-out wait.
-                self.pending.lock().unwrap().remove(&local_seq);
+                lock_or_recover(&self.pending).remove(&local_seq);
                 self.healthy.store(false, Ordering::Release);
                 self.sender.take();
                 Err(TeleopError {
@@ -324,7 +325,7 @@ async fn run_reader(
                         event: Some(device_event::Event::Reply(update)),
                     });
                 } else if reply.sequence != 0 && !reply.request_id.is_empty() {
-                    let target = pending.lock().unwrap().remove(&reply.sequence);
+                    let target = lock_or_recover(&pending).remove(&reply.sequence);
                     let Some(target) = target else {
                         continue;
                     };
@@ -391,7 +392,8 @@ fn fail_stream(
     extra: Option<PendingTarget>,
 ) {
     healthy.store(false, Ordering::Release);
-    let mut drained: Vec<PendingTarget> = pending.lock().unwrap().drain().map(|(_, v)| v).collect();
+    let mut drained: Vec<PendingTarget> =
+        lock_or_recover(pending).drain().map(|(_, v)| v).collect();
     if let Some(target) = extra {
         drained.push(target);
     }

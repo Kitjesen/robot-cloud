@@ -1,4 +1,4 @@
-use crate::Gateway;
+use crate::{Gateway, lock_or_recover};
 use ed25519_dalek::VerifyingKey;
 use robot_cloud_common::{
     control::{Grant, SESSION_MS, rpc, validate_control_input},
@@ -83,7 +83,7 @@ impl Hub {
         commands: Commands,
         stop: watch::Sender<bool>,
     ) -> Result<(), Status> {
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         if devices.contains_key(device_id) {
             return Err(Status::already_exists("device_already_connected"));
         }
@@ -112,7 +112,7 @@ impl Hub {
         self.gateway
             .device_key(device_id)
             .map_err(|_| Status::permission_denied("device_disabled"))?;
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         let device = devices
             .get_mut(device_id)
             .ok_or_else(|| Status::unavailable("device_disconnected"))?;
@@ -163,7 +163,7 @@ impl Hub {
         operator_id: &str,
         epoch: u64,
     ) -> Result<(), Status> {
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         let device = devices
             .get_mut(device_id)
             .ok_or_else(|| Status::not_found("control_session_missing"))?;
@@ -194,7 +194,7 @@ impl Hub {
         self.gateway
             .device_key(&grant.device_id)
             .map_err(|_| Status::permission_denied("device_disabled"))?;
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         let device = devices
             .get_mut(&grant.device_id)
             .ok_or_else(|| Status::unavailable("device_disconnected"))?;
@@ -226,7 +226,7 @@ impl Hub {
             .map_err(|_| Status::permission_denied("device_disabled"))?;
         let action = validate_control_input(&input)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         let device = devices
             .get_mut(&grant.device_id)
             .ok_or_else(|| Status::unavailable("device_disconnected"))?;
@@ -282,7 +282,7 @@ impl Hub {
         connection_id: &str,
         reply: rpc::ControlReply,
     ) -> Result<(), Status> {
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         let device = devices
             .get_mut(device_id)
             .ok_or_else(|| Status::unavailable("device_disconnected"))?;
@@ -354,7 +354,7 @@ impl Hub {
                 return false;
             }
         };
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         let Some(device) = devices.get_mut(device_id) else {
             return false;
         };
@@ -371,7 +371,7 @@ impl Hub {
     }
 
     pub(super) fn detach(&self, grant: &Grant) {
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         if let Some(device) = devices.get_mut(&grant.device_id)
             && device
                 .session
@@ -383,7 +383,7 @@ impl Hub {
     }
 
     pub(super) fn disconnected(&self, device_id: &str, connection_id: &str) {
-        let mut devices = self.devices.lock().unwrap();
+        let mut devices = lock_or_recover(&self.devices);
         if devices
             .get(device_id)
             .is_some_and(|device| device.connection_id == connection_id)
@@ -397,7 +397,7 @@ impl Hub {
     }
 
     pub fn shutdown(&self) {
-        for (_, mut device) in self.devices.lock().unwrap().drain() {
+        for (_, mut device) in lock_or_recover(&self.devices).drain() {
             close_session(&mut device, Some(Status::unavailable("gateway_stopping")));
             let _ = device.stop.send(true);
         }
