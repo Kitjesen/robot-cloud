@@ -2076,14 +2076,27 @@ fn validate_and_normalize_release_template(
                 );
             }
             if template.manifest.artifact_type == ArtifactType::ComponentRelease {
-                ensure!(
-                    template
-                        .manifest
-                        .component
-                        .as_deref()
-                        .is_some_and(|c| !c.trim().is_empty() && c.trim() != "ota"),
-                    "component_invalid"
-                );
+                let comp = template
+                    .manifest
+                    .component
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .context("component_invalid")?;
+                doso_ota::validate_component_name(comp)
+                    .map_err(|_| anyhow::anyhow!("component_invalid"))?;
+                let comp_owned = comp.to_string();
+                template.manifest.component = Some(comp_owned.clone());
+                if let Some(raw_unit) = template.manifest.systemd_unit.take() {
+                    let trimmed = raw_unit.trim();
+                    if !trimmed.is_empty() {
+                        doso_ota::validate_unit_name(trimmed)?;
+                        template.manifest.systemd_unit = Some(trimmed.to_string());
+                    }
+                }
+                if comp_owned == "ota" && template.manifest.systemd_unit.is_none() {
+                    template.manifest.systemd_unit = Some(doso_ota::DEFAULT_OTA_UNIT.to_string());
+                }
             }
         }
     }
@@ -3521,6 +3534,17 @@ fn build_signed_envelope(
         // Rewrite universal ARM64 templates to the target device's concrete hardwareRevision
         // before Ed25519 signing so legacy on-robot doso-ota binaries verify seamlessly.
         template.manifest.hardware_revision = dev_hw.to_string();
+    }
+    if template.manifest.artifact_type == ArtifactType::ComponentRelease
+        && template.manifest.component.as_deref().map(str::trim) == Some("ota")
+        && template
+            .manifest
+            .systemd_unit
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        template.manifest.systemd_unit = Some(doso_ota::DEFAULT_OTA_UNIT.to_string());
     }
     let signed_url_ttl_ms = (config.signed_url_ttl_seconds.max(60) as i64).saturating_mul(1000);
     let template_ttl_ms = template
@@ -8025,5 +8049,389 @@ mod tests {
             deg_rec.local_job.as_ref().map(|j| j.phase.as_str()),
             Some("recovery_required")
         );
+    }
+
+    #[tokio::test]
+    async fn admin_standalone_ota_self_upgrade_registration_dispatch_and_strict_isolation() {
+        let dir = TestDir::new();
+        let (mut cfg, signing_key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dog-3": {
+                    "model": "THUNDER 01",
+                    "hardwareRevision": "rdk-s100p",
+                    "enabled": true,
+                    "ring": "canary",
+                    "tags": ["dog3"]
+                }
+            }),
+            serde_json::json!({
+                "manifestVersion": 1,
+                "releaseId": "brainstem-1.0.0-stable",
+                "channel": "stable",
+                "sequence": 100,
+                "version": "1.0.0",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "https://placeholder.invalid/bs",
+                "artifactSizeBytes": 4096,
+                "artifactSha256": "a".repeat(64),
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "brainstem_release"
+            }),
+            "firmware/stable/brainstem-1.0.0-stable/brainstem.tar.gz",
+            "brainstem-1.0.0-stable",
+        );
+        cfg.app_download_base_url = Some("https://api.dosorobotics.com/ota".into());
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        let ota_payload = serde_json::json!({
+            "manifest": {
+                "manifestVersion": 1,
+                "releaseId": "ota-0.1.1-stable",
+                "channel": "stable",
+                "sequence": 900,
+                "version": "0.1.1",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "arm64-universal",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "https://placeholder.invalid/signed-at-dispatch",
+                "artifactSizeBytes": 6_500_000,
+                "artifactSha256": "e".repeat(64),
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "component_release",
+                "component": "ota"
+            },
+            "objectKey": "components/ota/stable/ota-0.1.1-stable/ota.tar.gz"
+        });
+
+        // 1. Unauthenticated registration is rejected with 401.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ota_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Admin standalone component == "ota" registers cleanly and defaults systemdUnit to doso-ota.service.
+        let r_reg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ota_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_reg.status(), StatusCode::CREATED);
+        let summary: ReleaseSummary = serde_json::from_slice(
+            &axum::body::to_bytes(r_reg.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary.release_id, "ota-0.1.1-stable");
+        assert_eq!(summary.artifact_type, ArtifactType::ComponentRelease);
+        assert_eq!(summary.component.as_deref(), Some("ota"));
+
+        // Persisted template must have normalized systemdUnit = doso-ota.service.
+        let stored_tpl = load_release_template(dir.path(), "ota-0.1.1-stable").unwrap();
+        assert_eq!(
+            stored_tpl.manifest.systemd_unit.as_deref(),
+            Some("doso-ota.service")
+        );
+
+        // Idempotent retry succeeds with 200 OK.
+        let r_retry = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ota_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_retry.status(), StatusCode::OK);
+
+        // Explicit custom systemdUnit override is preserved when valid.
+        let mut custom_unit_payload = ota_payload.clone();
+        custom_unit_payload["manifest"]["releaseId"] = serde_json::json!("ota-0.1.2-qa");
+        custom_unit_payload["manifest"]["channel"] = serde_json::json!("qa");
+        custom_unit_payload["manifest"]["systemdUnit"] =
+            serde_json::json!("doso-ota-canary.service");
+        custom_unit_payload["objectKey"] =
+            serde_json::json!("components/ota/qa/ota-0.1.2-qa/ota.tar.gz");
+        let r_custom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&custom_unit_payload).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_custom.status(), StatusCode::CREATED);
+        let stored_custom = load_release_template(dir.path(), "ota-0.1.2-qa").unwrap();
+        assert_eq!(
+            stored_custom.manifest.systemd_unit.as_deref(),
+            Some("doso-ota-canary.service")
+        );
+
+        // Invalid systemdUnit or invalid component name is rejected with 400.
+        let mut bad_unit_payload = ota_payload.clone();
+        bad_unit_payload["manifest"]["releaseId"] = serde_json::json!("ota-bad-unit");
+        bad_unit_payload["manifest"]["systemdUnit"] = serde_json::json!("../evil.service");
+        let r_bad_unit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_unit_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_unit.status(), StatusCode::BAD_REQUEST);
+
+        let mut bad_comp_payload = ota_payload.clone();
+        bad_comp_payload["manifest"]["releaseId"] = serde_json::json!("ota-bad-comp");
+        bad_comp_payload["manifest"]["component"] = serde_json::json!("BadComp");
+        let r_bad_comp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_comp_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad_comp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Single-device manual job dispatch succeeds with signed OSS URL and doso-ota.service.
+        let r_job = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dog-3/firmware/jobs")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "ota-0.1.1-stable",
+                            "idempotencyKey": "idem-ota-self-upgrade-dog3"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_job.status(), StatusCode::ACCEPTED);
+        let job: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_job.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(job.release_id, "ota-0.1.1-stable");
+        assert_eq!(job.phase, "scheduled");
+        let decoded = job.manifest.decode(&signing_key.verifying_key()).unwrap();
+        assert_eq!(decoded.artifact_type, ArtifactType::ComponentRelease);
+        assert_eq!(decoded.component.as_deref(), Some("ota"));
+        assert_eq!(decoded.systemd_unit.as_deref(), Some("doso-ota.service"));
+        assert_eq!(decoded.hardware_revision, "rdk-s100p");
+        assert!(
+            decoded
+                .artifact_url
+                .contains("/components/ota/stable/ota-0.1.1-stable/ota.tar.gz?")
+        );
+        // LAN direct OTA / public catalog must still reject component == "ota".
+        assert!(!doso_ota::is_public_direct_ota_allowed(&decoded));
+
+        // 4. ReleaseBundle containing component == "ota" is strictly rejected via BOTH endpoints.
+        let r_bundle_compose = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bundle")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "bundle-with-ota-1",
+                            "version": "1.1.0",
+                            "sequence": 910,
+                            "channel": "stable",
+                            "sourceReleaseIds": ["brainstem-1.0.0-stable", "ota-0.1.1-stable"]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_compose.status(), StatusCode::BAD_REQUEST);
+        let err_compose: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_bundle_compose.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_compose["error"]["code"], "bundle_component_invalid");
+
+        let direct_ota_bundle = serde_json::json!({
+            "manifest": {
+                "manifestVersion": 1,
+                "releaseId": "bundle-direct-ota-1",
+                "channel": "stable",
+                "sequence": 911,
+                "version": "1.1.1",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "",
+                "artifactSizeBytes": 0,
+                "artifactSha256": "",
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "release_bundle",
+                "bundleItems": [
+                    {
+                        "component": "ota",
+                        "version": "0.1.1",
+                        "artifactUrl": "https://placeholder.invalid/ota",
+                        "artifactSizeBytes": 6_500_000,
+                        "artifactSha256": "e".repeat(64),
+                        "artifactType": "component_release"
+                    }
+                ]
+            },
+            "objectKey": "",
+            "bundleObjectKeys": {
+                "ota": "components/ota/stable/ota-0.1.1-stable/ota.tar.gz"
+            }
+        });
+        let r_bundle_direct = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&direct_ota_bundle).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_direct.status(), StatusCode::BAD_REQUEST);
+        let err_direct: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_bundle_direct.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_direct["error"]["code"], "bundle_item_invalid");
+
+        // 5. Unauthenticated GET /v1/public/firmware/latest & /download strictly exclude component == "ota"
+        // even though ota-0.1.1-stable is channel=stable with higher sequence (900 > 100).
+        let r_pub_latest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(
+                        "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_latest.status(), StatusCode::OK);
+        let pub_latest: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_pub_latest.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pub_latest.release.release_id, "brainstem-1.0.0-stable");
+        assert!(
+            pub_latest
+                .available_releases
+                .iter()
+                .all(|r| r.component.as_deref() != Some("ota"))
+        );
+
+        let r_pub_by_id = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&release_id=ota-0.1.1-stable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_by_id.status(), StatusCode::NOT_FOUND);
+
+        let r_pub_dl = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/download?release_id=ota-0.1.1-stable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_dl.status(), StatusCode::NOT_FOUND);
     }
 }

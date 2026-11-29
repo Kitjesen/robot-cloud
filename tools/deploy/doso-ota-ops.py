@@ -141,7 +141,12 @@ def is_elf_file(path: Path) -> bool:
 
 
 def desired_tar_mode(rel_posix: str, src_path: Path) -> int:
-    if rel_posix.startswith("bin/") or rel_posix.endswith(".sh") or ".so" in Path(rel_posix).name:
+    if (
+        rel_posix == "doso-ota"
+        or rel_posix.startswith("bin/")
+        or rel_posix.endswith(".sh")
+        or ".so" in Path(rel_posix).name
+    ):
         return 0o755
     if is_elf_file(src_path):
         return 0o755
@@ -216,6 +221,12 @@ def build_package(
     ):
         if "bin/doso-brainstem" not in rel_set:
             raise OpsError("brainstem package must contain bin/doso-brainstem")
+    elif artifact_type == "component_release" and component == "ota":
+        ota_candidates = [p for p in ("doso-ota", "bin/doso-ota") if p in rel_set]
+        if not ota_candidates:
+            raise OpsError("ota component package must contain doso-ota or bin/doso-ota")
+        if not any((root / p).stat().st_size > 0 for p in ota_candidates):
+            raise OpsError("ota component binary is empty")
     elif artifact_type == "policy_package":
         if "policy.yaml" not in rel_set:
             raise OpsError("policy package must contain policy.yaml")
@@ -527,8 +538,10 @@ def render_template(args: argparse.Namespace) -> dict[str, Any]:
     elif args.artifact_type == "release_bundle":
         manifest["bundleItems"] = bundle_items
 
-    if args.systemd_unit:
-        manifest["systemdUnit"] = args.systemd_unit
+    if args.systemd_unit and args.systemd_unit.strip():
+        manifest["systemdUnit"] = args.systemd_unit.strip()
+    elif args.artifact_type == "component_release" and manifest.get("component") == "ota":
+        manifest["systemdUnit"] = "doso-ota.service"
     if args.health_url:
         manifest["healthUrl"] = args.health_url
     if requires:
