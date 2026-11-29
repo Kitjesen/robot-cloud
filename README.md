@@ -123,7 +123,7 @@ python tools/ota-console/build_exe.py
 ```
 
 ### 2. 编译与运行 Rust 工作区测试
-前置依赖：Rust `1.94+`、`protoc`（本地状态模拟链另需 Mosquitto 2.1.x 与 OpenSSL，见 [TESTING.md](TESTING.md)）。
+前置依赖：Rust `1.94+`、`protoc`（本地状态模拟链另需 Mosquitto 2.1.x 与 OpenSSL，见 [TESTING.md](TESTING.md)）。工具链版本由仓库根 `rust-toolchain.toml` 固定；Windows 上另有纯 ASCII 路径约束，见 [BUILD.md](BUILD.md) 的「Windows 本地构建与测试」。
 ```powershell
 # 全工作区单元测试
 cargo test --workspace --locked

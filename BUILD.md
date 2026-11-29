@@ -1,5 +1,7 @@
 # Linux 构建
 
+> 本文档记录 Linux 目标制品与历史构建。**在 Windows 上直接构建并运行测试**见下方「Windows 本地构建与测试」一节。
+
 ## 2026-11-17 远控构建依赖
 
 新增远控协议由 `shared/build.rs` 使用 protoc 生成。机端与 lab 引用锁定 Git 提交的 `doso-sdk`，最低 Rust 为 1.94。首次构建需要获取该依赖，此后使用当前 Cargo.lock 执行锁定离线构建。历史 ARM64 包和旧 Gateway 候选不包含本轮远控代码；当前部署与验收见 [远控交付](docs/REMOTE_CONTROL_DELIVERY.md)。
@@ -96,6 +98,45 @@ cargo zigbuild --release --locked -p doso-cloud-gateway --target x86_64-unknown-
 | `target/x86_64-unknown-linux-gnu/release/doso-cloud-gateway` | ECS Ubuntu 24.04.5 / x86_64 / glibc 2.39 |
 
 设置 `CARGO_TARGET_DIR` 时输出移至指定目录。Windows 原生 `cargo build` 产生 Windows 二进制，Linux 部署需使用对应 Linux ELF。产物使用 GNU glibc 动态链接，部署目标须满足 ABI 要求。
+
+## Windows 本地构建与测试（2026-11-29）
+
+本节讲**在 Windows 上直接跑测试**，不是交叉编译 Linux 制品（交叉编译见上一节）。
+
+### 前置
+
+| 组件 | 要求 | 说明 |
+| --- | --- | --- |
+| Rust | 1.94.x | 由仓库根 `rust-toolchain.toml` 固定；首次在仓库内执行 `cargo` 时由 rustup 自动安装 |
+| C 工具链 | MSVC Build Tools 或 MinGW-w64 GCC | `ring` 等依赖需要 C 编译器；用 MinGW 时主机三元组为 `x86_64-pc-windows-gnu` |
+| protoc | 29.x（已验证） | `shared/build.rs` 与 `doso-sdk` 构建脚本都需要 |
+
+### 路径必须为纯 ASCII
+
+下面两处路径含中文时，构建会以「文件不存在」的形式失败，报错位置与真实原因无关：
+
+| 位置 | 事实 | 表现 |
+| --- | --- | --- |
+| `CARGO_TARGET_DIR` | MinGW `dlltool` 用 ANSI 路径 API | `dlltool: Can't create .lib file ...: No such file or directory` |
+| `protoc` 本体所在路径 | protoc 把自身 `../include` 当搜索路径，该路径读不到 | `google/protobuf/struct.proto: File not found`（易被误判为仓库缺文件） |
+
+### 命令
+
+```powershell
+$env:CARGO_TARGET_DIR = 'C:\doso-target'                # 必须纯 ASCII
+$env:PROTOC = 'C:\doso-tools\protoc\bin\protoc.exe'     # 必须纯 ASCII
+cargo test --workspace --locked --offline
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`PROTOC_INCLUDE` 可选；把 protoc 放到纯 ASCII 路径后通常不需要。
+
+### 结果口径
+
+- Windows 上 POSIX 专属用例按既有规则跳过，测试总数与 Linux 不完全可比（Linux 侧口径见 [TESTING.md](TESTING.md)）。
+- 原生 `cargo build` 产出 Windows 二进制，**不能**作为 Linux 部署制品；Linux 制品仍按上一节 `cargo zigbuild` 交叉编译。
+- 2026-11-29 实测（Rust 1.94.1 / `x86_64-pc-windows-gnu` / GCC 15.2.0 / protoc 29.3）：`cargo test --workspace --locked --offline` 173 passed / 0 failed / 1 ignored；`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 均 exit 0。
 
 ## 已生成的旧名 Agent 候选包
 
