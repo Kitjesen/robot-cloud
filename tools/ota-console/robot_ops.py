@@ -627,3 +627,356 @@ def delete_path(cfg: dict[str, str], target: dict[str, Any], remote_path: str) -
         else:
             sftp.close()
     return {"path": norm, "deleted": True}
+
+
+CAN_LEG_ORDER = ("fr", "fl", "rr", "rl")
+CAN_IFACE_RE = re.compile(r"^can[0-7]$")
+DEFAULT_CAN_MAPPING = {"fr": "can0", "fl": "can2", "rr": "can1", "rl": "can3"}
+
+
+def validate_can_mapping(mapping: dict[str, Any]) -> dict[str, str]:
+    if not isinstance(mapping, dict):
+        raise RobotOpsError("CAN 映射格式无效")
+    cleaned: dict[str, str] = {}
+    for leg in CAN_LEG_ORDER:
+        val = str(mapping.get(leg) or "").strip().lower()
+        if not CAN_IFACE_RE.fullmatch(val):
+            raise RobotOpsError(f"腿部 {leg.upper()} 的 CAN 通道无效（需为 can0–can7）")
+        cleaned[leg] = val
+    if len(set(cleaned.values())) != 4:
+        raise RobotOpsError("四条腿的 CAN 通道不能重复")
+    return cleaned
+
+
+def parse_can_mapping(
+    brainstem_env_text: str,
+    hw_yaml_text: str,
+    leg_map_text: str = "",
+) -> dict[str, Any]:
+    env_value = ""
+    hw_config_path = "/etc/doso/thunder_v4.yaml"
+    for raw in (brainstem_env_text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k == "DOSO_CAN_IFACES":
+            env_value = v
+        elif k == "DOSO_HARDWARE_CONFIG" and v:
+            hw_config_path = v
+
+    env_map: dict[str, str] | None = None
+    if env_value:
+        parts = [p.strip().lower() for p in env_value.split(",") if p.strip()]
+        if len(parts) == 4 and all(CAN_IFACE_RE.fullmatch(p) for p in parts):
+            env_map = dict(zip(CAN_LEG_ORDER, parts))
+
+    yaml_map: dict[str, str] = {}
+    in_can_buses = False
+    base_indent: int | None = None
+    for raw in (hw_yaml_text or "").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not in_can_buses:
+            if re.match(r"^can_buses\s*:\s*(#.*)?$", stripped):
+                in_can_buses = True
+                base_indent = indent
+            continue
+        if base_indent is not None and indent <= base_indent:
+            break
+        m = re.match(r"^(fr|fl|rr|rl)\s*:\s*([A-Za-z0-9_.-]+)", stripped, re.I)
+        if m:
+            leg_k = m.group(1).lower()
+            iface_v = m.group(2).strip().lower()
+            if CAN_IFACE_RE.fullmatch(iface_v):
+                yaml_map[leg_k] = iface_v
+
+    usb_map: list[dict[str, str]] = []
+    for raw in (leg_map_text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            usb_map.append({"usbPort": parts[0], "iface": parts[1].lower(), "leg": parts[2].upper()})
+
+    if env_map is not None:
+        effective = dict(env_map)
+        source = "env"
+    elif len(yaml_map) == 4:
+        effective = {leg: yaml_map[leg] for leg in CAN_LEG_ORDER}
+        source = "yaml"
+    else:
+        effective = dict(DEFAULT_CAN_MAPPING)
+        source = "default"
+
+    return {
+        "mapping": effective,
+        "source": source,
+        "envValue": env_value,
+        "yamlMapping": yaml_map if len(yaml_map) == 4 else None,
+        "hardwareConfigPath": hw_config_path,
+        "usbMap": usb_map,
+    }
+
+
+def apply_can_mapping_to_env(text: str, mapping: dict[str, str]) -> str:
+    clean = validate_can_mapping(mapping)
+    val = ",".join(clean[leg] for leg in CAN_LEG_ORDER)
+    lines = (text or "").splitlines()
+    out: list[str] = []
+    replaced = False
+    for raw in lines:
+        s = raw.strip()
+        if not s.startswith("#") and s.startswith("DOSO_CAN_IFACES="):
+            if not replaced:
+                out.append(f"DOSO_CAN_IFACES={val}")
+                replaced = True
+            continue
+        out.append(raw)
+    if not replaced:
+        out.append(f"DOSO_CAN_IFACES={val}")
+    return "\n".join(out) + "\n"
+
+
+def apply_can_mapping_to_yaml(text: str, mapping: dict[str, str]) -> str:
+    clean = validate_can_mapping(mapping)
+    if not (text or "").strip():
+        return (
+            "can_buses:\n"
+            f"  fr: {clean['fr']}\n"
+            f"  fl: {clean['fl']}\n"
+            f"  rr: {clean['rr']}\n"
+            f"  rl: {clean['rl']}\n"
+        )
+    lines = text.splitlines()
+    out: list[str] = []
+    in_can_buses = False
+    base_indent: int | None = None
+    child_indent = "  "
+    seen_legs: set[str] = set()
+    found_block = False
+
+    for raw in lines:
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" "))
+        if not in_can_buses:
+            if not stripped.startswith("#") and re.match(r"^can_buses\s*:\s*(#.*)?$", stripped):
+                in_can_buses = True
+                found_block = True
+                base_indent = indent
+                child_indent = " " * (indent + 2)
+            out.append(raw)
+            continue
+
+        if stripped and not stripped.startswith("#") and base_indent is not None and indent <= base_indent:
+            for leg in CAN_LEG_ORDER:
+                if leg not in seen_legs:
+                    out.append(f"{child_indent}{leg}: {clean[leg]}")
+            in_can_buses = False
+            out.append(raw)
+            continue
+
+        m = re.match(r"^(\s*)(fr|fl|rr|rl)\s*:\s*([^#\r\n]*)(#.*)?$", raw, re.I)
+        if m:
+            lead, leg_k, _, comment = m.groups()
+            leg_l = leg_k.lower()
+            child_indent = lead or child_indent
+            suffix = f" {comment.strip()}" if comment else ""
+            out.append(f"{child_indent}{leg_l}: {clean[leg_l]}{suffix}")
+            seen_legs.add(leg_l)
+        else:
+            out.append(raw)
+
+    if in_can_buses:
+        for leg in CAN_LEG_ORDER:
+            if leg not in seen_legs:
+                out.append(f"{child_indent}{leg}: {clean[leg]}")
+
+    if not found_block:
+        out.extend(
+            [
+                "",
+                "can_buses:",
+                f"  fr: {clean['fr']}",
+                f"  fl: {clean['fl']}",
+                f"  rr: {clean['rr']}",
+                f"  rl: {clean['rl']}",
+            ]
+        )
+    return "\n".join(out) + "\n"
+
+
+def _parse_ip_link_can(raw: str) -> list[dict[str, str]]:
+    ifaces: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    for line in (raw or "").splitlines():
+        m = re.match(r"^\d+:\s+(can\d+):\s+<([^>]*)>.*?\bstate\s+(\S+)", line.strip())
+        if m:
+            if cur:
+                ifaces.append(cur)
+            flags = m.group(2)
+            state = m.group(3).upper()
+            if state == "UNKNOWN" and "UP" in flags.split(","):
+                state = "UP"
+            cur = {"iface": m.group(1), "state": state, "alias": ""}
+            continue
+        if cur:
+            am = re.match(r"^alias\s+(.+)$", line.strip())
+            if am:
+                cur["alias"] = am.group(1).strip()
+    if cur:
+        ifaces.append(cur)
+    ifaces.sort(key=lambda x: x["iface"])
+    return ifaces
+
+
+def get_can_config(cfg: dict[str, str], target: dict[str, Any]) -> dict[str, Any]:
+    with open_robot_ssh(cfg, target) as client:
+        script = (
+            "printf '===ENV===\\n'; cat /etc/doso/brainstem.env 2>/dev/null || true; "
+            "HW_CFG=$(awk -F= '/^DOSO_HARDWARE_CONFIG=/{gsub(/[\"\\x27\\r\\n]/,\"\",$2); print $2; exit}' /etc/doso/brainstem.env 2>/dev/null || true); "
+            "HW_CFG=${HW_CFG:-/etc/doso/thunder_v4.yaml}; "
+            "printf '\\n===YAML_PATH===\\n%s\\n' \"$HW_CFG\"; "
+            "printf '===YAML===\\n'; cat \"$HW_CFG\" 2>/dev/null || true; "
+            "printf '\\n===LEGMAP===\\n'; cat /etc/can-leg-map.conf 2>/dev/null || true; "
+            "printf '\\n===IPLINK===\\n'; ip -d link show type can 2>/dev/null || true; "
+            "printf '\\n===HEALTH===\\n'; curl -s --max-time 3 http://127.0.0.1:5054/health || echo '{}'"
+        )
+        _, out, _ = _exec_cmd(client, script, timeout_s=12)
+
+    sections: dict[str, list[str]] = {}
+    cur = ""
+    for line in out.splitlines():
+        m = re.fullmatch(r"===([A-Z_]+)===", line.strip())
+        if m:
+            cur = m.group(1)
+            sections[cur] = []
+        elif cur:
+            sections[cur].append(line)
+
+    env_text = "\n".join(sections.get("ENV", []))
+    yaml_text = "\n".join(sections.get("YAML", []))
+    legmap_text = "\n".join(sections.get("LEGMAP", []))
+    iplink_text = "\n".join(sections.get("IPLINK", []))
+    yaml_path = (sections.get("YAML_PATH") or ["/etc/doso/thunder_v4.yaml"])[0].strip() or "/etc/doso/thunder_v4.yaml"
+    health_raw = "\n".join(sections.get("HEALTH", [])).strip()
+    try:
+        health = json.loads(health_raw) if health_raw else {}
+    except ValueError:
+        health = {}
+
+    parsed = parse_can_mapping(env_text, yaml_text, legmap_text)
+    parsed["hardwareConfigPath"] = yaml_path
+    parsed["hasEnvFile"] = bool(env_text.strip())
+    parsed["hasYamlFile"] = bool(yaml_text.strip())
+    parsed["interfaces"] = _parse_ip_link_can(iplink_text)
+    parsed["health"] = {
+        "motorOutputEnabled": health.get("motor_output_enabled"),
+        "cmsState": health.get("cms_state"),
+        "onlineMask": health.get("online_mask"),
+        "version": health.get("version"),
+    }
+    return parsed
+
+
+def update_can_config(
+    cfg: dict[str, str],
+    target: dict[str, Any],
+    mapping: dict[str, Any],
+    *,
+    restart_brainstem: bool = True,
+) -> dict[str, Any]:
+    clean = validate_can_mapping(mapping)
+    ts = time.strftime("%Y%m%d%H%M%S")
+    env_path = "/etc/doso/brainstem.env"
+
+    with open_robot_ssh(cfg, target, timeout_s=15) as client:
+        # Safety check before touching motor-facing CAN bus order when restart requested
+        _, h_out, _ = _exec_cmd(client, "curl -s --max-time 3 http://127.0.0.1:5054/health || echo '{}'", timeout_s=6)
+        try:
+            h_before = json.loads(h_out.strip() or "{}")
+        except ValueError:
+            h_before = {}
+        if h_before.get("motor_output_enabled") is True:
+            raise RobotOpsError("电机使能开启中，禁止修改 CAN 顺序")
+        cms_before = str(h_before.get("cms_state") or "").strip().lower()
+        if restart_brainstem and cms_before and cms_before not in ("grounded", "idle", "sit", "damping", "damp"):
+            raise RobotOpsError(f"当前状态 ({cms_before}) 不在安全落地态，禁止重启主控")
+
+        # Read current files
+        _, env_out, _ = _exec_cmd(client, f"cat {shlex.quote(env_path)} 2>/dev/null || true", timeout_s=8)
+        parsed_prev = parse_can_mapping(env_out, "")
+        yaml_path = normalize_remote_path(parsed_prev["hardwareConfigPath"] or "/etc/doso/thunder_v4.yaml")
+        _, yaml_out, _ = _exec_cmd(client, f"cat {shlex.quote(yaml_path)} 2>/dev/null || true", timeout_s=8)
+
+        new_env = apply_can_mapping_to_env(env_out, clean)
+        has_yaml = bool(yaml_out.strip())
+        new_yaml = apply_can_mapping_to_yaml(yaml_out, clean) if has_yaml else ""
+
+        tmp_env = f"/tmp/.doso-can-env-{os.getpid()}-{int(time.time() * 1000)}"
+        tmp_yaml = f"/tmp/.doso-can-yaml-{os.getpid()}-{int(time.time() * 1000)}"
+        sftp = client.open_sftp()
+        try:
+            with sftp.open(tmp_env, "wb") as fh:
+                fh.write(new_env.encode("utf-8"))
+            if has_yaml:
+                with sftp.open(tmp_yaml, "wb") as fh:
+                    fh.write(new_yaml.encode("utf-8"))
+        finally:
+            sftp.close()
+
+        cmds = [
+            "set -euo pipefail",
+            f"trap 'rm -f {shlex.quote(tmp_env)} {shlex.quote(tmp_yaml)}' EXIT",
+            f"if test -f {shlex.quote(env_path)}; then cp -a {shlex.quote(env_path)} {shlex.quote(env_path + '.bak.' + ts)}; fi",
+            f"cat {shlex.quote(tmp_env)} > {shlex.quote(env_path)}",
+        ]
+        if has_yaml:
+            cmds.append(
+                f"cp -a {shlex.quote(yaml_path)} {shlex.quote(yaml_path + '.bak.' + ts)} && cat {shlex.quote(tmp_yaml)} > {shlex.quote(yaml_path)}"
+            )
+        if restart_brainstem:
+            cmds.append("systemctl restart doso-brainstem.service")
+            cmds.append("sleep 2")
+            cmds.append("echo SVC_STATE=$(systemctl is-active doso-brainstem.service || true)")
+
+        code, out, err = _exec_sudo(client, cfg, "\n".join(cmds), timeout_s=25, target=target)
+        if code != 0:
+            raise RobotOpsError(f"写入 CAN 映射失败: {(err or out).strip()}")
+
+        svc_state = ""
+        for line in out.splitlines():
+            if line.startswith("SVC_STATE="):
+                svc_state = line.split("=", 1)[1].strip()
+
+        health_after: dict[str, Any] = {}
+        if restart_brainstem:
+            _, h2_out, _ = _exec_cmd(client, "curl -s --max-time 3 http://127.0.0.1:5054/health || echo '{}'", timeout_s=6)
+            try:
+                health_after = json.loads(h2_out.strip() or "{}")
+            except ValueError:
+                health_after = {}
+
+    return {
+        "saved": True,
+        "mapping": clean,
+        "envValue": ",".join(clean[leg] for leg in CAN_LEG_ORDER),
+        "updatedYaml": has_yaml,
+        "yamlPath": yaml_path if has_yaml else None,
+        "restarted": restart_brainstem,
+        "serviceState": svc_state or ("active" if health_after.get("ok") else ""),
+        "health": {
+            "ok": health_after.get("ok"),
+            "onlineMask": health_after.get("online_mask"),
+            "cmsState": health_after.get("cms_state"),
+            "motorOutputEnabled": health_after.get("motor_output_enabled"),
+            "version": health_after.get("version"),
+        }
+        if health_after
+        else None,
+    }

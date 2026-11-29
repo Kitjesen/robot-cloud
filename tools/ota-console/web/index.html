@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#181818" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23222222'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='18' fill='%23f2f2f2'%3ED%3C/text%3E%3C/svg%3E" />
   <title>DOSO OTA 管理台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
@@ -68,7 +71,7 @@
           <button class="icon-btn mobile-menu-btn" id="mobile-menu-btn" type="button" aria-label="展开导航">
             <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
           </button>
-          <h1 class="page-title" id="page-title">设备车队</h1>
+          <h1 class="page-title" id="page-title">车队总览</h1>
         </div>
         <div class="topbar-right">
           <button class="btn btn-ghost" id="btn-refresh" type="button">
@@ -432,6 +435,88 @@
                 </table>
               </div>
             </div>
+
+            <div class="section-block" id="ops-can-section">
+              <div class="section-head">
+                <h2>CAN 序号映射</h2>
+                <div class="ops-inline">
+                  <span class="sub-line" id="ops-can-meta">未读取</span>
+                  <button class="btn btn-ghost btn-sm" id="btn-ops-can-reload" type="button">重新读取</button>
+                </div>
+              </div>
+              <div class="card-panel" style="padding:14px 16px;">
+                <div class="quick-chips" id="ops-can-ifaces" style="margin-bottom:12px;">
+                  <span class="sub-line">连接机器狗后自动读取物理 CAN 通道</span>
+                </div>
+                <div class="form-grid" style="grid-template-columns:repeat(4, minmax(110px, 1fr));gap:10px;margin-bottom:12px;">
+                  <div class="field">
+                    <label for="ops-can-fr">右前腿 FR</label>
+                    <select id="ops-can-fr" class="mono">
+                      <option value="can0">can0</option>
+                      <option value="can1">can1</option>
+                      <option value="can2">can2</option>
+                      <option value="can3">can3</option>
+                      <option value="can4">can4</option>
+                      <option value="can5">can5</option>
+                      <option value="can6">can6</option>
+                      <option value="can7">can7</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="ops-can-fl">左前腿 FL</label>
+                    <select id="ops-can-fl" class="mono">
+                      <option value="can0">can0</option>
+                      <option value="can1">can1</option>
+                      <option value="can2">can2</option>
+                      <option value="can3">can3</option>
+                      <option value="can4">can4</option>
+                      <option value="can5">can5</option>
+                      <option value="can6">can6</option>
+                      <option value="can7">can7</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="ops-can-rr">右后腿 RR</label>
+                    <select id="ops-can-rr" class="mono">
+                      <option value="can0">can0</option>
+                      <option value="can1">can1</option>
+                      <option value="can2">can2</option>
+                      <option value="can3">can3</option>
+                      <option value="can4">can4</option>
+                      <option value="can5">can5</option>
+                      <option value="can6">can6</option>
+                      <option value="can7">can7</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="ops-can-rl">左后腿 RL</label>
+                    <select id="ops-can-rl" class="mono">
+                      <option value="can0">can0</option>
+                      <option value="can1">can1</option>
+                      <option value="can2">can2</option>
+                      <option value="can3">can3</option>
+                      <option value="can4">can4</option>
+                      <option value="can5">can5</option>
+                      <option value="can6">can6</option>
+                      <option value="can7">can7</option>
+                    </select>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+                  <div class="quick-chips">
+                    <button type="button" class="chip-btn" data-can-preset="can0,can1,can2,can3">0,1,2,3 (Jetson)</button>
+                    <button type="button" class="chip-btn" data-can-preset="can0,can2,can1,can3">0,2,1,3 (RDK)</button>
+                  </div>
+                  <div class="ops-inline" style="gap:12px;">
+                    <label class="checkbox-label" style="margin:0;">
+                      <input id="ops-can-restart" type="checkbox" checked />
+                      <span>保存并重启主控</span>
+                    </label>
+                    <button class="btn btn-primary btn-sm" id="btn-ops-can-save" type="button">保存 CAN 映射</button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Ops Tab 2: File Manager -->
@@ -685,6 +770,7 @@
                 <h2>存储对象</h2>
                 <div class="section-actions">
                   <input class="search-input" id="oss-search" type="search" placeholder="搜索文件名或路径" />
+                  <button class="btn btn-ghost btn-sm" id="btn-oss-cleanup" type="button" disabled>清理闲置包</button>
                   <button class="btn btn-ghost btn-sm" id="btn-oss-refresh" type="button">刷新列表</button>
                 </div>
               </div>
@@ -695,6 +781,7 @@
                   <button type="button" class="filter-pill" data-oss-filter="apps">App 安装包</button>
                   <button type="button" class="filter-pill" data-oss-filter="files">通用文件</button>
                   <button type="button" class="filter-pill" data-oss-filter="protected">线上在用</button>
+                  <button type="button" class="filter-pill" data-oss-filter="unused">闲置可清</button>
                 </div>
               </div>
               <div class="table-wrap">
@@ -748,7 +835,12 @@
           <div class="section-block">
             <div class="section-head">
               <h2>云端连接</h2>
-              <button class="btn btn-ghost btn-sm" id="btn-test-conn" type="button">测试连接</button>
+              <div class="section-actions">
+                <input type="file" id="cfg-import-input" accept=".json,.env" hidden />
+                <button class="btn btn-ghost btn-sm" id="btn-cfg-import" type="button">导入配置</button>
+                <button class="btn btn-ghost btn-sm" id="btn-cfg-export" type="button">导出配置</button>
+                <button class="btn btn-ghost btn-sm" id="btn-test-conn" type="button">测试连接</button>
+              </div>
             </div>
             <form class="form-panel" id="settings-form">
               <div class="form-grid-2">
@@ -976,6 +1068,22 @@
         </div>
 
         <div class="field">
+          <label for="pub-changelog">更新说明 <span class="sub-line" id="pub-public-hint"></span></label>
+          <textarea id="pub-changelog" rows="2" placeholder="选填，面向用户的更新内容（stable 渠道将展示在 App 固件页）"></textarea>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="pub-min-app-version">最低 App 版本</label>
+            <input id="pub-min-app-version" type="text" placeholder="选填，如 0.0.8" />
+          </div>
+          <div class="field">
+            <label for="pub-requires">组件依赖 (requires)</label>
+            <input id="pub-requires" type="text" placeholder="选填，如 brainstem=0.0.7, voice=0.1.0" />
+          </div>
+        </div>
+
+        <div class="field">
           <label for="pub-dispatch-mode">发布后动作</label>
           <select id="pub-dispatch-mode">
             <option value="none">仅上传并登记</option>
@@ -1041,7 +1149,7 @@
       </div>
       <form class="drawer-body" id="bundle-form">
         <div class="field">
-          <label>选择组件版本</label>
+          <label>选择组件或策略版本（支持核心固件、独立组件、运动策略）</label>
           <div class="checklist" id="bundle-source-list"></div>
         </div>
         <div class="form-grid-3">
@@ -1065,6 +1173,20 @@
         <div class="field">
           <label for="bnd-release-id">组合包编号</label>
           <input id="bnd-release-id" type="text" required />
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="bnd-min-app-version">最低 App 版本</label>
+            <input id="bnd-min-app-version" type="text" placeholder="留空自动继承所选包最高要求" />
+          </div>
+          <div class="field">
+            <label for="bnd-requires">附加依赖 (requires)</label>
+            <input id="bnd-requires" type="text" placeholder="选填，如 brainstem=0.0.7" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="bnd-changelog">更新说明</label>
+          <textarea id="bnd-changelog" rows="2" placeholder="选填，stable 渠道将展示在 App 固件页"></textarea>
         </div>
         <div class="drawer-foot">
           <button class="btn btn-ghost" data-close-drawer="drawer-bundle" type="button">取消</button>
@@ -1116,6 +1238,24 @@
         <div class="detail-section hidden" id="det-errlogs-section">
           <div class="detail-section-title">近期警告与错误日志 <span class="sub-line" id="det-errlogs-meta"></span></div>
           <pre class="log-box" id="det-errlogs-output" style="max-height:240px;"></pre>
+        </div>
+
+        <div class="detail-section" id="det-remote-cmds-section">
+          <div class="detail-section-title" style="display:flex;align-items:center;justify-content:space-between;">
+            <span>云端远控指令</span>
+            <button class="btn btn-ghost btn-sm" id="btn-det-cmds-refresh" type="button">刷新指令</button>
+          </div>
+          <div class="detail-actions-bar" id="det-remote-cmd-btns" style="margin-bottom:10px;">
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="collect_logs" data-remote-unit="doso-brainstem.service" type="button">拉取主控日志</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="collect_logs" data-remote-unit="doso-ota.service" type="button">拉取 OTA 日志</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="ops_tunnel_ensure" type="button">恢复运维隧道</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-cloud-link.service" type="button">重启连云</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-brainstem.service" type="button">重启主控</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="status_refresh" type="button">刷新状态</button>
+            <button class="btn btn-danger btn-sm" data-remote-cmd="rollback_firmware" type="button">回滚上一版</button>
+          </div>
+          <div class="det-jobs-list" id="det-cmds-list"></div>
+          <pre class="log-box hidden" id="det-cmd-output" style="max-height:220px;margin-top:8px;"></pre>
         </div>
 
         <div class="detail-section">
