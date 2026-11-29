@@ -1,4 +1,4 @@
-use crate::{HealthCheck, Job, ManifestEnvelope, Updater};
+use crate::{HealthCheck, HealthReport, Job, JobOrigin, JobPhase, ManifestEnvelope, Updater};
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,23 @@ pub struct CloudCommandReport {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudJobStatus {
+    pub job_id: String,
+    pub device_id: String,
+    pub phase: String,
+    pub terminal: bool,
+    #[serde(default)]
+    pub manifest: Option<ManifestEnvelope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportJobOutcome {
+    Accepted,
+    AlreadyTerminal { cloud_phase: Option<String> },
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudJobReport {
@@ -84,6 +101,75 @@ pub struct CloudJobReport {
     pub current_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSafetySnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_output_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cms_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vbus_min_v: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_mask: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imu_fresh: Option<bool>,
+}
+
+impl DeviceSafetySnapshot {
+    fn from_health_report(report: &HealthReport) -> Option<Self> {
+        if report.motor_output_enabled.is_none()
+            && report.cms_state.is_none()
+            && report.vbus_min_v.is_none()
+            && report.battery_percent.is_none()
+            && report.online_mask.is_none()
+            && report.imu_fresh.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            motor_output_enabled: report.motor_output_enabled,
+            cms_state: report.cms_state.clone(),
+            vbus_min_v: report.vbus_min_v,
+            battery_percent: report.battery_percent,
+            online_mask: report.online_mask,
+            imu_fresh: report.imu_fresh,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLocalJobSnapshot {
+    pub job_id: String,
+    pub origin: String,
+    pub release_id: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl DeviceLocalJobSnapshot {
+    pub fn from_job(job: &Job) -> Self {
+        Self {
+            job_id: job.job_id.clone(),
+            origin: job.origin.as_str().to_owned(),
+            release_id: job.release_id.clone(),
+            phase: job.phase.as_str().to_owned(),
+            error: job.error.clone(),
+        }
+    }
+}
+
+pub fn agent_git_sha() -> Option<String> {
+    option_env!("DOSO_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,23 +219,21 @@ pub struct DeviceStatusReport {
     pub policies: Vec<LocalPolicyEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rt_loop: Option<LocalRtLoopMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<DeviceSafetySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_job: Option<DeviceLocalJobSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
-struct LocalHealthJson {
-    #[serde(default)]
-    boot_id: Option<String>,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    release_id: Option<String>,
-    #[serde(default)]
-    brainstem_ready: bool,
-    #[serde(default)]
-    strategy_ready: bool,
-    #[serde(default)]
-    can_read_only: bool,
-    #[serde(default)]
+struct LocalHealthPayload {
+    #[serde(flatten)]
+    report: HealthReport,
+    #[serde(default, alias = "active_profile")]
     active_profile: Option<String>,
 }
 
@@ -165,8 +249,9 @@ struct LocalPoliciesJson {
     rt_loop: Option<LocalRtLoopMetrics>,
 }
 
-/// Collects live firmware version, active profile, loaded policy slots, and RT loop metrics from
-/// local `doso-brainstem` (`:5054/health` + `:5054/v1/policies`) for cloud inventory reporting.
+/// Collects live firmware version, safety snapshot, active profile, loaded policy slots, and RT
+/// loop metrics from local `doso-brainstem` (`:5054/health` + `:5054/v1/policies`) for cloud
+/// inventory reporting.
 pub async fn collect_local_brainstem_status(
     admin_base_url: &str,
     admin_token: Option<&str>,
@@ -181,8 +266,9 @@ pub async fn collect_local_brainstem_status(
         .send()
         .await
         .context("local_health_send")?;
-    let health: LocalHealthJson =
+    let payload: LocalHealthPayload =
         serde_json::from_slice(&health_resp.bytes().await?).context("local_health_json")?;
+    let health = payload.report;
 
     let mut pol_req = client.get(format!("{base}/v1/policies"));
     if let Some(tok) = admin_token.filter(|t| !t.trim().is_empty()) {
@@ -199,18 +285,24 @@ pub async fn collect_local_brainstem_status(
 
     let (active_profile, slots, policies, rt_loop) = match pol_opt {
         Some(p) => (
-            p.active_profile.or(health.active_profile),
+            p.active_profile.or(payload.active_profile),
             p.slots,
             p.policies,
             p.rt_loop,
         ),
-        None => (health.active_profile, BTreeMap::new(), Vec::new(), None),
+        None => (payload.active_profile, BTreeMap::new(), Vec::new(), None),
     };
 
+    let non_empty = |s: String| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let safety = DeviceSafetySnapshot::from_health_report(&health);
+
     Ok(DeviceStatusReport {
-        boot_id: health.boot_id,
-        firmware_version: health.version,
-        release_id: health.release_id,
+        boot_id: non_empty(health.boot_id),
+        firmware_version: non_empty(health.version),
+        release_id: non_empty(health.release_id),
         brainstem_ready: health.brainstem_ready,
         strategy_ready: health.strategy_ready,
         can_read_only: health.can_read_only,
@@ -218,7 +310,79 @@ pub async fn collect_local_brainstem_status(
         slots,
         policies,
         rt_loop,
+        agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        agent_git_sha: agent_git_sha(),
+        safety,
+        local_job: None,
     })
+}
+
+/// Builds an enriched `DeviceStatusReport` combining live `:5054/health` + `:5054/v1/policies`
+/// with agent metadata and `updater.job()`. When `:5054/health` is unreachable, still produces
+/// a degraded heartbeat (`brainstemReady: false`, `strategyReady: false`, reconciled
+/// `firmwareVersion`, `agentVersion`, `agentGitSha`, `localJob`) so the fleet stays visible.
+pub async fn collect_device_status_report(
+    updater: &Arc<Mutex<Updater>>,
+    admin_base_url: &str,
+    admin_token: Option<&str>,
+) -> DeviceStatusReport {
+    match collect_local_brainstem_status(admin_base_url, admin_token).await {
+        Ok(mut status) => {
+            let guard = updater.lock().await;
+            let _ = guard.reconcile_brainstem_version_if_idle(status.firmware_version.as_deref());
+            if status.firmware_version.is_none() {
+                status.firmware_version = Some(guard.profile().current_version);
+            }
+            status.agent_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+            status.agent_git_sha = agent_git_sha();
+            status.local_job = guard
+                .job()
+                .ok()
+                .flatten()
+                .as_ref()
+                .map(DeviceLocalJobSnapshot::from_job);
+            status
+        }
+        Err(_) => {
+            let guard = updater.lock().await;
+            let _ = guard.reconcile_brainstem_version_if_idle(None);
+            let profile = guard.profile();
+            DeviceStatusReport {
+                boot_id: None,
+                firmware_version: Some(profile.current_version),
+                release_id: None,
+                brainstem_ready: false,
+                strategy_ready: false,
+                can_read_only: false,
+                active_profile: None,
+                slots: BTreeMap::new(),
+                policies: Vec::new(),
+                rt_loop: None,
+                agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                agent_git_sha: agent_git_sha(),
+                safety: None,
+                local_job: guard
+                    .job()
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .map(DeviceLocalJobSnapshot::from_job),
+            }
+        }
+    }
+}
+
+/// Collects an enriched (or degraded) `DeviceStatusReport` and posts it to cloud once.
+pub async fn report_device_status_once(
+    updater: &Arc<Mutex<Updater>>,
+    cloud: &CloudClient,
+    admin_base_url: &str,
+    admin_token: Option<&str>,
+) -> Result<DeviceStatusReport> {
+    let device_id = { updater.lock().await.profile().device_id };
+    let status = collect_device_status_report(updater, admin_base_url, admin_token).await;
+    cloud.report_device_status(&device_id, &status).await?;
+    Ok(status)
 }
 
 #[derive(Clone)]
@@ -276,12 +440,46 @@ impl CloudClient {
         Ok(wrapped.job)
     }
 
-    pub async fn report_job(
+    pub async fn fetch_job_status(
+        &self,
+        device_id: &str,
+        job_id: &str,
+        refresh: bool,
+    ) -> Result<Option<CloudJobStatus>> {
+        let url = if refresh {
+            format!(
+                "{}/v1/agent/devices/{device_id}/jobs/{job_id}?refresh=1",
+                self.base_url
+            )
+        } else {
+            format!(
+                "{}/v1/agent/devices/{device_id}/jobs/{job_id}",
+                self.base_url
+            )
+        };
+        let mut req = self.http.get(&url);
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.context("cloud_job_status_send")?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            bail!("cloud_job_status_http_{}", resp.status().as_u16());
+        }
+        let body = resp.bytes().await?;
+        let status: CloudJobStatus =
+            serde_json::from_slice(&body).context("cloud_job_status_json")?;
+        Ok(Some(status))
+    }
+
+    pub async fn report_job_checked(
         &self,
         device_id: &str,
         job_id: &str,
         report: &CloudJobReport,
-    ) -> Result<()> {
+    ) -> Result<ReportJobOutcome> {
         let url = format!(
             "{}/v1/agent/devices/{device_id}/jobs/{job_id}/report",
             self.base_url
@@ -291,12 +489,52 @@ impl CloudClient {
             req = req.bearer_auth(token);
         }
         let resp = req.send().await.context("cloud_report_send")?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            bail!("cloud_report_http_{status}: {text}");
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(ReportJobOutcome::Accepted);
         }
-        Ok(())
+        let text = resp.text().await.unwrap_or_default();
+        if status == StatusCode::CONFLICT {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                let err_obj = val.get("error").unwrap_or(&val);
+                let code = err_obj.get("code").and_then(|v| v.as_str());
+                let msg = err_obj
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if code == Some("job_already_terminal")
+                    || msg.contains("job_already_terminal")
+                    || text.contains("job_already_terminal")
+                {
+                    let cloud_phase = err_obj
+                        .get("cloudPhase")
+                        .or_else(|| err_obj.get("cloud_phase"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    return Ok(ReportJobOutcome::AlreadyTerminal { cloud_phase });
+                }
+            } else if text.contains("job_already_terminal") {
+                return Ok(ReportJobOutcome::AlreadyTerminal { cloud_phase: None });
+            }
+        }
+        bail!("cloud_report_http_{}: {text}", status.as_u16());
+    }
+
+    pub async fn report_job(
+        &self,
+        device_id: &str,
+        job_id: &str,
+        report: &CloudJobReport,
+    ) -> Result<()> {
+        match self.report_job_checked(device_id, job_id, report).await? {
+            ReportJobOutcome::Accepted => Ok(()),
+            ReportJobOutcome::AlreadyTerminal { cloud_phase } => {
+                bail!(
+                    "cloud_report_http_409: job_already_terminal (cloudPhase={})",
+                    cloud_phase.as_deref().unwrap_or("unknown")
+                )
+            }
+        }
     }
 
     pub async fn report_device_status(
@@ -463,101 +701,410 @@ fn report_version_for_job(updater: &Updater, job: &Job) -> String {
     updater.profile().current_version
 }
 
+enum PreSwitchSyncOutcome {
+    Proceed,
+    Cancelled(Box<Job>),
+}
+
+enum CloudDownloadOutcome {
+    Ready,
+    Cancelled(Box<Job>),
+    Failed(Box<Job>),
+}
+
+async fn report_job_and_reconcile(
+    updater: &Arc<Mutex<Updater>>,
+    cloud: &CloudClient,
+    device_id: &str,
+    job_id: &str,
+    report: &CloudJobReport,
+) -> Option<Job> {
+    match cloud.report_job_checked(device_id, job_id, report).await {
+        Ok(ReportJobOutcome::Accepted) => None,
+        Ok(ReportJobOutcome::AlreadyTerminal { cloud_phase }) => {
+            let reason = format!(
+                "cloud_job_already_terminal: {}",
+                cloud_phase.as_deref().unwrap_or("unknown")
+            );
+            let guard = updater.lock().await;
+            guard.cancel_cloud_synced(job_id, &reason).ok().flatten()
+        }
+        Err(error) => {
+            eprintln!("ota_cloud_report_error: {error}");
+            None
+        }
+    }
+}
+
+async fn sync_pre_switch_cloud_job(
+    updater: &Arc<Mutex<Updater>>,
+    cloud: &CloudClient,
+    device_id: &str,
+    job: &Job,
+) -> Result<PreSwitchSyncOutcome> {
+    if job.origin != JobOrigin::Cloud || !job.phase.is_pre_switch() {
+        return Ok(PreSwitchSyncOutcome::Proceed);
+    }
+    let needs_download = matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading);
+    match cloud
+        .fetch_job_status(device_id, &job.job_id, needs_download)
+        .await
+    {
+        Ok(None) => {
+            let guard = updater.lock().await;
+            if let Some(cancelled) =
+                guard.cancel_cloud_synced(&job.job_id, "cloud_job_not_found")?
+            {
+                return Ok(PreSwitchSyncOutcome::Cancelled(Box::new(cancelled)));
+            }
+            Ok(PreSwitchSyncOutcome::Proceed)
+        }
+        Ok(Some(status)) if status.terminal => {
+            let reason = format!("cloud_job_terminal: {}", status.phase);
+            let guard = updater.lock().await;
+            if let Some(cancelled) = guard.cancel_cloud_synced(&job.job_id, &reason)? {
+                return Ok(PreSwitchSyncOutcome::Cancelled(Box::new(cancelled)));
+            }
+            Ok(PreSwitchSyncOutcome::Proceed)
+        }
+        Ok(Some(status)) => {
+            if needs_download && let Some(refreshed) = status.manifest {
+                let guard = updater.lock().await;
+                guard.apply_refreshed_manifest(&job.job_id, &refreshed)?;
+            }
+            Ok(PreSwitchSyncOutcome::Proceed)
+        }
+        Err(err) => {
+            // Never cancel local job on transient 5xx or network errors.
+            eprintln!("ota_cloud_job_sync_error: {err}");
+            Ok(PreSwitchSyncOutcome::Proceed)
+        }
+    }
+}
+
+async fn download_cloud_job_with_retry_and_refresh(
+    updater: &Arc<Mutex<Updater>>,
+    cloud: &CloudClient,
+    device_id: &str,
+    job_id: &str,
+    progress_log: &mut Vec<(String, CloudJobReport)>,
+) -> Result<CloudDownloadOutcome> {
+    const MAX_RETRIES: usize = 2;
+    let mut retries_done: usize = 0;
+    let mut refreshed_once = false;
+    let mut reported_downloading = false;
+
+    loop {
+        let download_res = {
+            let guard = updater.lock().await;
+            let Some(current) = guard.job()? else {
+                return Ok(CloudDownloadOutcome::Ready);
+            };
+            if current.job_id != job_id
+                || !matches!(current.phase, JobPhase::Scheduled | JobPhase::Downloading)
+            {
+                return Ok(CloudDownloadOutcome::Ready);
+            }
+            if !reported_downloading {
+                let mut dl_snapshot = current.clone();
+                dl_snapshot.phase = JobPhase::Downloading;
+                let ver = report_version_for_job(&guard, &dl_snapshot);
+                progress_log.push((
+                    dl_snapshot.job_id.clone(),
+                    job_to_report(&dl_snapshot, &ver),
+                ));
+                reported_downloading = true;
+            }
+            guard.download_once().await
+        };
+
+        match download_res {
+            Ok(verifying_job) => {
+                let guard = updater.lock().await;
+                let ver = report_version_for_job(&guard, &verifying_job);
+                progress_log.push((
+                    verifying_job.job_id.clone(),
+                    job_to_report(&verifying_job, &ver),
+                ));
+                return Ok(CloudDownloadOutcome::Ready);
+            }
+            Err(err) => {
+                if crate::download::is_url_expiry_error(&err) && !refreshed_once {
+                    refreshed_once = true;
+                    match cloud.fetch_job_status(device_id, job_id, true).await {
+                        Ok(None) => {
+                            let guard = updater.lock().await;
+                            if let Some(cancelled) =
+                                guard.cancel_cloud_synced(job_id, "cloud_job_not_found")?
+                            {
+                                return Ok(CloudDownloadOutcome::Cancelled(Box::new(cancelled)));
+                            }
+                        }
+                        Ok(Some(status)) if status.terminal => {
+                            let reason = format!("cloud_job_terminal: {}", status.phase);
+                            let guard = updater.lock().await;
+                            if let Some(cancelled) = guard.cancel_cloud_synced(job_id, &reason)? {
+                                return Ok(CloudDownloadOutcome::Cancelled(Box::new(cancelled)));
+                            }
+                        }
+                        Ok(Some(status)) => {
+                            if let Some(refreshed_env) = status.manifest {
+                                let guard = updater.lock().await;
+                                if let Err(tamper_err) =
+                                    guard.apply_refreshed_manifest(job_id, &refreshed_env)
+                                {
+                                    let reason =
+                                        format!("refreshed_manifest_rejected: {tamper_err:#}");
+                                    let _ = guard.mark_job_failed_by_id(job_id, &reason);
+                                    return Err(tamper_err);
+                                }
+                                continue;
+                            }
+                        }
+                        Err(sync_err) => {
+                            eprintln!("ota_cloud_url_refresh_error: {sync_err}");
+                        }
+                    }
+                } else if crate::download::is_retryable_download_error(&err)
+                    && retries_done < MAX_RETRIES
+                {
+                    retries_done += 1;
+                    tokio::time::sleep(Duration::from_millis(200 * retries_done as u64)).await;
+                    continue;
+                }
+
+                let guard = updater.lock().await;
+                let failed = guard
+                    .mark_job_failed_by_id(job_id, &format!("{err:#}"))?
+                    .context("ota_job_missing")?;
+                let ver = report_version_for_job(&guard, &failed);
+                progress_log.push((failed.job_id.clone(), job_to_report(&failed, &ver)));
+                return Ok(CloudDownloadOutcome::Failed(Box::new(failed)));
+            }
+        }
+    }
+}
+
 /// Runs startup recovery for any persisted incomplete job (including reconciling any pending
-/// `doso-ota` self-upgrade), reporting the outcome if a cloud client is configured.
+/// `doso-ota` self-upgrade), syncing pre-switch cloud jobs with SWAS and keeping `JobOrigin::Lan`
+/// jobs isolated from cloud downloads/reporting.
 pub async fn recover_on_startup<C: HealthCheck + ?Sized + 'static>(
     updater: &Arc<Mutex<Updater>>,
     checker: Option<Arc<C>>,
     cloud: Option<&CloudClient>,
     health_poll_interval: Duration,
 ) -> Result<Option<Job>> {
-    let device_id;
-    let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
-    let result = {
+    let (device_id, reconciled, initial_job) = {
         let guard = updater.lock().await;
-        device_id = guard.profile().device_id;
-        if let Some(reconciled) = guard.reconcile_self_upgrade(true)? {
-            let ver = report_version_for_job(&guard, &reconciled);
-            progress_log.push((reconciled.job_id.clone(), job_to_report(&reconciled, &ver)));
-            Some(reconciled)
+        let device_id = guard.profile().device_id;
+        let reconciled = guard.reconcile_self_upgrade(true)?;
+        let initial_job = if reconciled.is_some() {
+            None
         } else {
-            let has_incomplete = guard.job()?.is_some_and(|j| !j.phase.is_terminal());
-            if !has_incomplete {
-                return Ok(None);
-            }
-            guard
-                .execute_active_job(checker, health_poll_interval, |job| {
-                    let ver = report_version_for_job(&guard, job);
-                    progress_log.push((job.job_id.clone(), job_to_report(job, &ver)));
-                })
-                .await?
-        }
+            guard.job()?
+        };
+        (device_id, reconciled, initial_job)
     };
-    if let Some(cloud) = cloud {
-        for (job_id, report) in progress_log {
-            if let Err(error) = cloud.report_job(&device_id, &job_id, &report).await {
-                eprintln!("ota_cloud_report_error: {error}");
+
+    if let Some(reconciled) = reconciled {
+        if let Some(cloud) = cloud
+            && reconciled.origin == JobOrigin::Cloud
+        {
+            let report = {
+                let guard = updater.lock().await;
+                let ver = report_version_for_job(&guard, &reconciled);
+                job_to_report(&reconciled, &ver)
+            };
+            let _ =
+                report_job_and_reconcile(updater, cloud, &device_id, &reconciled.job_id, &report)
+                    .await;
+        }
+        return Ok(Some(reconciled));
+    }
+
+    let Some(job) = initial_job else {
+        return Ok(None);
+    };
+    if job.phase.is_terminal() {
+        return Ok(None);
+    }
+
+    // Never HTTP-download or report local LAN jobs to SWAS.
+    if job.origin == JobOrigin::Lan {
+        let guard = updater.lock().await;
+        let incomplete_upload = matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading)
+            || (job.phase.is_pre_switch() && !guard.has_complete_staged_artifacts(&job));
+        if incomplete_upload {
+            return guard.fail_lan_incomplete_on_startup(&job.job_id, "lan_upload_interrupted");
+        }
+        return guard
+            .execute_active_job(checker, health_poll_interval, |_| {})
+            .await;
+    }
+
+    // Cloud job recovery: sync with cloud before resuming any pre-switch phase.
+    let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
+    if job.phase.is_pre_switch()
+        && let Some(cloud) = cloud
+    {
+        if let PreSwitchSyncOutcome::Cancelled(cancelled) =
+            sync_pre_switch_cloud_job(updater, cloud, &device_id, &job).await?
+        {
+            return Ok(Some(*cancelled));
+        }
+        let needs_dl = {
+            let guard = updater.lock().await;
+            guard
+                .job()?
+                .is_some_and(|j| matches!(j.phase, JobPhase::Scheduled | JobPhase::Downloading))
+        };
+        if needs_dl {
+            match download_cloud_job_with_retry_and_refresh(
+                updater,
+                cloud,
+                &device_id,
+                &job.job_id,
+                &mut progress_log,
+            )
+            .await?
+            {
+                CloudDownloadOutcome::Ready => {}
+                CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
+                CloudDownloadOutcome::Failed(failed) => {
+                    let mut cancelled_on_409 = None;
+                    for (jid, report) in &progress_log {
+                        if let Some(c) =
+                            report_job_and_reconcile(updater, cloud, &device_id, jid, report).await
+                        {
+                            cancelled_on_409 = Some(c);
+                        }
+                    }
+                    return Ok(Some(cancelled_on_409.unwrap_or(*failed)));
+                }
             }
         }
     }
-    Ok(result)
+
+    let result = {
+        let guard = updater.lock().await;
+        guard
+            .execute_active_job(checker, health_poll_interval, |j| {
+                let ver = report_version_for_job(&guard, j);
+                progress_log.push((j.job_id.clone(), job_to_report(j, &ver)));
+            })
+            .await?
+    };
+
+    let mut cancelled_on_409 = None;
+    if let Some(cloud) = cloud {
+        for (job_id, report) in &progress_log {
+            if let Some(c) =
+                report_job_and_reconcile(updater, cloud, &device_id, job_id, report).await
+            {
+                cancelled_on_409 = Some(c);
+            }
+        }
+    }
+    Ok(cancelled_on_409.or(result))
 }
 
-/// Performs one cloud poll cycle: retries any local job parked in `WaitingSafeWindow`, or checks
-/// `next-job`, schedules & executes the job end-to-end, and reports every phase transition back
-/// to `cloud/release`.
+/// Performs one cloud poll cycle: skips local `JobOrigin::Lan` jobs, syncs and resumes any
+/// pre-switch/active `JobOrigin::Cloud` job (cancelling cleanly on cloud terminal/404/409 and
+/// refreshing signed URLs when needed), or fetches `next-job` and executes it end-to-end.
 pub async fn poll_and_execute_once<C: HealthCheck + ?Sized + 'static>(
     updater: &Arc<Mutex<Updater>>,
     checker: Option<Arc<C>>,
     cloud: &CloudClient,
     health_poll_interval: Duration,
 ) -> Result<Option<Job>> {
-    // If a local job is waiting for a safe robot window, retry it before fetching new work.
+    let (device_id, existing_job) = {
+        let guard = updater.lock().await;
+        (guard.profile().device_id, guard.job()?)
+    };
+
+    if let Some(job) = existing_job
+        && !job.phase.is_terminal()
     {
-        let mut waiting_reports: Vec<(String, CloudJobReport)> = Vec::new();
-        let (device_id, exec_res) = {
+        // Never hijack or report an active local LAN job to SWAS.
+        if job.origin == JobOrigin::Lan {
+            return Ok(None);
+        }
+
+        let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
+        if job.phase.is_pre_switch() {
+            if let PreSwitchSyncOutcome::Cancelled(cancelled) =
+                sync_pre_switch_cloud_job(updater, cloud, &device_id, &job).await?
+            {
+                return Ok(Some(*cancelled));
+            }
+            let needs_dl = {
+                let guard = updater.lock().await;
+                guard
+                    .job()?
+                    .is_some_and(|j| matches!(j.phase, JobPhase::Scheduled | JobPhase::Downloading))
+            };
+            if needs_dl {
+                match download_cloud_job_with_retry_and_refresh(
+                    updater,
+                    cloud,
+                    &device_id,
+                    &job.job_id,
+                    &mut progress_log,
+                )
+                .await?
+                {
+                    CloudDownloadOutcome::Ready => {}
+                    CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
+                    CloudDownloadOutcome::Failed(failed) => {
+                        let mut cancelled_on_409 = None;
+                        for (jid, report) in &progress_log {
+                            if let Some(c) =
+                                report_job_and_reconcile(updater, cloud, &device_id, jid, report)
+                                    .await
+                            {
+                                cancelled_on_409 = Some(c);
+                            }
+                        }
+                        return Ok(Some(cancelled_on_409.unwrap_or(*failed)));
+                    }
+                }
+            }
+        }
+
+        let exec_res = {
             let guard = updater.lock().await;
-            let device_id = guard.profile().device_id;
-            let is_waiting = guard
-                .job()?
-                .is_some_and(|j| j.phase == crate::JobPhase::WaitingSafeWindow);
-            if is_waiting {
-                let res = guard
-                    .execute_active_job(checker.clone(), health_poll_interval, |job| {
-                        let ver = report_version_for_job(&guard, job);
-                        waiting_reports.push((job.job_id.clone(), job_to_report(job, &ver)));
-                    })
-                    .await;
-                (device_id, Some(res))
-            } else {
-                (device_id, None)
-            }
+            guard
+                .execute_active_job(checker, health_poll_interval, |j| {
+                    let ver = report_version_for_job(&guard, j);
+                    progress_log.push((j.job_id.clone(), job_to_report(j, &ver)));
+                })
+                .await
         };
-        for (job_id, report) in &waiting_reports {
-            if let Err(error) = cloud.report_job(&device_id, job_id, report).await {
-                eprintln!("ota_cloud_report_error: {error}");
+        let mut cancelled_on_409 = None;
+        for (jid, report) in &progress_log {
+            if let Some(c) = report_job_and_reconcile(updater, cloud, &device_id, jid, report).await
+            {
+                cancelled_on_409 = Some(c);
             }
         }
-        if let Some(res) = exec_res
-            && let Some(job) = res?
-        {
-            return Ok(Some(job));
+        if let Some(c) = cancelled_on_409 {
+            return Ok(Some(c));
         }
+        return exec_res;
     }
 
-    let device_id = { updater.lock().await.profile().device_id };
     let Some(next) = cloud.fetch_next_job(&device_id).await? else {
         return Ok(None);
     };
-    let mut progress_log: Vec<CloudJobReport> = Vec::new();
-    let exec_res = {
+    let scheduled = {
         let guard = updater.lock().await;
-        match guard.schedule_with_id(
+        match guard.schedule_with_id_and_origin(
             &next.manifest,
             &next.idempotency_key,
             Some(next.job_id.clone()),
+            JobOrigin::Cloud,
         ) {
-            Ok(_) => {}
+            Ok(job) => job,
             Err(error) => {
                 let ver = guard.profile().current_version;
                 let report = CloudJobReport {
@@ -567,33 +1114,69 @@ pub async fn poll_and_execute_once<C: HealthCheck + ?Sized + 'static>(
                     message: Some(format!("{error:#}")),
                 };
                 drop(guard);
-                if let Err(rep_err) = cloud.report_job(&device_id, &next.job_id, &report).await {
-                    eprintln!("ota_cloud_report_error: {rep_err}");
-                }
+                let _ = report_job_and_reconcile(updater, cloud, &device_id, &next.job_id, &report)
+                    .await;
                 return Err(error);
             }
         }
-        let res = guard
+    };
+
+    // If a terminal job already existed locally (previous report_job lost to network drop),
+    // re-report its terminal phase so cloud/release stops returning it on next-job.
+    if scheduled.phase.is_terminal() {
+        let report = {
+            let guard = updater.lock().await;
+            let ver = report_version_for_job(&guard, &scheduled);
+            job_to_report(&scheduled, &ver)
+        };
+        let _ = report_job_and_reconcile(updater, cloud, &device_id, &next.job_id, &report).await;
+        return Ok(Some(scheduled));
+    }
+
+    let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
+    if matches!(scheduled.phase, JobPhase::Scheduled | JobPhase::Downloading) {
+        match download_cloud_job_with_retry_and_refresh(
+            updater,
+            cloud,
+            &device_id,
+            &scheduled.job_id,
+            &mut progress_log,
+        )
+        .await?
+        {
+            CloudDownloadOutcome::Ready => {}
+            CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
+            CloudDownloadOutcome::Failed(failed) => {
+                let mut cancelled_on_409 = None;
+                for (jid, report) in &progress_log {
+                    if let Some(c) =
+                        report_job_and_reconcile(updater, cloud, &device_id, jid, report).await
+                    {
+                        cancelled_on_409 = Some(c);
+                    }
+                }
+                return Ok(Some(cancelled_on_409.unwrap_or(*failed)));
+            }
+        }
+    }
+
+    let exec_res = {
+        let guard = updater.lock().await;
+        guard
             .execute_active_job(checker, health_poll_interval, |job| {
                 let ver = report_version_for_job(&guard, job);
-                progress_log.push(job_to_report(job, &ver));
+                progress_log.push((job.job_id.clone(), job_to_report(job, &ver)));
             })
-            .await;
-        // If a terminal job already existed locally (previous report_job lost to network drop),
-        // re-report its terminal phase so cloud/release stops returning it on next-job.
-        if let Ok(Some(ref job)) = res
-            && progress_log.is_empty()
-            && job.phase.is_terminal()
-        {
-            let ver = report_version_for_job(&guard, job);
-            progress_log.push(job_to_report(job, &ver));
-        }
-        res
+            .await
     };
-    for report in &progress_log {
-        if let Err(error) = cloud.report_job(&device_id, &next.job_id, report).await {
-            eprintln!("ota_cloud_report_error: {error}");
+    let mut cancelled_on_409 = None;
+    for (jid, report) in &progress_log {
+        if let Some(c) = report_job_and_reconcile(updater, cloud, &device_id, jid, report).await {
+            cancelled_on_409 = Some(c);
         }
+    }
+    if let Some(c) = cancelled_on_409 {
+        return Ok(Some(c));
     }
     exec_res
 }
@@ -641,34 +1224,93 @@ pub async fn poll_and_execute_command_once(
                 .ok_or_else(|| anyhow::anyhow!("remote_unit_required"));
             match unit {
                 Ok(u) => {
-                    let guard = updater.lock().await;
-                    guard
-                        .restart_allowed_service(&u)
-                        .map(|()| format!("restarted {u}"))
+                    let updater_bg = updater.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let guard = updater_bg.blocking_lock();
+                        guard
+                            .restart_allowed_service(&u)
+                            .map(|()| format!("restarted {u}"))
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("restart_service_join: {e}"))
+                    .and_then(|r| r)
                 }
                 Err(e) => Err(e),
             }
         }
         "ops_tunnel_ensure" => {
-            let guard = updater.lock().await;
-            guard
-                .restart_allowed_service("doso-ops-tunnel.service")
-                .map(|()| "restarted doso-ops-tunnel.service".to_string())
+            let updater_bg = updater.clone();
+            tokio::task::spawn_blocking(move || {
+                let guard = updater_bg.blocking_lock();
+                guard
+                    .restart_allowed_service("doso-ops-tunnel.service")
+                    .map(|()| "restarted doso-ops-tunnel.service".to_string())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("ops_tunnel_ensure_join: {e}"))
+            .and_then(|r| r)
         }
         "rollback_firmware" => {
             let comp = cmd.component.clone().unwrap_or_else(|| "brainstem".into());
-            let guard = updater.lock().await;
-            guard
-                .rollback_to_last_known_good(&comp)
-                .map(|restored| format!("rolled back {comp} -> {restored}"))
-        }
-        "status_refresh" => match collect_local_brainstem_status(admin_url, admin_token).await {
-            Ok(status) => {
+            let updater_bg = updater.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let guard = updater_bg.blocking_lock();
+                guard
+                    .rollback_to_last_known_good(&comp)
+                    .map(|restored| format!("rolled back {comp} -> {restored}"))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("rollback_firmware_join: {e}"))
+            .and_then(|r| r);
+            if res.is_ok() {
+                let status = collect_device_status_report(updater, admin_url, admin_token).await;
                 let _ = cloud.report_device_status(&device_id, &status).await;
-                serde_json::to_string_pretty(&status).map_err(Into::into)
             }
-            Err(err) => Err(err),
-        },
+            res
+        }
+        "clear_recovery" => {
+            let updater_bg = updater.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let guard = updater_bg.blocking_lock();
+                guard.clear_recovery().map(|job| {
+                    let current_version = guard.profile().current_version;
+                    serde_json::json!({
+                        "clearedJobId": job.job_id,
+                        "phase": job.phase.as_str(),
+                        "currentVersion": current_version,
+                        "note": job.error,
+                    })
+                    .to_string()
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("clear_recovery_join: {e}"))
+            .and_then(|r| r);
+            if res.is_ok() {
+                let status = collect_device_status_report(updater, admin_url, admin_token).await;
+                let _ = cloud.report_device_status(&device_id, &status).await;
+            }
+            res
+        }
+        "status_refresh" => {
+            let status = collect_device_status_report(updater, admin_url, admin_token).await;
+            let _ = cloud.report_device_status(&device_id, &status).await;
+            let current_version = { updater.lock().await.profile().current_version };
+            let mut diag = serde_json::to_value(&status)?;
+            if let Some(obj) = diag.as_object_mut() {
+                obj.insert(
+                    "currentVersion".into(),
+                    serde_json::Value::String(current_version),
+                );
+                if !obj.contains_key("localJob") {
+                    obj.insert("localJob".into(), serde_json::Value::Null);
+                }
+                if !obj.contains_key("safety") {
+                    obj.insert("safety".into(), serde_json::Value::Null);
+                }
+            }
+            serde_json::to_string_pretty(&diag).map_err(Into::into)
+        }
         other => Err(anyhow::anyhow!("unsupported_remote_command: {other}")),
     };
 
@@ -742,9 +1384,8 @@ pub async fn run_cloud_loop<C: HealthCheck + 'static>(
         {
             eprintln!("ota_cloud_poll_error: {error}");
         }
-        let device_id = { updater.lock().await.profile().device_id };
-        if let Ok(status) = collect_local_brainstem_status(&admin_url, admin_token.as_deref()).await
-            && let Err(error) = cloud.report_device_status(&device_id, &status).await
+        if let Err(error) =
+            report_device_status_once(&updater, &cloud, &admin_url, admin_token.as_deref()).await
         {
             eprintln!("ota_device_status_report_error: {error}");
         }
@@ -926,6 +1567,7 @@ mod tests {
             version: "0.0.4".into(),
             manifest: manifest.clone(),
             phase: JobPhase::Succeeded,
+            origin: JobOrigin::Cloud,
             downloaded_bytes: 3,
             total_bytes: 3,
             active_slot: Slot::A,
@@ -1096,5 +1738,652 @@ mod tests {
         assert_eq!(posted[0]["status"], "running");
         assert_eq!(posted[1]["status"], "succeeded");
         server.abort();
+    }
+
+    fn make_cloud_test_updater(dir: &std::path::Path, key: &SigningKey) -> Updater {
+        let key_path = dir.join("pub.pem");
+        std::fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let cfg = UpdaterConfig {
+            root: dir.join("state"),
+            device_id: "dev-sync".into(),
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "0.0.3".into(),
+            current_version: "0.0.3".into(),
+            battery_percent: 95,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(dir.join("components")),
+            keep_history: 2,
+            require_can_read_only: false,
+            min_vbus_v: 44.0,
+            ota_unit: "doso-ota.service".into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        Updater::with_restarter(cfg, Arc::new(NoopRestarter)).unwrap()
+    }
+
+    fn make_cloud_manifest(url: &str, bytes: &[u8], seq: u64) -> Manifest {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        Manifest {
+            manifest_version: 1,
+            release_id: format!("rel-sync-{seq}"),
+            channel: "stable".into(),
+            sequence: seq,
+            version: format!("0.0.{}", 3 + seq),
+            issued_at_ms: now - 1000,
+            expires_at_ms: now + 3_600_000,
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            minimum_bootloader_version: "1.0.0".into(),
+            minimum_brainstem_version: "0.0.1".into(),
+            minimum_battery_percent: 20,
+            min_app_version: None,
+            artifact_url: url.into(),
+            artifact_size_bytes: bytes.len() as u64,
+            artifact_sha256: Manifest::artifact_hash(bytes),
+            key_id: "k1".into(),
+            rollback_policy: RollbackPolicy {
+                mode: "automatic".into(),
+                health_timeout_ms: 1000,
+            },
+            artifact_type: ArtifactType::BrainstemRelease,
+            policy_slot: None,
+            shadow_frames: None,
+            activate: None,
+            component: None,
+            systemd_unit: None,
+            health_url: None,
+            requires: BTreeMap::new(),
+            bundle_items: Vec::new(),
+            delta: None,
+        }
+    }
+
+    fn sign_test_manifest(manifest: &Manifest, key: &SigningKey) -> ManifestEnvelope {
+        let payload = serde_json::to_vec(manifest).unwrap();
+        ManifestEnvelope {
+            payload: URL_SAFE_NO_PAD.encode(&payload),
+            signature: URL_SAFE_NO_PAD.encode(key.sign(&payload).to_bytes()),
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_poll_and_startup_recovery_isolate_lan_jobs_and_fail_incomplete_lan_upload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[43; 32]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().fallback(get(move || {
+            let h = hits_srv.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "unexpected-hit")
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let updater = make_cloud_test_updater(dir.path(), &key);
+        let manifest = make_cloud_manifest(&format!("http://{addr}/lan-artifact"), b"abc", 1);
+        let lan_job = updater
+            .schedule_lan_signed(&sign_test_manifest(&manifest, &key), "idem-lan-1")
+            .unwrap();
+        assert_eq!(lan_job.origin, JobOrigin::Lan);
+
+        let updater = Arc::new(Mutex::new(updater));
+        let client = CloudClient::new(format!("http://{addr}"), None).unwrap();
+
+        // 1) poll_and_execute_once MUST skip local LAN job without touching cloud or artifact URL.
+        let polled = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert!(polled.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            updater.lock().await.job().unwrap().unwrap().phase,
+            JobPhase::Scheduled
+        );
+
+        // 2) recover_on_startup MUST NOT HTTP-download an interrupted LAN upload; fails cleanly!
+        let recovered = recover_on_startup::<SystemHealthCheck>(
+            &updater,
+            None,
+            Some(&client),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.phase, JobPhase::Failed);
+        assert!(
+            recovered
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("lan_upload_interrupted")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_cancels_pre_switch_on_terminal_or_404_and_preserves_on_5xx_or_post_switch()
+    {
+        use axum::extract::Query;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[44; 32]);
+        // mode: 0 = terminal:true, 1 = 404, 2 = 503
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = mode.clone();
+        let refresh_seen = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let refresh_srv = refresh_seen.clone();
+
+        let app = Router::new().route(
+            "/v1/agent/devices/{id}/jobs/{job_id}",
+            get(
+                move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                    let m = mode_srv.load(Ordering::SeqCst);
+                    let r = refresh_srv.clone();
+                    async move {
+                        r.lock().unwrap().push(q.get("refresh").cloned());
+                        match m {
+                            0 => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "jobId": "job-sync-1",
+                                    "deviceId": "dev-sync",
+                                    "phase": "cancelled",
+                                    "terminal": true
+                                })),
+                            ),
+                            1 => (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "error": "not_found" })),
+                            ),
+                            _ => (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": "upstream_down" })),
+                            ),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let updater = make_cloud_test_updater(dir.path(), &key);
+        let manifest = make_cloud_manifest(&format!("http://{addr}/unused"), b"abc", 1);
+        let persist_job = |phase: JobPhase| {
+            let j = Job {
+                job_id: "job-sync-1".into(),
+                idempotency_key: "idem-sync-1".into(),
+                device_id: "dev-sync".into(),
+                release_id: manifest.release_id.clone(),
+                version: manifest.version.clone(),
+                manifest: manifest.clone(),
+                phase,
+                origin: JobOrigin::Cloud,
+                downloaded_bytes: 3,
+                total_bytes: 3,
+                active_slot: Slot::A,
+                last_known_good_slot: Slot::A,
+                last_known_good_version: "0.0.3".into(),
+                progress_sequence: 2,
+                boot_id_before: None,
+                boot_id_after: None,
+                error: None,
+                previous_release_path: None,
+                installed_release_path: None,
+            };
+            std::fs::write(
+                dir.path().join("state/job.json"),
+                serde_json::to_vec_pretty(&j).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let staging_file = dir.path().join("state/staging/job-sync-1.artifact");
+        let client = CloudClient::new(format!("http://{addr}"), None).unwrap();
+        let updater = Arc::new(Mutex::new(updater));
+
+        // 1) Cloud returns `terminal: true` on WaitingSafeWindow -> cancelled, staging cleaned, NO ?refresh=1!
+        persist_job(JobPhase::WaitingSafeWindow);
+        std::fs::write(&staging_file, b"abc").unwrap();
+        mode.store(0, Ordering::SeqCst);
+        let out = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.phase, JobPhase::Cancelled);
+        assert!(!staging_file.exists());
+        assert_eq!(refresh_seen.lock().unwrap().last().cloned().flatten(), None);
+
+        // 2) Cloud returns `404` on Downloading during recover_on_startup -> cancelled, ?refresh=1 sent!
+        persist_job(JobPhase::Downloading);
+        std::fs::write(&staging_file, b"abc").unwrap();
+        mode.store(1, Ordering::SeqCst);
+        let out_404 = recover_on_startup::<SystemHealthCheck>(
+            &updater,
+            None,
+            Some(&client),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out_404.phase, JobPhase::Cancelled);
+        assert!(!staging_file.exists());
+        assert_eq!(
+            refresh_seen
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .flatten()
+                .as_deref(),
+            Some("1")
+        );
+
+        // 3) Cloud returns `503` on WaitingSafeWindow (with unsafe safety check) -> NEVER cancelled!
+        struct AlwaysUnsafe;
+        impl crate::SafetyPreCheck for AlwaysUnsafe {
+            fn query_safety(&self) -> Result<crate::SafetyStatus> {
+                Ok(crate::SafetyStatus {
+                    motor_output_enabled: true,
+                    cms_state: Some("standing".into()),
+                    vbus_min_v: Some(48.0),
+                    battery_percent: Some(90),
+                })
+            }
+        }
+        updater
+            .lock()
+            .await
+            .set_safety_check(Some(Arc::new(AlwaysUnsafe)));
+        persist_job(JobPhase::WaitingSafeWindow);
+        std::fs::write(&staging_file, b"abc").unwrap();
+        mode.store(2, Ordering::SeqCst);
+        let out_503 = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out_503.phase, JobPhase::WaitingSafeWindow);
+        assert!(staging_file.exists());
+
+        // 4) Post-switch (`Rebooting`) is NEVER cancelled even when cloud returns 404!
+        persist_job(JobPhase::Rebooting);
+        mode.store(1, Ordering::SeqCst);
+        let before_sync_calls = refresh_seen.lock().unwrap().len();
+        let err = recover_on_startup::<SystemHealthCheck>(
+            &updater,
+            None,
+            Some(&client),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("health_check_not_configured"));
+        assert_eq!(refresh_seen.lock().unwrap().len(), before_sync_calls);
+        assert_eq!(
+            updater.lock().await.job().unwrap().unwrap().phase,
+            JobPhase::Rebooting
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn report_job_409_already_terminal_cancels_local_pre_switch_cloud_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[45; 32]);
+        let app = Router::new()
+            .route(
+                "/v1/agent/devices/{id}/jobs/{job_id}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "jobId": "job-409",
+                        "deviceId": "dev-sync",
+                        "phase": "waiting_safe_window",
+                        "terminal": false
+                    }))
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/jobs/{job_id}/report",
+                post(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": {
+                                "code": "job_already_terminal",
+                                "message": "job already cancelled in cloud",
+                                "cloudPhase": "cancelled"
+                            }
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        struct AlwaysUnsafe;
+        impl crate::SafetyPreCheck for AlwaysUnsafe {
+            fn query_safety(&self) -> Result<crate::SafetyStatus> {
+                Ok(crate::SafetyStatus {
+                    motor_output_enabled: true,
+                    cms_state: Some("standing".into()),
+                    vbus_min_v: Some(48.0),
+                    battery_percent: Some(90),
+                })
+            }
+        }
+        let mut updater = make_cloud_test_updater(dir.path(), &key);
+        updater.set_safety_check(Some(Arc::new(AlwaysUnsafe)));
+        let manifest = make_cloud_manifest(&format!("http://{addr}/unused"), b"abc", 1);
+        let job = Job {
+            job_id: "job-409".into(),
+            idempotency_key: "idem-409".into(),
+            device_id: "dev-sync".into(),
+            release_id: manifest.release_id.clone(),
+            version: manifest.version.clone(),
+            manifest,
+            phase: JobPhase::WaitingSafeWindow,
+            origin: JobOrigin::Cloud,
+            downloaded_bytes: 3,
+            total_bytes: 3,
+            active_slot: Slot::A,
+            last_known_good_slot: Slot::A,
+            last_known_good_version: "0.0.3".into(),
+            progress_sequence: 2,
+            boot_id_before: None,
+            boot_id_after: None,
+            error: None,
+            previous_release_path: None,
+            installed_release_path: None,
+        };
+        std::fs::write(
+            dir.path().join("state/job.json"),
+            serde_json::to_vec_pretty(&job).unwrap(),
+        )
+        .unwrap();
+        let staged = dir.path().join("state/staging/job-409.artifact");
+        std::fs::write(&staged, b"abc").unwrap();
+
+        let client = CloudClient::new(format!("http://{addr}"), None).unwrap();
+        let updater = Arc::new(Mutex::new(updater));
+        let out = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.phase, JobPhase::Cancelled);
+        assert!(
+            out.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("cloud_job_already_terminal: cancelled")
+        );
+        assert!(!staged.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_clear_recovery_enriched_status_refresh_and_degraded_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[46; 32]);
+        let health_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let health_up_srv = health_up.clone();
+        let health_app = Router::new().route(
+            "/health",
+            get(move || {
+                let up = health_up_srv.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if up {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "boot_id": "boot-live-9",
+                                "version": "v0.0.3",
+                                "release_id": "rel-0.0.3",
+                                "brainstem_ready": true,
+                                "strategy_ready": true,
+                                "can_read_only": false,
+                                "motor_output_enabled": false,
+                                "cms_state": "grounded",
+                                "online_mask": 65535,
+                                "imu_fresh": true,
+                                "vbus_min_v": 48.7,
+                                "battery_percent": 91
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!("not-a-health-obj")),
+                        )
+                    }
+                }
+            }),
+        );
+        let h_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_addr = h_listener.local_addr().unwrap();
+        let h_srv = tokio::spawn(async move {
+            let _ = axum::serve(h_listener, health_app).await;
+        });
+
+        let cmd_queue: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(vec![
+                serde_json::json!({
+                    "commandId": "cmd-clear-1",
+                    "deviceId": "dev-sync",
+                    "kind": "clear_recovery",
+                    "expiresAtMs": i64::MAX
+                }),
+                serde_json::json!({
+                    "commandId": "cmd-status-1",
+                    "deviceId": "dev-sync",
+                    "kind": "status_refresh",
+                    "expiresAtMs": i64::MAX
+                }),
+            ]));
+        let cmd_reports: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status_posts: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let q_srv = cmd_queue.clone();
+        let cr_srv = cmd_reports.clone();
+        let sp_srv = status_posts.clone();
+        let cloud_app = Router::new()
+            .route(
+                "/v1/agent/devices/{id}/next-command",
+                get(move || {
+                    let q = q_srv.clone();
+                    async move {
+                        let mut guard = q.lock().unwrap();
+                        if guard.is_empty() {
+                            (StatusCode::NO_CONTENT, Json(serde_json::Value::Null))
+                        } else {
+                            (StatusCode::OK, Json(guard.remove(0)))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/commands/{cid}/report",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let cr = cr_srv.clone();
+                    async move {
+                        cr.lock().unwrap().push(body);
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/status",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let sp = sp_srv.clone();
+                    async move {
+                        sp.lock().unwrap().push(body);
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            );
+        let c_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c_addr = c_listener.local_addr().unwrap();
+        let c_srv = tokio::spawn(async move {
+            let _ = axum::serve(c_listener, cloud_app).await;
+        });
+
+        let mut updater = make_cloud_test_updater(dir.path(), &key);
+        updater.set_safety_check(Some(Arc::new(crate::HttpSafetyPreCheck::new(format!(
+            "http://{h_addr}/health"
+        )))));
+        let manifest = make_cloud_manifest("https://example.test/a", b"abc", 1);
+        let rec_job = Job {
+            job_id: "job-rec-cmd".into(),
+            idempotency_key: "idem-rec-cmd".into(),
+            device_id: "dev-sync".into(),
+            release_id: manifest.release_id.clone(),
+            version: manifest.version.clone(),
+            manifest,
+            phase: JobPhase::RecoveryRequired,
+            origin: JobOrigin::Cloud,
+            downloaded_bytes: 3,
+            total_bytes: 3,
+            active_slot: Slot::A,
+            last_known_good_slot: Slot::A,
+            last_known_good_version: "0.0.3".into(),
+            progress_sequence: 4,
+            boot_id_before: None,
+            boot_id_after: None,
+            error: Some("rollback_failed".into()),
+            previous_release_path: None,
+            installed_release_path: None,
+        };
+        std::fs::write(
+            dir.path().join("state/job.json"),
+            serde_json::to_vec_pretty(&rec_job).unwrap(),
+        )
+        .unwrap();
+
+        let updater = Arc::new(Mutex::new(updater));
+        let client = CloudClient::new(format!("http://{c_addr}"), None).unwrap();
+
+        // 1) Execute `clear_recovery` remote command.
+        let cid1 =
+            poll_and_execute_command_once(&updater, &client, &format!("http://{h_addr}"), None)
+                .await
+                .unwrap();
+        assert_eq!(cid1.as_deref(), Some("cmd-clear-1"));
+        assert_eq!(
+            updater.lock().await.job().unwrap().unwrap().phase,
+            JobPhase::Cancelled
+        );
+
+        // 2) Execute `status_refresh` remote command -> enriched output with safety, localJob, currentVersion!
+        let cid2 =
+            poll_and_execute_command_once(&updater, &client, &format!("http://{h_addr}"), None)
+                .await
+                .unwrap();
+        assert_eq!(cid2.as_deref(), Some("cmd-status-1"));
+        {
+            let cr = cmd_reports.lock().unwrap();
+            let last_out = cr.last().unwrap()["output"].as_str().unwrap();
+            let diag: serde_json::Value = serde_json::from_str(last_out).unwrap();
+            assert_eq!(diag["currentVersion"], "0.0.3");
+            assert_eq!(diag["localJob"]["jobId"], "job-rec-cmd");
+            assert_eq!(diag["localJob"]["origin"], "cloud");
+            assert_eq!(diag["localJob"]["phase"], "cancelled");
+            assert_eq!(diag["safety"]["motorOutputEnabled"], false);
+            assert_eq!(diag["safety"]["cmsState"], "grounded");
+            assert_eq!(diag["safety"]["onlineMask"], 65535);
+            assert_eq!(diag["safety"]["imuFresh"], true);
+            assert_eq!(diag["agentVersion"], env!("CARGO_PKG_VERSION"));
+        }
+
+        // 3) Degraded heartbeat when :5054/health is unreachable STILL posts DeviceStatusReport!
+        health_up.store(false, std::sync::atomic::Ordering::SeqCst);
+        let degraded = report_device_status_once(&updater, &client, "http://127.0.0.1:1", None)
+            .await
+            .unwrap();
+        assert!(!degraded.brainstem_ready);
+        assert!(!degraded.strategy_ready);
+        assert_eq!(degraded.firmware_version.as_deref(), Some("0.0.3"));
+        assert_eq!(
+            degraded.agent_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(degraded.safety.is_none());
+        assert_eq!(
+            degraded.local_job.as_ref().map(|j| j.job_id.as_str()),
+            Some("job-rec-cmd")
+        );
+        {
+            let posts = status_posts.lock().unwrap();
+            assert_eq!(posts.len(), 3);
+            assert_eq!(posts[0]["localJob"]["phase"], "cancelled");
+            assert_eq!(posts[2]["brainstemReady"], false);
+            assert_eq!(posts[2]["firmwareVersion"], "0.0.3");
+            assert_eq!(posts[2]["localJob"]["phase"], "cancelled");
+        }
+
+        h_srv.abort();
+        c_srv.abort();
     }
 }

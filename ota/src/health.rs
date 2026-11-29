@@ -85,6 +85,13 @@ impl From<&HealthReport> for SafetyStatus {
 
 pub trait SafetyPreCheck: Send + Sync {
     fn query_safety(&self) -> Result<SafetyStatus>;
+
+    /// Optionally fetches the full live `HealthReport` (including `boot_id`, `version`,
+    /// `release_id`, `brainstem_ready`, `online_mask`, `imu_fresh`) when backed by a live
+    /// health endpoint.
+    fn query_health_report(&self) -> Result<Option<HealthReport>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +133,10 @@ impl SafetyPreCheck for HttpSafetyPreCheck {
     fn query_safety(&self) -> Result<SafetyStatus> {
         let report = fetch_health_report_for_safety(&self.health_url, self.verify_key.as_ref())?;
         Ok(SafetyStatus::from(&report))
+    }
+
+    fn query_health_report(&self) -> Result<Option<HealthReport>> {
+        fetch_health_report_for_safety(&self.health_url, self.verify_key.as_ref()).map(Some)
     }
 }
 
@@ -202,6 +213,10 @@ impl SafetyPreCheck for SystemHealthCheck {
         let report = fetch_health_report_for_safety(&self.brainstem_url, self.verify_key.as_ref())?;
         Ok(SafetyStatus::from(&report))
     }
+
+    fn query_health_report(&self) -> Result<Option<HealthReport>> {
+        fetch_health_report_for_safety(&self.brainstem_url, self.verify_key.as_ref()).map(Some)
+    }
 }
 
 impl HealthCheck for SystemHealthCheck {
@@ -211,16 +226,16 @@ impl HealthCheck for SystemHealthCheck {
         ensure!(report.ok, "brainstem_health_not_ok");
         ensure!(report.brainstem_ready, "brainstem_not_ready");
 
-        if let Some(boot_id_path) = &self.boot_id_path
+        // Trust live HTTP `report.boot_id` whenever non-empty; only read `boot_id_path`
+        // as a fallback when live HTTP omitted `boot_id`. Prevents a stale `/run/doso/brainstem.boot_id`
+        // file from causing false `health_boot_id_mismatch` rollbacks.
+        if report.boot_id.trim().is_empty()
+            && let Some(boot_id_path) = &self.boot_id_path
             && boot_id_path.exists()
         {
             let boot_id = fs::read_to_string(boot_id_path)?.trim().to_owned();
             ensure!(!boot_id.is_empty(), "boot_id_missing");
-            if !report.boot_id.is_empty() {
-                ensure!(report.boot_id == boot_id, "health_boot_id_mismatch");
-            } else {
-                report.boot_id = boot_id;
-            }
+            report.boot_id = boot_id;
         }
         if let Some(strategy_marker) = &self.strategy_marker {
             let strategy_ready = fs::read_to_string(strategy_marker)
@@ -724,6 +739,68 @@ mod tests {
         let s2 = unsafe_503.query_safety().unwrap();
         assert!(s2.motor_output_enabled);
         assert_eq!(s2.cms_state.as_deref(), Some("standing"));
+
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_boot_id_file_does_not_break_valid_live_boot_id_and_falls_back_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_boot_id_file = dir.path().join("brainstem.boot_id");
+        fs::write(&stale_boot_id_file, "boot-stale-from-previous-run\n").unwrap();
+
+        let app = Router::new()
+            .route(
+                "/health-live-boot-id",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "boot_id": "boot-live-current-42",
+                        "version": "v0.0.5",
+                        "release_id": "rel-0.0.5",
+                        "brainstem_ready": true,
+                        "strategy_ready": true,
+                        "can_read_only": false,
+                        "motor_output_enabled": false,
+                        "cms_state": "grounded"
+                    }))
+                }),
+            )
+            .route(
+                "/health-empty-boot-id",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "boot_id": "",
+                        "version": "v0.0.5",
+                        "release_id": "rel-0.0.5",
+                        "brainstem_ready": true,
+                        "strategy_ready": true,
+                        "can_read_only": false,
+                        "motor_output_enabled": false,
+                        "cms_state": "grounded"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Live HTTP `report.boot_id` is trusted directly even when `boot_id_path` holds a stale ID.
+        let mut checker_live =
+            SystemHealthCheck::simple_http(format!("http://{addr}/health-live-boot-id"));
+        checker_live.boot_id_path = Some(stale_boot_id_file.clone());
+        let report_live = checker_live.check().unwrap();
+        assert_eq!(report_live.boot_id, "boot-live-current-42");
+
+        // When live HTTP omits `boot_id`, `boot_id_path` is used as a fallback.
+        let mut checker_fallback =
+            SystemHealthCheck::simple_http(format!("http://{addr}/health-empty-boot-id"));
+        checker_fallback.boot_id_path = Some(stale_boot_id_file);
+        let report_fallback = checker_fallback.check().unwrap();
+        assert_eq!(report_fallback.boot_id, "boot-stale-from-previous-run");
 
         srv.abort();
     }

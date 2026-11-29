@@ -143,8 +143,14 @@ pub async fn serve_with_options(
     }
     // Bind HTTP listener before startup self-upgrade reconciliation so port conflicts fail fast.
     let listener = TcpListener::bind(bind).await?;
-    let updater = Arc::new(Mutex::new(updater));
+    let mut updater = updater;
     let health = health.map(Arc::new);
+    if updater.health_checker().is_none()
+        && let Some(ref h) = health
+    {
+        updater.set_health_check(Some(h.clone()));
+    }
+    let updater = Arc::new(Mutex::new(updater));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let bg_handle = if let Some(cfg) = cloud_config {
@@ -280,16 +286,18 @@ async fn shutdown_signal() {
 }
 
 async fn process_health(State(state): State<ApiState>) -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "service": "doso-ota",
-            "agentVersion": env!("CARGO_PKG_VERSION"),
-            "ready": true,
-            "lanDirectOta": state.lan_signed_only
-        })),
-    )
-        .into_response()
+    let mut body = json!({
+        "service": "doso-ota",
+        "agentVersion": env!("CARGO_PKG_VERSION"),
+        "ready": true,
+        "lanDirectOta": state.lan_signed_only
+    });
+    if let Some(sha) = cloud::agent_git_sha()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("agentGitSha".into(), json!(sha));
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn status(State(state): State<ApiState>) -> Response {
@@ -358,24 +366,27 @@ async fn start(
 
 async fn upload_single(
     State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
     Path(job_id): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    handle_upload(state, job_id, None, headers, body).await
+    handle_upload(state, role, job_id, None, headers, body).await
 }
 
 async fn upload_component(
     State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
     Path((job_id, component)): Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    handle_upload(state, job_id, Some(component), headers, body).await
+    handle_upload(state, role, job_id, Some(component), headers, body).await
 }
 
 async fn handle_upload(
     state: ApiState,
+    role: CallerRole,
     job_id: String,
     component: Option<String>,
     headers: HeaderMap,
@@ -387,7 +398,7 @@ async fn handle_upload(
 
     let target = {
         let updater = state.updater.lock().await;
-        if let Err(error) = verify_job(&updater, &job_id) {
+        if let Err(error) = verify_job_access(&updater, &job_id, role) {
             return error.into_response();
         }
         match updater.prepare_local_upload(&job_id, component.as_deref()) {
@@ -540,17 +551,13 @@ async fn install(
     let auto_verify = query.auto_verify.unwrap_or(role == CallerRole::LanSigned);
     let outcome = {
         let updater = state.updater.lock().await;
-        if let Err(error) = verify_job(&updater, &job_id) {
-            return error.into_response();
-        }
-        let artifact_type = updater
-            .job()
-            .ok()
-            .flatten()
-            .map(|j| j.manifest.artifact_type);
-        match artifact_type {
-            Some(ArtifactType::PolicyPackage) => updater.install_policy().await,
-            Some(ArtifactType::ReleaseBundle) => {
+        let job = match verify_job_access(&updater, &job_id, role) {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
+        match job.manifest.artifact_type {
+            ArtifactType::PolicyPackage => updater.install_policy().await,
+            ArtifactType::ReleaseBundle => {
                 updater
                     .install_bundle(state.health.clone(), Duration::from_millis(500))
                     .await
@@ -808,9 +815,13 @@ async fn rollback(
     }
 }
 
-async fn cancel(State(state): State<ApiState>, Path(job_id): Path<String>) -> Response {
+async fn cancel(
+    State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
+    Path(job_id): Path<String>,
+) -> Response {
     let updater = state.updater.lock().await;
-    if let Err(error) = verify_job(&updater, &job_id) {
+    if let Err(error) = verify_job_access(&updater, &job_id, role) {
         return error.into_response();
     }
     match updater.cancel() {
@@ -819,9 +830,21 @@ async fn cancel(State(state): State<ApiState>, Path(job_id): Path<String>) -> Re
     }
 }
 
-fn verify_job(updater: &Updater, expected: &str) -> Result<(), ApiError> {
+fn verify_job_access(
+    updater: &Updater,
+    expected: &str,
+    role: CallerRole,
+) -> Result<crate::Job, ApiError> {
     match updater.job() {
-        Ok(Some(job)) if job.job_id == expected => Ok(()),
+        Ok(Some(job)) if job.job_id == expected => {
+            if role == CallerRole::LanSigned && job.origin != crate::JobOrigin::Lan {
+                return Err(ApiError {
+                    status: StatusCode::FORBIDDEN,
+                    message: "ota_lan_job_origin_forbidden".into(),
+                });
+            }
+            Ok(job)
+        }
         Ok(Some(_)) => Err(ApiError {
             status: StatusCode::NOT_FOUND,
             message: "ota_job_id_mismatch".into(),
@@ -835,6 +858,10 @@ fn verify_job(updater: &Updater, expected: &str) -> Result<(), ApiError> {
             message: error.to_string(),
         }),
     }
+}
+
+fn verify_job(updater: &Updater, expected: &str) -> Result<(), ApiError> {
+    verify_job_access(updater, expected, CallerRole::Admin).map(|_| ())
 }
 
 fn eq_bytes_ct(left: &[u8], right: &[u8]) -> bool {
@@ -1365,6 +1392,128 @@ mod tests {
         assert!(
             advanced,
             "waiting_safe_window job should auto-resume once robot is grounded and motors disabled"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lan_signed_cannot_cancel_upload_or_install_cloud_job_but_admin_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[91; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        let payload_bytes = b"cloud-job-payload";
+        let manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.4",
+            30,
+            payload_bytes,
+        );
+        // Schedule a Cloud-origin job directly (as cloud polling does).
+        let cloud_job = updater
+            .lock()
+            .await
+            .schedule_with_id_and_origin(
+                &sign_manifest(&manifest, &key),
+                "k-cloud-iso",
+                Some("job-cloud-iso".into()),
+                crate::JobOrigin::Cloud,
+            )
+            .unwrap();
+        assert_eq!(cloud_job.origin, crate::JobOrigin::Cloud);
+
+        let app = build_router_with_options(
+            updater.clone(),
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                ..ServerOptions::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Unauthenticated LanSigned caller gets 403 Forbidden on /upload, /install, and /cancel for Cloud jobs!
+        let r_up = client
+            .put(format!("http://{addr}/v1/ota/jobs/job-cloud-iso/upload"))
+            .body(payload_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_up.status(), StatusCode::FORBIDDEN);
+
+        let r_inst = client
+            .post(format!("http://{addr}/v1/ota/jobs/job-cloud-iso/install"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_inst.status(), StatusCode::FORBIDDEN);
+
+        let r_cancel = client
+            .post(format!("http://{addr}/v1/ota/jobs/job-cloud-iso/cancel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cancel.status(), StatusCode::FORBIDDEN);
+
+        // Cloud job must still be intact in Scheduled phase.
+        assert_eq!(
+            updater.lock().await.job().unwrap().unwrap().phase,
+            JobPhase::Scheduled
+        );
+
+        // Admin (Bearer token) CAN cancel the Cloud job.
+        let r_admin_cancel = client
+            .post(format!("http://{addr}/v1/ota/jobs/job-cloud-iso/cancel"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_admin_cancel.status(), StatusCode::OK);
+        assert_eq!(
+            updater.lock().await.job().unwrap().unwrap().phase,
+            JobPhase::Cancelled
+        );
+
+        // Now schedule a LAN-origin job via LanSigned caller -> tagged origin="lan", LanSigned CAN cancel it!
+        let lan_manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.5",
+            31,
+            payload_bytes,
+        );
+        let r_lan_start = client
+            .post(format!("http://{addr}/v1/ota/jobs"))
+            .json(&json!({
+                "manifest": sign_manifest(&lan_manifest, &key),
+                "idempotencyKey": "k-lan-iso"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_lan_start.status(), StatusCode::ACCEPTED);
+        let lan_job: serde_json::Value = r_lan_start.json().await.unwrap();
+        assert_eq!(lan_job["origin"], "lan");
+        let lan_job_id = lan_job["jobId"].as_str().unwrap();
+
+        let r_lan_cancel = client
+            .post(format!("http://{addr}/v1/ota/jobs/{lan_job_id}/cancel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_lan_cancel.status(), StatusCode::OK);
+        assert_eq!(
+            updater.lock().await.job().unwrap().unwrap().phase,
+            JobPhase::Cancelled
         );
 
         srv.abort();

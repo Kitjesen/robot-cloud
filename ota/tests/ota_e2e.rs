@@ -844,6 +844,7 @@ async fn startup_recovery_finishes_interrupted_rebooting_job_and_rolls_back_on_f
         version: "1.3.0-rust".into(),
         manifest,
         phase: JobPhase::Rebooting,
+        origin: doso_ota::JobOrigin::Cloud,
         downloaded_bytes: 16,
         total_bytes: 16,
         active_slot: doso_ota::Slot::A,
@@ -1908,4 +1909,391 @@ async fn e2e_release_bundle_with_policy_installs_and_rolls_back_atomically() {
     );
 
     srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_stale_current_version_and_stale_boot_id_file_roll_back_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[73; 32]);
+    let restarter = Arc::new(CountingRestarter::new());
+    let (mut updater, releases_dir, current_link, _last_good_link) =
+        setup_release_updater(dir.path(), &key, None, None, restarter.clone());
+
+    // Write `release.json` in v1.0.0-rust, then corrupt both `current-version` files to stale `0.0.1`
+    // AND put a stale ID in `/run/doso/brainstem.boot_id`!
+    fs::write(
+        releases_dir.join("1.0.0-rust/release.json"),
+        r#"{"version":"v1.0.0-rust","release_id":"rel-1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(updater.config().root.join("current-version"), "0.0.1\n").unwrap();
+    fs::create_dir_all(updater.config().root.join("components/brainstem")).unwrap();
+    fs::write(
+        updater
+            .config()
+            .root
+            .join("components/brainstem/current-version"),
+        "0.0.1\n",
+    )
+    .unwrap();
+    fs::write(&updater.config().boot_id_path, "boot-stale-never-updated\n").unwrap();
+
+    let bundle_bytes = Arc::new(build_release_bundle(dir.path(), b"bad-v1.5.0"));
+    let bundle_srv = bundle_bytes.clone();
+    let restarter_srv = restarter.clone();
+    let app = Router::new()
+        .route(
+            "/bad.tar.gz",
+            get(move || {
+                let b = bundle_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/health",
+            get(move || {
+                let r = restarter_srv.count();
+                async move {
+                    if r == 0 {
+                        // Before install: healthy v1.0.0-rust with live boot_id differing from stale file.
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "boot_id": "boot-live-before-upgrade",
+                                "version": "v1.0.0-rust",
+                                "release_id": "rel-1.0.0",
+                                "brainstem_ready": true,
+                                "strategy_ready": true,
+                                "can_read_only": false,
+                                "motor_output_enabled": false,
+                                "cms_state": "grounded",
+                                "vbus_min_v": 48.2,
+                                "battery_percent": 90
+                            })),
+                        )
+                    } else if r == 1 {
+                        // Bad release fails health!
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({ "ok": false, "brainstem_ready": false })),
+                        )
+                    } else {
+                        // Rolled-back v1.0.0-rust comes back healthy with new live boot_id (file STILL stale!).
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "boot_id": "boot-live-after-rollback",
+                                "version": "v1.0.0-rust",
+                                "release_id": "rel-1.0.0",
+                                "brainstem_ready": true,
+                                "strategy_ready": true,
+                                "can_read_only": false,
+                                "motor_output_enabled": false,
+                                "cms_state": "grounded"
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let health_url = format!("http://{addr}/health");
+    updater.set_safety_check(Some(Arc::new(doso_ota::HttpSafetyPreCheck::new(
+        health_url.clone(),
+    ))));
+    let mut checker = SystemHealthCheck::simple_http(health_url);
+    checker.boot_id_path = Some(updater.config().boot_id_path.clone());
+    let checker = Arc::new(checker);
+
+    let now = now_ms();
+    let manifest = Manifest {
+        manifest_version: 1,
+        release_id: "rel-1.5.0".into(),
+        channel: "qa".into(),
+        sequence: 10,
+        version: "1.5.0-rust".into(),
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        model: "THUNDER 01".into(),
+        hardware_revision: "rdk-s100p".into(),
+        minimum_bootloader_version: "1.0.0".into(),
+        minimum_brainstem_version: "1.0.0".into(),
+        minimum_battery_percent: 20,
+        min_app_version: None,
+        artifact_url: format!("http://{addr}/bad.tar.gz"),
+        artifact_size_bytes: bundle_bytes.len() as u64,
+        artifact_sha256: Manifest::artifact_hash(&bundle_bytes),
+        key_id: "k1".into(),
+        rollback_policy: RollbackPolicy {
+            mode: "automatic".into(),
+            health_timeout_ms: 150,
+        },
+        artifact_type: ArtifactType::BrainstemRelease,
+        policy_slot: None,
+        shadow_frames: None,
+        activate: None,
+        component: None,
+        systemd_unit: None,
+        health_url: None,
+        requires: Default::default(),
+        bundle_items: Vec::new(),
+        delta: None,
+    };
+
+    let scheduled = updater
+        .schedule(&sign_manifest(&manifest, &key), "idem-p03-e2e")
+        .unwrap();
+    assert_eq!(scheduled.last_known_good_version, "1.0.0-rust");
+
+    let final_job = updater
+        .execute_active_job(Some(checker), Duration::from_millis(25), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_job.phase, JobPhase::RolledBack);
+    assert_eq!(
+        final_job.boot_id_before.as_deref(),
+        Some("boot-live-before-upgrade")
+    );
+    assert_eq!(
+        final_job.boot_id_after.as_deref(),
+        Some("boot-live-after-rollback")
+    );
+    assert_eq!(
+        read_link_target(&current_link).unwrap(),
+        releases_dir.join("1.0.0-rust")
+    );
+    assert_eq!(updater.profile().current_version, "1.0.0-rust");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_cloud_download_retry_url_refresh_and_tamper_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[74; 32]);
+    let restarter = Arc::new(CountingRestarter::new());
+    let policy_bundle = Arc::new(build_policy_bundle(dir.path(), b"onnx-refresh-v1"));
+    let bundle_len = policy_bundle.len() as u64;
+    let bundle_sha = Manifest::artifact_hash(&policy_bundle);
+
+    let flaky_hits = Arc::new(AtomicUsize::new(0));
+    let expired_hits = Arc::new(AtomicUsize::new(0));
+    let tampered_dl_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let tamper_refresh = Arc::new(AtomicBool::new(false));
+
+    let bundle_srv = policy_bundle.clone();
+    let flaky_srv = flaky_hits.clone();
+    let expired_srv = expired_hits.clone();
+    let tampered_srv = tampered_dl_hits.clone();
+    let pol_app = Router::new()
+        .route(
+            "/expired.tar.gz",
+            get(move || {
+                let h = expired_srv.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::FORBIDDEN, "Request has expired")
+                }
+            }),
+        )
+        .route(
+            "/fresh-flaky.tar.gz",
+            get(move || {
+                let h = flaky_srv.clone();
+                let b = bundle_srv.clone();
+                async move {
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        // Fail first 2 attempts with 503 -> bounded retry succeeds on 3rd attempt!
+                        return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                    }
+                    (StatusCode::OK, b.as_ref().clone())
+                }
+            }),
+        )
+        .route(
+            "/tampered.tar.gz",
+            get(move || {
+                let h = tampered_srv.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, b"evil".to_vec())
+                }
+            }),
+        )
+        .route(
+            "/v1/policies/push",
+            post(|| async { (StatusCode::OK, Json(serde_json::json!({"ok": true}))) }),
+        );
+    let pol_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let pol_addr = pol_listener.local_addr().unwrap();
+    let pol_srv = tokio::spawn(async move { axum::serve(pol_listener, pol_app).await.unwrap() });
+
+    let make_pol_manifest = move |url: String, seq: u64, sha: String| {
+        let now = now_ms();
+        Manifest {
+            manifest_version: 1,
+            release_id: format!("pol-ref-{seq}"),
+            channel: "stable".into(),
+            sequence: seq,
+            version: "1.0.0".into(),
+            issued_at_ms: now - 1000,
+            expires_at_ms: now + 60_000,
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            minimum_bootloader_version: "1.0.0".into(),
+            minimum_brainstem_version: "1.0.0".into(),
+            minimum_battery_percent: 20,
+            min_app_version: None,
+            artifact_url: url,
+            artifact_size_bytes: bundle_len,
+            artifact_sha256: sha,
+            key_id: "k-cloud".into(),
+            rollback_policy: RollbackPolicy {
+                mode: "automatic".into(),
+                health_timeout_ms: 1000,
+            },
+            artifact_type: ArtifactType::PolicyPackage,
+            policy_slot: Some("flat".into()),
+            shadow_frames: Some(50),
+            activate: Some(true),
+            component: None,
+            systemd_unit: None,
+            health_url: None,
+            requires: Default::default(),
+            bundle_items: Vec::new(),
+            delta: None,
+        }
+    };
+
+    let next_seq = Arc::new(AtomicUsize::new(1));
+    let next_seq_srv = next_seq.clone();
+    let key_next = key.clone();
+    let sha_next = bundle_sha.clone();
+    let key_ref = key.clone();
+    let sha_ref = bundle_sha.clone();
+    let refresh_calls_srv = refresh_calls.clone();
+    let tamper_refresh_srv = tamper_refresh.clone();
+
+    let cloud_app = Router::new()
+        .route(
+            "/v1/agent/devices/{id}/next-job",
+            get(move || {
+                let seq = next_seq_srv.fetch_add(1, Ordering::SeqCst) as u64;
+                let k = key_next.clone();
+                let s = sha_next.clone();
+                async move {
+                    let m = make_pol_manifest(format!("http://{pol_addr}/expired.tar.gz"), seq, s);
+                    Json(serde_json::json!({
+                        "jobId": format!("job-ref-{seq}"),
+                        "idempotencyKey": format!("idem-ref-{seq}"),
+                        "manifest": sign_manifest(&m, &k)
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/agent/devices/{id}/jobs/{job_id}",
+            get(
+                move |axum::extract::Path((_dev, job_id)): axum::extract::Path<(
+                    String,
+                    String,
+                )>| {
+                    let k = key_ref.clone();
+                    let s = sha_ref.clone();
+                    let rc = refresh_calls_srv.clone();
+                    let tamper = tamper_refresh_srv.load(Ordering::SeqCst);
+                    async move {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        let seq: u64 = job_id
+                            .rsplit('-')
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(1);
+                        let (url, sha) = if tamper {
+                            (
+                                format!("http://{pol_addr}/tampered.tar.gz"),
+                                Manifest::artifact_hash(b"tampered-sha"),
+                            )
+                        } else {
+                            (format!("http://{pol_addr}/fresh-flaky.tar.gz"), s)
+                        };
+                        let m = make_pol_manifest(url, seq, sha);
+                        Json(serde_json::json!({
+                            "jobId": job_id,
+                            "deviceId": "dev-s100p-01",
+                            "phase": "downloading",
+                            "terminal": false,
+                            "manifest": sign_manifest(&m, &k)
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/agent/devices/{id}/jobs/{job_id}/report",
+            post(|| async { Json(serde_json::json!({"ok": true})) }),
+        );
+    let cloud_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let cloud_addr = cloud_listener.local_addr().unwrap();
+    let cloud_srv =
+        tokio::spawn(async move { axum::serve(cloud_listener, cloud_app).await.unwrap() });
+
+    let (updater, _rel, _cur, _lg) = setup_release_updater(
+        dir.path(),
+        &key,
+        Some(format!("http://{pol_addr}")),
+        None,
+        restarter,
+    );
+    let updater = Arc::new(Mutex::new(updater));
+    let client = CloudClient::new(format!("http://{cloud_addr}"), None).unwrap();
+
+    // 1) 403 expired URL triggers 1-time ?refresh=1, then 2x 503 retries succeed on 3rd try!
+    let done = cloud::poll_and_execute_once::<SystemHealthCheck>(
+        &updater,
+        None,
+        &client,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.phase, JobPhase::Succeeded);
+    assert_eq!(expired_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(flaky_hits.load(Ordering::SeqCst), 3);
+
+    // 2) Next job gets 403 -> refresh returns tampered sha256 -> REJECTED, tampered URL NEVER fetched!
+    tamper_refresh.store(true, Ordering::SeqCst);
+    let err = cloud::poll_and_execute_once::<SystemHealthCheck>(
+        &updater,
+        None,
+        &client,
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("refresh_artifact_sha256_mismatch"));
+    assert_eq!(tampered_dl_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        updater.lock().await.job().unwrap().unwrap().phase,
+        JobPhase::Failed
+    );
+
+    pol_srv.abort();
+    cloud_srv.abort();
 }

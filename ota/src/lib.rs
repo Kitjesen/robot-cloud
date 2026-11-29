@@ -7,7 +7,11 @@ pub mod policy;
 mod server;
 mod store;
 
-pub use cloud::{CloudClient, CloudJobReport, CloudNextJob, CloudPollConfig};
+pub use cloud::{
+    CloudClient, CloudJobReport, CloudJobStatus, CloudNextJob, CloudPollConfig,
+    DeviceLocalJobSnapshot, DeviceSafetySnapshot, DeviceStatusReport, ReportJobOutcome,
+    agent_git_sha, collect_device_status_report, report_device_status_once,
+};
 pub use health::{
     ComponentHttpHealthCheck, HealthCheck, HealthReport, HttpSafetyPreCheck, SafetyPreCheck,
     SafetyStatus, SystemHealthCheck, decode_signed_health,
@@ -26,7 +30,9 @@ pub use server::{
 };
 pub use store::{
     ComponentLayout, DEFAULT_KEEP_HISTORY, DEFAULT_MIN_VBUS_V, DEFAULT_OTA_UNIT, DeviceProfile,
-    Job, JobPhase, LiveSafetySummary, LocalUploadTarget, PendingSelfUpgrade, SafetyDecision,
-    ServiceRestarter, Slot, SystemdRestarter, Updater, UpdaterConfig, atomic_swap_link,
-    gc_old_releases, read_link_target, summarize_live_safety,
+    Job, JobOrigin, JobPhase, LiveSafetySummary, LocalUploadTarget, PendingSelfUpgrade,
+    ReleaseIdentity, SafetyDecision, ServiceActiveCheckFn, ServiceRestarter, Slot,
+    SystemdRestarter, Updater, UpdaterConfig, atomic_swap_link, gc_old_releases,
+    is_systemd_unit_active, read_link_target, read_release_identity, read_release_version,
+    resolve_link_target, summarize_live_safety,
 };
