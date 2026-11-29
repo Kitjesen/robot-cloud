@@ -27,6 +27,8 @@ pub enum RemoteCommandKind {
     RollbackFirmware,
     StatusRefresh,
     OpsTunnelEnsure,
+    #[serde(rename = "clear_recovery")]
+    ClearRecovery,
 }
 
 impl RemoteCommandKind {
@@ -37,6 +39,7 @@ impl RemoteCommandKind {
             Self::RollbackFirmware => "rollback_firmware",
             Self::StatusRefresh => "status_refresh",
             Self::OpsTunnelEnsure => "ops_tunnel_ensure",
+            Self::ClearRecovery => "clear_recovery",
         }
     }
 }
@@ -187,6 +190,7 @@ pub fn build_command(
         RemoteCommandKind::OpsTunnelEnsure => {
             (Some("doso-ops-tunnel.service".to_string()), None, None)
         }
+        RemoteCommandKind::ClearRecovery => (None, None, None),
     };
 
     Ok(RemoteCommand {
@@ -337,5 +341,22 @@ mod tests {
             RemoteCommandStatus::Expired
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_and_serializes_clear_recovery_command() {
+        let req: CreateCommandRequest =
+            serde_json::from_str(r#"{"kind":"clear_recovery","ttlSeconds":180}"#).unwrap();
+        assert_eq!(req.kind, RemoteCommandKind::ClearRecovery);
+        assert_eq!(req.kind.as_str(), "clear_recovery");
+        let cmd = build_command("dog-3", req, 5_000).unwrap();
+        assert_eq!(cmd.kind, RemoteCommandKind::ClearRecovery);
+        assert!(cmd.unit.is_none());
+        assert!(cmd.lines.is_none());
+        assert!(cmd.component.is_none());
+        assert_eq!(cmd.status, RemoteCommandStatus::Pending);
+        assert_eq!(cmd.expires_at_ms, 185_000);
+        let encoded = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(encoded["kind"], "clear_recovery");
     }
 }
