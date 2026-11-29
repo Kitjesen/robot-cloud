@@ -3,7 +3,8 @@ use crate::{
     health::{ComponentHttpHealthCheck, HealthCheck, HealthReport, SafetyPreCheck},
     manifest::{
         ArtifactType, Manifest, ManifestEnvelope, compare_versions, normalize_version,
-        validate_component_name, validate_requires, validate_unit_name,
+        policy_bundle_component_key, validate_component_name, validate_policy_slot,
+        validate_requires, validate_unit_name,
     },
     policy::PolicyAdminClient,
 };
@@ -96,6 +97,30 @@ impl JobPhase {
 pub enum SafetyDecision {
     Safe,
     Unsafe(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSafetySummary {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_output_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cms_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vbus_min_v: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalUploadTarget {
+    pub part_path: PathBuf,
+    pub dest_path: PathBuf,
+    pub expected_size: u64,
+    pub expected_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -304,6 +329,91 @@ impl Updater {
         &self.config
     }
 
+    pub fn safety_checker(&self) -> Option<Arc<dyn SafetyPreCheck>> {
+        self.safety_check.clone()
+    }
+
+    /// Restarts an allowlisted robot systemd unit with a motor-disabled safety lock
+    /// before interrupting `doso-brainstem.service`.
+    pub fn restart_allowed_service(&self, unit: &str) -> Result<()> {
+        let clean = unit.trim();
+        ensure!(
+            matches!(
+                clean,
+                "doso-brainstem.service"
+                    | "doso-ota.service"
+                    | "doso-cloud-link.service"
+                    | "doso-ops-tunnel.service"
+            ),
+            "remote_unit_not_allowed"
+        );
+        if clean == "doso-brainstem.service"
+            && let Some(checker) = self.safety_checker()
+            && let Ok(safety) = checker.query_safety()
+        {
+            ensure!(
+                !safety.motor_output_enabled,
+                "restart_blocked_motor_output_enabled"
+            );
+        }
+        self.restarter.restart(clean)
+    }
+
+    /// Atomically rolls back an installed component (`brainstem` / `ota` / `cloud-link`)
+    /// to its `last-known-good` release link (or previous release directory) after confirming
+    /// motor output is disabled, then restarts the component service.
+    pub fn rollback_to_last_known_good(&self, component: &str) -> Result<String> {
+        let comp = component.trim();
+        ensure!(
+            matches!(comp, "brainstem" | "ota" | "cloud-link"),
+            "rollback_component_not_allowed"
+        );
+        if comp == "brainstem"
+            && let Some(checker) = self.safety_checker()
+            && let Ok(safety) = checker.query_safety()
+        {
+            ensure!(
+                !safety.motor_output_enabled,
+                "rollback_blocked_motor_output_enabled"
+            );
+        }
+        ensure!(
+            self.is_release_link_mode(),
+            "rollback_release_link_mode_required"
+        );
+        let layout = self.component_layout(comp, None)?;
+        let current = read_link_target(&layout.current_link);
+        let mut target = read_link_target(&layout.last_good_link)
+            .filter(|p| p.exists() && current.as_ref() != Some(p));
+        if target.is_none() && layout.releases_dir.is_dir() {
+            let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&layout.releases_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() || current.as_ref() == Some(&path) {
+                        continue;
+                    }
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    candidates.push((mtime, path));
+                }
+            }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            target = candidates.into_iter().next().map(|(_, p)| p);
+        }
+        let rollback_target =
+            target.ok_or_else(|| anyhow::anyhow!("no_previous_release_available"))?;
+        atomic_swap_link(&layout.current_link, &rollback_target)?;
+        self.restarter.restart(&layout.systemd_unit)?;
+        Ok(rollback_target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("previous")
+            .to_string())
+    }
+
     pub fn staging_dir(&self) -> PathBuf {
         self.config
             .staging_dir
@@ -479,7 +589,192 @@ impl Updater {
             ),
             "ota_cancel_phase_invalid"
         );
+        self.cleanup_staging(&job.job_id);
         job.phase = JobPhase::Cancelled;
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(job)
+    }
+
+    pub fn decode_manifest(&self, envelope: &ManifestEnvelope) -> Result<Manifest> {
+        envelope
+            .decode(&self.verify_key)
+            .context("decode ota manifest")
+    }
+
+    /// Schedules a job from an unauthenticated LAN caller strictly restricted to Ed25519-signed
+    /// `stable` non-admin releases (`brainstem`, `policy_package`, `voice`, `release_bundle` without
+    /// `fw-*`/`ota`).
+    pub fn schedule_lan_signed(
+        &self,
+        envelope: &ManifestEnvelope,
+        idempotency_key: &str,
+    ) -> Result<Job> {
+        let manifest = self.decode_manifest(envelope)?;
+        ensure!(
+            crate::manifest::is_public_direct_ota_allowed(&manifest),
+            "ota_lan_manifest_not_allowed"
+        );
+        self.schedule(envelope, idempotency_key)
+    }
+
+    /// Prepares a bounded streaming upload destination for a locally pushed artifact from the
+    /// phone app over LAN/hotspot (offline-capable direct OTA).
+    pub fn prepare_local_upload(
+        &self,
+        job_id: &str,
+        component: Option<&str>,
+    ) -> Result<LocalUploadTarget> {
+        let mut job = self.required_job()?;
+        ensure!(job.job_id == job_id, "ota_job_id_mismatch");
+        ensure!(
+            matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading),
+            "ota_upload_phase_invalid"
+        );
+        let (part_path, dest_path, expected_size, expected_sha256) =
+            if job.manifest.artifact_type == ArtifactType::ReleaseBundle {
+                let comp = component
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("ota_bundle_component_required")?;
+                validate_component_name(comp)?;
+                let item = job
+                    .manifest
+                    .bundle_items
+                    .iter()
+                    .find(|i| i.component == comp)
+                    .context("ota_bundle_component_not_found")?;
+                let bundle_dir = self.staging_job_dir(&job.job_id);
+                fs::create_dir_all(&bundle_dir)?;
+                (
+                    bundle_dir.join(format!("{comp}.upload.part")),
+                    bundle_dir.join(format!("{comp}.artifact")),
+                    item.artifact_size_bytes,
+                    item.artifact_sha256.clone(),
+                )
+            } else {
+                if let Some(comp) = component.map(str::trim).filter(|s| !s.is_empty()) {
+                    ensure!(
+                        job.manifest.effective_component() == Some(comp),
+                        "ota_upload_component_mismatch"
+                    );
+                }
+                let staging = self.staging_dir();
+                fs::create_dir_all(&staging)?;
+                (
+                    staging.join(format!("{}.upload.part", job.job_id)),
+                    self.staging_artifact_path(&job.job_id),
+                    job.manifest.artifact_size_bytes,
+                    job.manifest.artifact_sha256.clone(),
+                )
+            };
+        if job.phase == JobPhase::Scheduled {
+            job.phase = JobPhase::Downloading;
+            job.progress_sequence += 1;
+            write_json(&self.config.root.join("job.json"), &job)?;
+        }
+        Ok(LocalUploadTarget {
+            part_path,
+            dest_path,
+            expected_size,
+            expected_sha256,
+        })
+    }
+
+    /// Verifies exact size and SHA-256 of a streamed local upload, atomically commits it into
+    /// staging, and transitions the job to `JobPhase::Verifying` once all required artifacts are
+    /// staged.
+    pub fn commit_local_upload(
+        &self,
+        job_id: &str,
+        component: Option<&str>,
+        part_path: &Path,
+        received_bytes: u64,
+        computed_sha256: &str,
+    ) -> Result<Job> {
+        let mut job = self.required_job()?;
+        ensure!(job.job_id == job_id, "ota_job_id_mismatch");
+        ensure!(
+            matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading),
+            "ota_upload_phase_invalid"
+        );
+        let (dest_path, expected_size, expected_sha256) =
+            if job.manifest.artifact_type == ArtifactType::ReleaseBundle {
+                let comp = component
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("ota_bundle_component_required")?;
+                let item = job
+                    .manifest
+                    .bundle_items
+                    .iter()
+                    .find(|i| i.component == comp)
+                    .context("ota_bundle_component_not_found")?;
+                (
+                    self.staging_job_dir(&job.job_id)
+                        .join(format!("{comp}.artifact")),
+                    item.artifact_size_bytes,
+                    item.artifact_sha256.clone(),
+                )
+            } else {
+                (
+                    self.staging_artifact_path(&job.job_id),
+                    job.manifest.artifact_size_bytes,
+                    job.manifest.artifact_sha256.clone(),
+                )
+            };
+
+        if received_bytes != expected_size {
+            let _ = fs::remove_file(part_path);
+            anyhow::bail!("artifact_size_mismatch");
+        }
+        if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            let _ = fs::remove_file(part_path);
+            anyhow::bail!("artifact_hash_mismatch");
+        }
+        if let Err(err) = fs::rename(part_path, &dest_path) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied && dest_path.exists() {
+                fs::remove_file(&dest_path)?;
+                fs::rename(part_path, &dest_path)?;
+            } else {
+                let _ = fs::remove_file(part_path);
+                return Err(err.into());
+            }
+        }
+        let _ = fs::remove_file(dest_path.with_extension("journal"));
+
+        if job.manifest.artifact_type == ArtifactType::ReleaseBundle {
+            let bundle_dir = self.staging_job_dir(&job.job_id);
+            let mut staged_bytes = 0u64;
+            let mut all_ready = true;
+            for item in &job.manifest.bundle_items {
+                let p = bundle_dir.join(format!("{}.artifact", item.component));
+                match fs::metadata(&p) {
+                    Ok(meta) if meta.len() == item.artifact_size_bytes => {
+                        staged_bytes = staged_bytes.saturating_add(item.artifact_size_bytes);
+                    }
+                    _ => {
+                        all_ready = false;
+                    }
+                }
+            }
+            job.downloaded_bytes = staged_bytes;
+            job.total_bytes = job
+                .manifest
+                .bundle_items
+                .iter()
+                .map(|i| i.artifact_size_bytes)
+                .sum();
+            job.phase = if all_ready {
+                JobPhase::Verifying
+            } else {
+                JobPhase::Downloading
+            };
+        } else {
+            job.downloaded_bytes = expected_size;
+            job.total_bytes = expected_size;
+            job.phase = JobPhase::Verifying;
+        }
         job.progress_sequence += 1;
         write_json(&self.config.root.join("job.json"), &job)?;
         Ok(job)
@@ -1006,6 +1301,11 @@ impl Updater {
                     job.manifest.policy_slot.as_deref(),
                     job.manifest.sequence,
                 )?;
+                if let Some(slot) = job.manifest.policy_slot.as_deref()
+                    && let Ok(comp_key) = policy_bundle_component_key(slot)
+                {
+                    let _ = self.record_component_commit(&comp_key, &job.manifest.version, None);
+                }
                 job.phase = JobPhase::Succeeded;
                 job.progress_sequence += 1;
                 self.cleanup_staging(&job.job_id);
@@ -1087,12 +1387,19 @@ impl Updater {
 
         let bundle_dir = self.staging_job_dir(&job.job_id);
         let timeout = Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms);
-        struct AppliedBundleItem {
-            layout: ComponentLayout,
-            target_release: PathBuf,
-            version: String,
-            prev_target: Option<PathBuf>,
-            prev_last_good: Option<PathBuf>,
+        enum AppliedBundleItem {
+            Component {
+                layout: Box<ComponentLayout>,
+                target_release: PathBuf,
+                version: String,
+                prev_target: Option<PathBuf>,
+                prev_last_good: Option<PathBuf>,
+            },
+            Policy {
+                component: String,
+                slot: String,
+                version: String,
+            },
         }
         let mut applied: Vec<AppliedBundleItem> = Vec::new();
         let mut effective_versions = self.profile().component_versions;
@@ -1111,14 +1418,6 @@ impl Updater {
                 failure_reason = Some(err.to_string());
                 break;
             }
-            let layout = match self.component_layout(&item.component, item.systemd_unit.as_deref())
-            {
-                Ok(l) => l,
-                Err(err) => {
-                    failure_reason = Some(err.to_string());
-                    break;
-                }
-            };
             let artifact = bundle_dir.join(format!("{}.artifact", item.component));
             if let Err(err) = download::verify_hash(
                 &artifact,
@@ -1128,6 +1427,73 @@ impl Updater {
                 failure_reason = Some(err.to_string());
                 break;
             }
+
+            if item.is_policy_package() {
+                let Some(slot) = item
+                    .policy_slot
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    failure_reason = Some("policy_slot_missing".into());
+                    break;
+                };
+                if let Err(err) = validate_policy_slot(slot) {
+                    failure_reason = Some(err.to_string());
+                    break;
+                }
+                let extract_dir = bundle_dir.join(format!("{}.policy", item.component));
+                let _ = fs::remove_dir_all(&extract_dir);
+                if let Err(err) = archive::extract_policy_tar_gz(&artifact, &extract_dir) {
+                    let _ = fs::remove_dir_all(&extract_dir);
+                    failure_reason = Some(err.to_string());
+                    break;
+                }
+                let client = self.policy_client();
+                let push_result = client
+                    .push_policy_dir_with_opts(
+                        &extract_dir,
+                        Some(slot.to_owned()),
+                        item.effective_shadow_frames(),
+                        item.effective_activate(),
+                    )
+                    .await;
+                let _ = fs::remove_dir_all(&extract_dir);
+                match push_result {
+                    Ok(_) => {
+                        applied.push(AppliedBundleItem::Policy {
+                            component: item.component.clone(),
+                            slot: slot.to_owned(),
+                            version: item.version.clone(),
+                        });
+                        effective_versions.insert(item.component.clone(), item.version.clone());
+                    }
+                    Err(push_err) => {
+                        if !push_err.is_pre_mutation_gate() {
+                            applied.push(AppliedBundleItem::Policy {
+                                component: item.component.clone(),
+                                slot: slot.to_owned(),
+                                version: item.version.clone(),
+                            });
+                        }
+                        failure_reason = Some(format!(
+                            "bundle_item_policy_failed({}): {push_err}",
+                            item.component
+                        ));
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let layout = match self.component_layout(&item.component, item.systemd_unit.as_deref())
+            {
+                Ok(l) => l,
+                Err(err) => {
+                    failure_reason = Some(err.to_string());
+                    break;
+                }
+            };
             let target_release = layout.releases_dir.join(&item.version);
             if let Err(err) = fs::create_dir_all(&layout.releases_dir).and_then(|_| {
                 archive::extract_component_tar_gz(&artifact, &target_release, &item.component)
@@ -1156,8 +1522,8 @@ impl Updater {
                 failure_reason = Some(err.to_string());
                 break;
             }
-            applied.push(AppliedBundleItem {
-                layout: layout.clone(),
+            applied.push(AppliedBundleItem::Component {
+                layout: Box::new(layout.clone()),
                 target_release: target_release.clone(),
                 version: item.version.clone(),
                 prev_target,
@@ -1216,21 +1582,50 @@ impl Updater {
             write_json(&self.config.root.join("job.json"), &job)?;
 
             let mut rollback_failed = false;
+            let mut restarted_brainstem = false;
+            let policy_client = self.policy_client();
             for item in applied.into_iter().rev() {
-                if let Some(prev) = item.prev_target {
-                    if atomic_swap_link(&item.layout.current_link, &prev).is_err() {
-                        rollback_failed = true;
+                match item {
+                    AppliedBundleItem::Component {
+                        layout,
+                        prev_target,
+                        prev_last_good,
+                        ..
+                    } => {
+                        if let Some(prev) = prev_target {
+                            if atomic_swap_link(&layout.current_link, &prev).is_err() {
+                                rollback_failed = true;
+                            }
+                            if self.restarter.restart(&layout.systemd_unit).is_err() {
+                                rollback_failed = true;
+                            } else if layout.component == "brainstem" {
+                                restarted_brainstem = true;
+                            }
+                        } else if remove_link_if_exists(&layout.current_link).is_err() {
+                            rollback_failed = true;
+                        }
+                        if let Some(prev_lg) = prev_last_good
+                            && atomic_swap_link(&layout.last_good_link, &prev_lg).is_err()
+                        {
+                            rollback_failed = true;
+                        }
                     }
-                    if self.restarter.restart(&item.layout.systemd_unit).is_err() {
-                        rollback_failed = true;
+                    AppliedBundleItem::Policy { slot, .. } => {
+                        let max_attempts = if restarted_brainstem { 10 } else { 1 };
+                        let mut rb_ok = false;
+                        for attempt in 0..max_attempts {
+                            if attempt > 0 {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            if policy_client.rollback_slot(&slot).await.is_ok() {
+                                rb_ok = true;
+                                break;
+                            }
+                        }
+                        if !rb_ok {
+                            rollback_failed = true;
+                        }
                     }
-                } else if remove_link_if_exists(&item.layout.current_link).is_err() {
-                    rollback_failed = true;
-                }
-                if let Some(prev_lg) = item.prev_last_good
-                    && atomic_swap_link(&item.layout.last_good_link, &prev_lg).is_err()
-                {
-                    rollback_failed = true;
                 }
             }
             self.cleanup_staging(&job.job_id);
@@ -1246,14 +1641,31 @@ impl Updater {
 
         // All bundle items passed health verification — commit last-known-good, versions, and GC.
         for item in &applied {
-            atomic_swap_link(&item.layout.last_good_link, &item.target_release)?;
-            self.record_component_commit(&item.layout.component, &item.version, None)?;
-            let _ = gc_old_releases(
-                &item.layout.releases_dir,
-                &item.layout.current_link,
-                &item.layout.last_good_link,
-                self.config.keep_history,
-            );
+            match item {
+                AppliedBundleItem::Component {
+                    layout,
+                    target_release,
+                    version,
+                    ..
+                } => {
+                    atomic_swap_link(&layout.last_good_link, target_release)?;
+                    self.record_component_commit(&layout.component, version, None)?;
+                    let _ = gc_old_releases(
+                        &layout.releases_dir,
+                        &layout.current_link,
+                        &layout.last_good_link,
+                        self.config.keep_history,
+                    );
+                }
+                AppliedBundleItem::Policy {
+                    component,
+                    slot,
+                    version,
+                } => {
+                    self.record_policy_sequence(Some(slot), job.manifest.sequence)?;
+                    self.record_component_commit(component, version, None)?;
+                }
+            }
         }
 
         self.record_bundle_sequence(job.manifest.sequence)?;
@@ -1650,6 +2062,7 @@ impl Updater {
         let artifact = self.staging_artifact_path(job_id);
         let _ = fs::remove_file(&artifact);
         let _ = fs::remove_file(artifact.with_extension("part"));
+        let _ = fs::remove_file(self.staging_dir().join(format!("{job_id}.upload.part")));
         let _ = fs::remove_file(artifact.with_extension("journal"));
         let _ = fs::remove_dir_all(self.staging_dir().join(format!("{job_id}.policy")));
         let _ = fs::remove_dir_all(self.staging_job_dir(job_id));
@@ -2012,6 +2425,75 @@ impl HealthCheck for SyntheticRollbackHealth {
     }
 }
 
+pub fn summarize_live_safety(
+    query_res: Option<Result<crate::health::SafetyStatus>>,
+    profile: &DeviceProfile,
+    min_vbus_v: f32,
+) -> LiveSafetySummary {
+    if profile.task_running {
+        return LiveSafetySummary {
+            ready: false,
+            reason: Some("task_running".into()),
+            motor_output_enabled: None,
+            cms_state: None,
+            vbus_min_v: None,
+            battery_percent: Some(profile.battery_percent),
+        };
+    }
+    match query_res {
+        Some(Ok(status)) => {
+            let mut reason = None;
+            if status.motor_output_enabled {
+                reason = Some("motor_output_enabled".into());
+            } else if let Some(state) = status.cms_state.as_deref() {
+                let trimmed = state.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("grounded") {
+                    reason = Some(format!("cms_state_not_grounded: {trimmed}"));
+                }
+            }
+            if reason.is_none()
+                && let Some(vbus) = status.vbus_min_v
+                && vbus > 0.0
+                && vbus < min_vbus_v
+            {
+                reason = Some(format!("vbus_too_low: {vbus:.2}V < {min_vbus_v:.2}V"));
+            }
+            let battery = status.battery_percent.unwrap_or(profile.battery_percent);
+            if reason.is_none() && battery < 20 {
+                reason = Some(format!("battery_too_low: {battery}% < 20%"));
+            }
+            LiveSafetySummary {
+                ready: reason.is_none(),
+                reason,
+                motor_output_enabled: Some(status.motor_output_enabled),
+                cms_state: status.cms_state,
+                vbus_min_v: status.vbus_min_v,
+                battery_percent: Some(battery),
+            }
+        }
+        Some(Err(error)) => LiveSafetySummary {
+            ready: false,
+            reason: Some(format!("safety_check_unreachable: {error}")),
+            motor_output_enabled: None,
+            cms_state: None,
+            vbus_min_v: None,
+            battery_percent: Some(profile.battery_percent),
+        },
+        None => {
+            let reason = (profile.battery_percent < 20)
+                .then(|| format!("battery_too_low: {}% < 20%", profile.battery_percent));
+            LiveSafetySummary {
+                ready: reason.is_none(),
+                reason,
+                motor_output_enabled: None,
+                cms_state: None,
+                vbus_min_v: None,
+                battery_percent: Some(profile.battery_percent),
+            }
+        }
+    }
+}
+
 fn evaluate_safety_result(
     query_res: Result<crate::health::SafetyStatus>,
     profile: &DeviceProfile,
@@ -2055,10 +2537,9 @@ fn requires_safety_gate(manifest: &Manifest) -> bool {
         ArtifactType::BrainstemRelease => true,
         ArtifactType::ComponentRelease => manifest.component.as_deref() == Some("brainstem"),
         ArtifactType::PolicyPackage => manifest.effective_activate(),
-        ArtifactType::ReleaseBundle => manifest
-            .bundle_items
-            .iter()
-            .any(|item| item.component == "brainstem"),
+        ArtifactType::ReleaseBundle => manifest.bundle_items.iter().any(|item| {
+            item.component == "brainstem" || (item.is_policy_package() && item.effective_activate())
+        }),
     }
 }
 
@@ -2566,6 +3047,7 @@ mod tests {
             minimum_bootloader_version: "1.0.0".into(),
             minimum_brainstem_version: "1.0.0".into(),
             minimum_battery_percent: 40,
+            min_app_version: None,
             artifact_url: "https://example.test/a".into(),
             artifact_size_bytes: 3,
             artifact_sha256: Manifest::artifact_hash(b"abc"),

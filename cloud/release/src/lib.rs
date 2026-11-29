@@ -1,5 +1,10 @@
+pub mod command;
 pub mod rollout;
 
+pub use command::{
+    AgentCommandReportRequest, CreateCommandRequest, RemoteCommand, RemoteCommandKind,
+    RemoteCommandStatus,
+};
 pub use rollout::{
     CircuitBreakerConfig, CircuitBreakerState, CreateRolloutRequest, RolloutCampaign,
     RolloutDeviceState, RolloutStage, RolloutStageCounts, RolloutStatus, RolloutView,
@@ -17,7 +22,10 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use doso_ota::{ArtifactType, BundleItem, Manifest, ManifestEnvelope, RollbackPolicy};
-use ed25519_dalek::{Signer, SigningKey, pkcs8::DecodePrivateKey};
+use ed25519_dalek::{
+    Signer, SigningKey,
+    pkcs8::{DecodePrivateKey, EncodePublicKey},
+};
 use hmac::{Hmac, Mac};
 use rollout::{
     build_rollout_view, eligible_stage_for_device, evaluate_circuit_breaker, load_rollouts,
@@ -44,6 +52,10 @@ const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 /// Backdate signed manifest `issuedAtMs` slightly so robots whose clocks lag the cloud
 /// server by small NTP drift do not reject freshly dispatched manifests as not-yet-valid.
 const MANIFEST_CLOCK_SKEW_LEEWAY_MS: i64 = 60_000;
+/// Offline-friendly TTL for public signed stable manifests cached on a phone before pushing
+/// directly to a robot without internet connectivity (7 days).
+const PUBLIC_OFFLINE_MANIFEST_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_PUBLIC_OFFLINE_MANIFEST_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 fn default_ring() -> String {
     "prod".into()
@@ -149,10 +161,30 @@ pub struct CreateBundleRequest {
     pub minimum_brainstem_version: String,
     #[serde(default = "default_min_battery")]
     pub minimum_battery_percent: u8,
+    #[serde(default, alias = "min_app_version")]
+    pub min_app_version: Option<String>,
+    #[serde(default)]
+    pub requires: BTreeMap<String, String>,
     #[serde(default = "default_health_timeout_ms")]
     pub health_timeout_ms: u64,
     #[serde(default = "default_manifest_ttl_seconds")]
     pub manifest_ttl_seconds: u64,
+    #[serde(default)]
+    pub changelog: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseBundleItemSummary {
+    pub component: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_type: Option<ArtifactType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_slot: Option<String>,
+    pub artifact_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +197,10 @@ struct ReleaseTemplate {
     pub bundle_object_keys: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_object_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +220,16 @@ pub struct ReleaseSummary {
     pub policy_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle_items: Vec<ReleaseBundleItemSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -344,6 +390,73 @@ pub struct AndroidAppLatestResponse {
     pub published_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PublicFirmwareLatestQuery {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub hardware_revision: Option<String>,
+    #[serde(default)]
+    pub release_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PublicFirmwareDownloadQuery {
+    pub release_id: String,
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicFirmwareArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_type: Option<ArtifactType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_slot: Option<String>,
+    pub version: String,
+    pub artifact_size_bytes: u64,
+    pub artifact_sha256: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapAgentTemplate {
+    pub version: String,
+    pub arch: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub object_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicBootstrapAgent {
+    pub version: String,
+    pub arch: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub download_url: String,
+    pub verify_key_pem: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicFirmwareLatestResponse {
+    pub release: ReleaseSummary,
+    pub manifest: ManifestEnvelope,
+    pub manifest_expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    pub artifacts: Vec<PublicFirmwareArtifact>,
+    pub available_releases: Vec<ReleaseSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_agent: Option<PublicBootstrapAgent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevicePolicyInfo {
@@ -431,6 +544,7 @@ struct AppState {
     releases_lock: Arc<Mutex<()>>,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
     rollouts: Arc<Mutex<HashMap<String, RolloutCampaign>>>,
+    commands: Arc<Mutex<HashMap<String, RemoteCommand>>>,
 }
 
 pub fn build_router(config: Config) -> Result<Router> {
@@ -453,6 +567,7 @@ pub fn build_router(config: Config) -> Result<Router> {
     let signing_key = SigningKey::from_pkcs8_pem(&fs::read_to_string(&config.signing_key_path)?)?;
     let jobs = load_jobs(&config.root)?;
     let rollouts = load_rollouts(&config.root)?;
+    let commands = command::load_commands(&config.root)?;
     let expected_token_hash =
         Sha256::digest(format!("Bearer {}", config.verify_api_token).as_bytes()).into();
     let state = AppState {
@@ -463,6 +578,7 @@ pub fn build_router(config: Config) -> Result<Router> {
         releases_lock: Arc::new(Mutex::new(())),
         jobs: Arc::new(Mutex::new(jobs)),
         rollouts: Arc::new(Mutex::new(rollouts)),
+        commands: Arc::new(Mutex::new(commands)),
     };
     let protected = Router::new()
         .route(
@@ -515,6 +631,22 @@ pub fn build_router(config: Config) -> Result<Router> {
             "/v1/agent/devices/{device_id}/jobs/{job_id}/report",
             post(agent_report_job),
         )
+        .route(
+            "/v1/devices/{device_id}/commands",
+            post(create_device_command).get(list_device_commands),
+        )
+        .route(
+            "/v1/devices/{device_id}/commands/{command_id}/cancel",
+            post(cancel_device_command),
+        )
+        .route(
+            "/v1/agent/devices/{device_id}/next-command",
+            get(agent_next_command),
+        )
+        .route(
+            "/v1/agent/devices/{device_id}/commands/{command_id}/report",
+            post(agent_report_command),
+        )
         .route("/v1/rollouts", post(create_rollout).get(list_rollouts))
         .route("/v1/rollouts/{rollout_id}", get(get_rollout))
         .route("/v1/rollouts/{rollout_id}/promote", post(promote_rollout))
@@ -529,6 +661,15 @@ pub fn build_router(config: Config) -> Result<Router> {
         .route("/health", get(health))
         .route("/v1/apps/android/latest", get(android_app_latest))
         .route("/v1/apps/android/download", get(android_app_download))
+        .route("/v1/public/firmware/latest", get(public_firmware_latest))
+        .route(
+            "/v1/public/firmware/download",
+            get(public_firmware_download),
+        )
+        .route(
+            "/v1/public/firmware/bootstrap-agent",
+            get(public_firmware_bootstrap_agent),
+        )
         .merge(protected)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(security_headers))
@@ -801,6 +942,532 @@ async fn publish_android_app_release(
     (StatusCode::OK, Json(template)).into_response()
 }
 
+fn validate_public_selector(raw: Option<&str>, default_val: &str, code: &str) -> Result<String> {
+    let val = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_val);
+    ensure!(
+        !val.is_empty()
+            && val.len() <= 64
+            && !val.contains("..")
+            && !val.chars().any(|c| c.is_control()),
+        "{code}"
+    );
+    Ok(val.to_string())
+}
+
+fn safe_firmware_filename(release_id: &str, component: Option<&str>) -> String {
+    let sanitize = |s: &str| -> String {
+        let out: String = s
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        if out.is_empty() {
+            "firmware".into()
+        } else {
+            out
+        }
+    };
+    let rel = sanitize(release_id);
+    match component {
+        Some(comp) => format!("doso-{rel}-{}.tar.gz", sanitize(comp)),
+        None => format!("doso-{rel}.tar.gz"),
+    }
+}
+
+fn public_firmware_download_url(
+    config: &Config,
+    release_id: &str,
+    component: Option<&str>,
+    object_key: &str,
+    now_secs: i64,
+) -> Result<String> {
+    if let Some(base) = config
+        .app_download_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let base = base.trim_end_matches('/');
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("release_id", release_id);
+        if let Some(comp) = component {
+            ser.append_pair("component", comp);
+        }
+        return Ok(format!(
+            "{base}/v1/public/firmware/download?{}",
+            ser.finish()
+        ));
+    }
+    oss_signed_url(config, object_key, now_secs)
+}
+
+fn public_canonical_manifest_url(
+    config: &Config,
+    release_id: &str,
+    component: Option<&str>,
+) -> String {
+    let base = config
+        .app_download_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+        .unwrap_or("https://api.dosorobotics.com/ota")
+        .trim_end_matches('/');
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("release_id", release_id);
+    if let Some(comp) = component {
+        ser.append_pair("component", comp);
+    }
+    format!("{base}/v1/public/firmware/download?{}", ser.finish())
+}
+
+fn build_public_signed_envelope(
+    config: &Config,
+    signing_key: &SigningKey,
+    mut template: ReleaseTemplate,
+    now_ms: i64,
+    target_hardware_revision: &str,
+) -> Result<(ManifestEnvelope, i64)> {
+    ensure!(
+        doso_ota::is_public_direct_ota_allowed(&template.manifest),
+        "public_firmware_not_allowed"
+    );
+    if doso_ota::is_universal_hardware_revision(&template.manifest.hardware_revision) {
+        template.manifest.hardware_revision = target_hardware_revision.to_string();
+    }
+    let template_ttl_ms = template
+        .manifest
+        .expires_at_ms
+        .saturating_sub(template.manifest.issued_at_ms);
+    let ttl_ms = template_ttl_ms.clamp(
+        PUBLIC_OFFLINE_MANIFEST_TTL_MS,
+        MAX_PUBLIC_OFFLINE_MANIFEST_TTL_MS,
+    );
+    let expires_at_ms = now_ms.saturating_add(ttl_ms);
+    template.manifest.issued_at_ms = now_ms.saturating_sub(MANIFEST_CLOCK_SKEW_LEEWAY_MS);
+    template.manifest.expires_at_ms = expires_at_ms;
+    template.manifest.key_id = config.signing_key_id.clone();
+
+    let release_id = template.manifest.release_id.clone();
+    if template.manifest.artifact_type == ArtifactType::ReleaseBundle {
+        template.manifest.artifact_url.clear();
+        for item in &mut template.manifest.bundle_items {
+            item.artifact_url =
+                public_canonical_manifest_url(config, &release_id, Some(&item.component));
+            item.delta = None;
+        }
+    } else {
+        template.manifest.artifact_url = public_canonical_manifest_url(config, &release_id, None);
+        template.manifest.delta = None;
+    }
+
+    let envelope = sign_manifest(&template.manifest, signing_key)?;
+    Ok((envelope, expires_at_ms))
+}
+
+fn load_public_eligible_templates(
+    root: &FsPath,
+    model: &str,
+    hardware_revision: &str,
+) -> Result<Vec<ReleaseTemplate>> {
+    let mut output = Vec::new();
+    let releases_dir = root.join("releases");
+    if !releases_dir.exists() {
+        return Ok(output);
+    }
+    for entry in fs::read_dir(releases_dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path().join("manifest.template.json");
+        if !path.is_file() {
+            continue;
+        }
+        let template: ReleaseTemplate = serde_json::from_slice(&fs::read(path)?)?;
+        if doso_ota::is_public_direct_ota_allowed(&template.manifest)
+            && template.manifest.model == model
+            && doso_ota::hardware_revision_matches(
+                &template.manifest.hardware_revision,
+                hardware_revision,
+            )
+        {
+            output.push(template);
+        }
+    }
+    output.sort_by(|a, b| {
+        b.manifest
+            .sequence
+            .cmp(&a.manifest.sequence)
+            .then_with(|| a.manifest.release_id.cmp(&b.manifest.release_id))
+    });
+    Ok(output)
+}
+
+async fn public_firmware_latest(
+    State(state): State<AppState>,
+    Query(query): Query<PublicFirmwareLatestQuery>,
+) -> Response {
+    let model =
+        match validate_public_selector(query.model.as_deref(), "THUNDER 01", "model_invalid") {
+            Ok(v) => v,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+        };
+    let hardware_revision = match validate_public_selector(
+        query.hardware_revision.as_deref(),
+        "rdk-s100p",
+        "hardware_revision_invalid",
+    ) {
+        Ok(v) => v,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let requested_release_id = match query
+        .release_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_release_id(raw) {
+            Ok(id) => Some(id.to_string()),
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+        },
+        None => None,
+    };
+
+    let eligible =
+        match load_public_eligible_templates(&state.config.root, &model, &hardware_revision) {
+            Ok(list) => list,
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+    if eligible.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
+    }
+
+    let selected = if let Some(ref target_id) = requested_release_id {
+        match eligible
+            .iter()
+            .find(|tpl| tpl.manifest.release_id == *target_id)
+            .cloned()
+        {
+            Some(tpl) => tpl,
+            None => return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found"),
+        }
+    } else {
+        eligible
+            .iter()
+            .find(|tpl| tpl.manifest.artifact_type == ArtifactType::ReleaseBundle)
+            .or_else(|| eligible.first())
+            .cloned()
+            .expect("eligible is non-empty")
+    };
+
+    let available_releases: Vec<ReleaseSummary> =
+        eligible.iter().map(summary_from_template).collect();
+    let release_summary = summary_from_template(&selected);
+    let now = now_ms();
+    let now_secs = now / 1000;
+
+    let mut artifacts = Vec::new();
+    let download_url = if selected.manifest.artifact_type == ArtifactType::ReleaseBundle {
+        for item in &selected.manifest.bundle_items {
+            let Some(key) = selected.bundle_object_keys.get(&item.component) else {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "bundle_object_key_missing",
+                );
+            };
+            let url = match public_firmware_download_url(
+                &state.config,
+                &selected.manifest.release_id,
+                Some(&item.component),
+                key,
+                now_secs,
+            ) {
+                Ok(u) => u,
+                Err(error) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+                }
+            };
+            artifacts.push(PublicFirmwareArtifact {
+                component: Some(item.component.clone()),
+                artifact_type: item.artifact_type.or_else(|| {
+                    if item.is_policy_package() {
+                        Some(ArtifactType::PolicyPackage)
+                    } else if item.component == "brainstem" {
+                        Some(ArtifactType::BrainstemRelease)
+                    } else {
+                        Some(ArtifactType::ComponentRelease)
+                    }
+                }),
+                policy_slot: item.policy_slot.clone(),
+                version: item.version.clone(),
+                artifact_size_bytes: item.artifact_size_bytes,
+                artifact_sha256: item.artifact_sha256.clone(),
+                download_url: url,
+            });
+        }
+        None
+    } else {
+        let url = match public_firmware_download_url(
+            &state.config,
+            &selected.manifest.release_id,
+            None,
+            &selected.object_key,
+            now_secs,
+        ) {
+            Ok(u) => u,
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        artifacts.push(PublicFirmwareArtifact {
+            component: selected.manifest.component.clone(),
+            artifact_type: Some(selected.manifest.artifact_type),
+            policy_slot: selected.manifest.policy_slot.clone(),
+            version: selected.manifest.version.clone(),
+            artifact_size_bytes: selected.manifest.artifact_size_bytes,
+            artifact_sha256: selected.manifest.artifact_sha256.clone(),
+            download_url: url.clone(),
+        });
+        Some(url)
+    };
+
+    let (manifest_envelope, manifest_expires_at_ms) = match build_public_signed_envelope(
+        &state.config,
+        &state.signing_key,
+        selected,
+        now,
+        &hardware_revision,
+    ) {
+        Ok(res) => res,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
+
+    let bootstrap_agent = load_public_bootstrap_agent(&state, now_secs);
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(PublicFirmwareLatestResponse {
+            release: release_summary,
+            manifest: manifest_envelope,
+            manifest_expires_at_ms,
+            download_url,
+            artifacts,
+            available_releases,
+            bootstrap_agent,
+        }),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::HeaderValue::from_static("*"),
+    );
+    resp
+}
+
+async fn public_firmware_download(
+    method: Method,
+    State(state): State<AppState>,
+    Query(query): Query<PublicFirmwareDownloadQuery>,
+) -> Response {
+    let release_id = match validate_release_id(&query.release_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let component = match query
+        .component
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match doso_ota::validate_component_name(raw) {
+            Ok(()) => Some(raw.to_string()),
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+        },
+        None => None,
+    };
+
+    let template = match load_release_template(&state.config.root, &release_id) {
+        Ok(tpl) => tpl,
+        Err(_) => return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found"),
+    };
+    if !doso_ota::is_public_direct_ota_allowed(&template.manifest) {
+        return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
+    }
+
+    let object_key = if template.manifest.artifact_type == ArtifactType::ReleaseBundle {
+        let Some(ref comp) = component else {
+            return error_response(StatusCode::BAD_REQUEST, "bundle_component_required");
+        };
+        if doso_ota::is_admin_only_component(comp) {
+            return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
+        }
+        match template.bundle_object_keys.get(comp) {
+            Some(key) if !key.trim().is_empty() => key.clone(),
+            _ => return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found"),
+        }
+    } else {
+        if let Some(ref comp) = component
+            && template.manifest.effective_component() != Some(comp.as_str())
+        {
+            return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
+        }
+        if template.object_key.trim().is_empty() {
+            return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
+        }
+        template.object_key.clone()
+    };
+
+    if let Some(prefix) = state
+        .config
+        .app_download_accel_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sign_method = if method == Method::HEAD {
+            "HEAD"
+        } else {
+            "GET"
+        };
+        let signed_query =
+            match oss_signed_query(&state.config, sign_method, &object_key, now_ms() / 1000) {
+                Ok(q) => q,
+                Err(error) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+                }
+            };
+        let accel = format!(
+            "{}/{}?{signed_query}",
+            prefix.trim_end_matches('/'),
+            object_key.trim_start_matches('/')
+        );
+        let filename = safe_firmware_filename(&release_id, component.as_deref());
+        let disposition = format!("attachment; filename=\"{filename}\"");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("X-Accel-Redirect", accel)
+            .header(header::CONTENT_TYPE, "application/gzip")
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+    }
+
+    let download_url = match oss_signed_url(&state.config, &object_key, now_ms() / 1000) {
+        Ok(url) => url,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, download_url)
+        .body(axum::body::Body::empty())
+        .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+fn load_bootstrap_agent_template(root: &FsPath) -> Option<BootstrapAgentTemplate> {
+    let path = root.join("bootstrap").join("ota-agent.json");
+    let bytes = fs::read(path).ok()?;
+    let tpl: BootstrapAgentTemplate = serde_json::from_slice(&bytes).ok()?;
+    if tpl.version.trim().is_empty()
+        || tpl.arch.trim().is_empty()
+        || tpl.size_bytes == 0
+        || tpl.sha256.len() != 64
+        || tpl.object_key.trim().is_empty()
+    {
+        return None;
+    }
+    Some(tpl)
+}
+
+fn load_public_bootstrap_agent(state: &AppState, now_secs: i64) -> Option<PublicBootstrapAgent> {
+    let tpl = load_bootstrap_agent_template(&state.config.root)?;
+    let verify_key_pem = state
+        .signing_key
+        .verifying_key()
+        .to_public_key_pem(Default::default())
+        .ok()?;
+    let download_url = if let Some(base) = state
+        .config
+        .app_download_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+    {
+        format!(
+            "{}/v1/public/firmware/bootstrap-agent",
+            base.trim_end_matches('/')
+        )
+    } else {
+        oss_signed_url(&state.config, &tpl.object_key, now_secs).ok()?
+    };
+    Some(PublicBootstrapAgent {
+        version: tpl.version,
+        arch: tpl.arch,
+        size_bytes: tpl.size_bytes,
+        sha256: tpl.sha256.to_ascii_lowercase(),
+        download_url,
+        verify_key_pem,
+    })
+}
+
+async fn public_firmware_bootstrap_agent(
+    method: Method,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(tpl) = load_bootstrap_agent_template(&state.config.root) else {
+        return error_response(StatusCode::NOT_FOUND, "bootstrap_agent_not_found");
+    };
+    if let Some(prefix) = state
+        .config
+        .app_download_accel_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sign_method = if method == Method::HEAD {
+            "HEAD"
+        } else {
+            "GET"
+        };
+        let signed_query =
+            match oss_signed_query(&state.config, sign_method, &tpl.object_key, now_ms() / 1000) {
+                Ok(q) => q,
+                Err(error) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+                }
+            };
+        let accel = format!(
+            "{}/{}?{signed_query}",
+            prefix.trim_end_matches('/'),
+            tpl.object_key.trim_start_matches('/')
+        );
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("X-Accel-Redirect", accel)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"doso-ota\"",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+    }
+    let download_url = match oss_signed_url(&state.config, &tpl.object_key, now_ms() / 1000) {
+        Ok(url) => url,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, download_url)
+        .body(axum::body::Body::empty())
+        .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
 fn validate_device_id(device_id: &str) -> Result<&str> {
     let id = device_id.trim();
     ensure!(
@@ -912,7 +1579,39 @@ async fn list_device_statuses(State(state): State<AppState>) -> Response {
     (StatusCode::OK, Json(items)).into_response()
 }
 
-fn summary_from_manifest(manifest: &Manifest) -> ReleaseSummary {
+fn summary_from_template(template: &ReleaseTemplate) -> ReleaseSummary {
+    let manifest = &template.manifest;
+    let total_size = if manifest.artifact_type == ArtifactType::ReleaseBundle
+        && manifest.artifact_size_bytes == 0
+    {
+        manifest
+            .bundle_items
+            .iter()
+            .map(|i| i.artifact_size_bytes)
+            .sum()
+    } else {
+        manifest.artifact_size_bytes
+    };
+    let bundle_items = manifest
+        .bundle_items
+        .iter()
+        .map(|item| ReleaseBundleItemSummary {
+            component: item.component.clone(),
+            version: item.version.clone(),
+            artifact_type: item.artifact_type.or_else(|| {
+                if item.is_policy_package() {
+                    Some(ArtifactType::PolicyPackage)
+                } else if item.component == "brainstem" {
+                    Some(ArtifactType::BrainstemRelease)
+                } else {
+                    Some(ArtifactType::ComponentRelease)
+                }
+            }),
+            policy_slot: item.policy_slot.clone(),
+            artifact_size_bytes: item.artifact_size_bytes,
+            requires: item.requires.clone(),
+        })
+        .collect();
     ReleaseSummary {
         release_id: manifest.release_id.clone(),
         version: manifest.version.clone(),
@@ -920,12 +1619,96 @@ fn summary_from_manifest(manifest: &Manifest) -> ReleaseSummary {
         channel: manifest.channel.clone(),
         model: manifest.model.clone(),
         hardware_revision: manifest.hardware_revision.clone(),
-        artifact_size_bytes: manifest.artifact_size_bytes,
+        artifact_size_bytes: total_size,
         artifact_sha256: manifest.artifact_sha256.clone(),
         artifact_type: manifest.artifact_type,
         policy_slot: manifest.policy_slot.clone(),
         component: manifest.component.clone(),
+        min_app_version: manifest.min_app_version.clone(),
+        requires: manifest.requires.clone(),
+        bundle_items,
+        changelog: template.changelog.clone(),
+        published_at_ms: template.published_at_ms,
     }
+}
+
+fn normalize_requires_map(raw: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut normalized = BTreeMap::new();
+    for (dep, ver) in raw {
+        let clean_dep = dep.trim();
+        doso_ota::validate_component_name(clean_dep)?;
+        let clean_ver = doso_ota::validate_semver(ver)?;
+        normalized.insert(clean_dep.to_string(), clean_ver);
+    }
+    Ok(normalized)
+}
+
+fn normalize_optional_semver(raw: Option<String>, err_code: &str) -> Result<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let clean = doso_ota::validate_semver(trimmed).map_err(|_| anyhow::anyhow!("{err_code}"))?;
+    Ok(Some(clean))
+}
+
+fn order_bundle_items(items: Vec<BundleItem>) -> Result<Vec<BundleItem>> {
+    let n = items.len();
+    let mut index_by_comp: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (idx, item) in items.iter().enumerate() {
+        index_by_comp.insert(item.component.clone(), idx);
+    }
+    let kind_priority = |item: &BundleItem| -> u8 {
+        if item.component == "brainstem"
+            || item.artifact_type == Some(ArtifactType::BrainstemRelease)
+        {
+            0
+        } else if item.is_policy_package() {
+            2
+        } else {
+            1
+        }
+    };
+
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, item) in items.iter().enumerate() {
+        for dep in item.requires.keys() {
+            if let Some(&dep_idx) = index_by_comp.get(dep) {
+                ensure!(dep_idx != idx, "bundle_dependency_cycle");
+                dependents[dep_idx].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for _ in 0..n {
+        let next = (0..n)
+            .filter(|&i| !visited[i] && indegree[i] == 0)
+            .min_by_key(|&i| (kind_priority(&items[i]), i));
+        let Some(chosen) = next else {
+            anyhow::bail!("bundle_dependency_cycle");
+        };
+        visited[chosen] = true;
+        order.push(chosen);
+        for &dep_of in &dependents[chosen] {
+            indegree[dep_of] = indegree[dep_of].saturating_sub(1);
+        }
+    }
+
+    let mut slots: Vec<Option<BundleItem>> = items.into_iter().map(Some).collect();
+    let mut sorted = Vec::with_capacity(n);
+    for idx in order {
+        if let Some(item) = slots[idx].take() {
+            sorted.push(item);
+        }
+    }
+    Ok(sorted)
 }
 
 fn is_hex64(value: &str) -> bool {
@@ -984,6 +1767,11 @@ fn validate_and_normalize_release_template(
             && template.manifest.rollback_policy.health_timeout_ms > 0,
         "rollback_policy_invalid"
     );
+    template.manifest.min_app_version = normalize_optional_semver(
+        template.manifest.min_app_version.take(),
+        "min_app_version_invalid",
+    )?;
+    template.manifest.requires = normalize_requires_map(&template.manifest.requires)?;
     if template.manifest.key_id.trim().is_empty() {
         template.manifest.key_id = config.signing_key_id.clone();
     }
@@ -1001,6 +1789,10 @@ fn validate_and_normalize_release_template(
             }
             for item in &mut template.manifest.bundle_items {
                 ensure!(
+                    item.artifact_type != Some(ArtifactType::ReleaseBundle),
+                    "bundle_nested_unsupported"
+                );
+                ensure!(
                     !item.component.trim().is_empty()
                         && item.component.trim() != "ota"
                         && !item.version.trim().is_empty()
@@ -1008,6 +1800,14 @@ fn validate_and_normalize_release_template(
                         && is_hex64(&item.artifact_sha256),
                     "bundle_item_invalid"
                 );
+                doso_ota::validate_component_name(item.component.trim())?;
+                if item.is_policy_package() {
+                    let slot = item.policy_slot.as_deref().context("policy_slot_missing")?;
+                    doso_ota::validate_policy_slot(slot)?;
+                    item.artifact_type = Some(ArtifactType::PolicyPackage);
+                    item.policy_slot = Some(slot.trim().to_string());
+                }
+                item.requires = normalize_requires_map(&item.requires)?;
                 item.artifact_sha256 = item.artifact_sha256.to_ascii_lowercase();
                 let key = normalized_keys
                     .get(&item.component)
@@ -1067,6 +1867,17 @@ fn validate_and_normalize_release_template(
         }
     }
 
+    if let Some(raw_changelog) = template.changelog.take() {
+        let trimmed = raw_changelog.trim();
+        if !trimmed.is_empty() {
+            ensure!(
+                trimmed.len() <= 4096 && !trimmed.contains('\0'),
+                "changelog_invalid"
+            );
+            template.changelog = Some(trimmed.to_string());
+        }
+    }
+
     Ok(template)
 }
 
@@ -1074,7 +1885,7 @@ async fn register_release(
     State(state): State<AppState>,
     Json(request): Json<ReleaseTemplate>,
 ) -> Response {
-    let normalized = match validate_and_normalize_release_template(request, &state.config) {
+    let mut normalized = match validate_and_normalize_release_template(request, &state.config) {
         Ok(tpl) => tpl,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
     };
@@ -1092,25 +1903,31 @@ async fn register_release(
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ReleaseTemplate>(&bytes).ok())
         {
-            Some(existing)
-                if serde_json::to_value(&existing).ok()
-                    == serde_json::to_value(&normalized).ok() =>
-            {
-                return (
-                    StatusCode::OK,
-                    Json(summary_from_manifest(&existing.manifest)),
-                )
-                    .into_response();
+            Some(existing) => {
+                let mut existing_cmp = existing.clone();
+                let mut normalized_cmp = normalized.clone();
+                existing_cmp.published_at_ms = None;
+                normalized_cmp.published_at_ms = None;
+                if serde_json::to_value(&existing_cmp).ok()
+                    == serde_json::to_value(&normalized_cmp).ok()
+                {
+                    return (StatusCode::OK, Json(summary_from_template(&existing)))
+                        .into_response();
+                }
+                return error_response(StatusCode::CONFLICT, "release_already_exists");
             }
-            _ => return error_response(StatusCode::CONFLICT, "release_already_exists"),
+            None => return error_response(StatusCode::CONFLICT, "release_already_exists"),
         }
+    }
+    if normalized.published_at_ms.is_none() {
+        normalized.published_at_ms = Some(now_ms());
     }
     if let Err(error) = atomic_write_json(&template_path, &normalized) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
     (
         StatusCode::CREATED,
-        Json(summary_from_manifest(&normalized.manifest)),
+        Json(summary_from_template(&normalized)),
     )
         .into_response()
 }
@@ -1236,23 +2053,71 @@ async fn create_bundle_release(
     let mut seen_components = BTreeSet::new();
     let mut model = String::new();
     let mut hardware_revision = String::new();
+    let mut inherited_min_app_version =
+        match normalize_optional_semver(req.min_app_version, "min_app_version_invalid") {
+            Ok(v) => v,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+        };
+    let bundle_requires = match normalize_requires_map(&req.requires) {
+        Ok(r) => r,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
 
     for raw_id in &req.source_release_ids {
         let src_template = match load_release_template(&state.config.root, raw_id) {
             Ok(tpl) => tpl,
             Err(_) => return error_response(StatusCode::NOT_FOUND, "source_release_not_found"),
         };
-        let comp = match src_template.manifest.artifact_type {
-            ArtifactType::BrainstemRelease => "brainstem".to_string(),
+        let (comp, item_artifact_type, policy_slot, shadow_frames, activate) = match src_template
+            .manifest
+            .artifact_type
+        {
+            ArtifactType::BrainstemRelease => (
+                "brainstem".to_string(),
+                Some(ArtifactType::BrainstemRelease),
+                None,
+                None,
+                None,
+            ),
             ArtifactType::ComponentRelease => {
                 match src_template.manifest.component.as_deref().map(str::trim) {
-                    Some(c) if !c.is_empty() && c != "ota" => c.to_string(),
+                    Some(c) if !c.is_empty() && c != "ota" => (
+                        c.to_string(),
+                        Some(ArtifactType::ComponentRelease),
+                        None,
+                        None,
+                        None,
+                    ),
                     _ => {
                         return error_response(StatusCode::BAD_REQUEST, "bundle_component_invalid");
                     }
                 }
             }
-            ArtifactType::PolicyPackage | ArtifactType::ReleaseBundle => {
+            ArtifactType::PolicyPackage => {
+                let Some(slot) = src_template
+                    .manifest
+                    .policy_slot
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return error_response(StatusCode::BAD_REQUEST, "policy_slot_missing");
+                };
+                let comp_key = match doso_ota::policy_bundle_component_key(slot) {
+                    Ok(k) => k,
+                    Err(error) => {
+                        return error_response(StatusCode::BAD_REQUEST, &error.to_string());
+                    }
+                };
+                (
+                    comp_key,
+                    Some(ArtifactType::PolicyPackage),
+                    Some(slot.to_string()),
+                    src_template.manifest.shadow_frames,
+                    src_template.manifest.activate,
+                )
+            }
+            ArtifactType::ReleaseBundle => {
                 return error_response(StatusCode::BAD_REQUEST, "bundle_source_type_unsupported");
             }
         };
@@ -1275,6 +2140,20 @@ async fn create_bundle_release(
         if src_template.object_key.trim().is_empty() {
             return error_response(StatusCode::BAD_REQUEST, "bundle_object_key_missing");
         }
+        if let Some(src_min_app) = src_template.manifest.min_app_version.as_deref()
+            && let Ok(clean_src) = doso_ota::validate_semver(src_min_app)
+        {
+            let should_replace = match inherited_min_app_version.as_deref() {
+                None => true,
+                Some(cur) => matches!(
+                    doso_ota::compare_versions(&clean_src, cur),
+                    Ok(std::cmp::Ordering::Greater)
+                ),
+            };
+            if should_replace {
+                inherited_min_app_version = Some(clean_src);
+            }
+        }
         bundle_object_keys.insert(comp.clone(), src_template.object_key.clone());
         bundle_items.push(BundleItem {
             component: comp,
@@ -1282,12 +2161,21 @@ async fn create_bundle_release(
             artifact_url: "https://placeholder.invalid/signed-at-dispatch".into(),
             artifact_size_bytes: src_template.manifest.artifact_size_bytes,
             artifact_sha256: src_template.manifest.artifact_sha256,
+            artifact_type: item_artifact_type,
+            policy_slot,
+            shadow_frames,
+            activate,
             systemd_unit: src_template.manifest.systemd_unit,
             health_url: src_template.manifest.health_url,
             requires: src_template.manifest.requires,
             delta: None,
         });
     }
+
+    let ordered_items = match order_bundle_items(bundle_items) {
+        Ok(items) => items,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
 
     let manifest = Manifest {
         manifest_version: 1,
@@ -1302,6 +2190,7 @@ async fn create_bundle_release(
         minimum_bootloader_version: req.minimum_bootloader_version,
         minimum_brainstem_version: req.minimum_brainstem_version,
         minimum_battery_percent: req.minimum_battery_percent,
+        min_app_version: inherited_min_app_version,
         artifact_url: String::new(),
         artifact_size_bytes: 0,
         artifact_sha256: String::new(),
@@ -1317,8 +2206,8 @@ async fn create_bundle_release(
         component: None,
         systemd_unit: None,
         health_url: None,
-        requires: BTreeMap::new(),
-        bundle_items,
+        requires: bundle_requires,
+        bundle_items: ordered_items,
         delta: None,
     };
 
@@ -1327,6 +2216,8 @@ async fn create_bundle_release(
         object_key: String::new(),
         bundle_object_keys,
         delta_object_key: None,
+        changelog: req.changelog,
+        published_at_ms: Some(now_ms()),
     };
     register_release(State(state), Json(template)).await
 }
@@ -1998,6 +2889,175 @@ async fn abort_rollout(State(state): State<AppState>, Path(rollout_id): Path<Str
     (StatusCode::OK, Json(build_rollout_view(campaign))).into_response()
 }
 
+async fn create_device_command(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    Json(req): Json<CreateCommandRequest>,
+) -> Response {
+    let clean_id = match validate_device_id(&device_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    match lookup_enabled_device(&state.config.root, &state.config.device_registry, &clean_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return error_response(StatusCode::FORBIDDEN, "device_not_authorized"),
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+    let now = now_ms();
+    let cmd = match command::build_command(&clean_id, req, now) {
+        Ok(c) => c,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let mut commands = state.commands.lock().await;
+    command::expire_stale_commands(&state.config.root, &mut commands, now);
+    if let Err(error) = command::persist_command(&state.config.root, &cmd) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    commands.insert(cmd.command_id.clone(), cmd.clone());
+    (StatusCode::ACCEPTED, Json(cmd)).into_response()
+}
+
+async fn list_device_commands(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Response {
+    let clean_id = match validate_device_id(&device_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let now = now_ms();
+    let mut commands = state.commands.lock().await;
+    command::expire_stale_commands(&state.config.root, &mut commands, now);
+    let mut list: Vec<RemoteCommand> = commands
+        .values()
+        .filter(|c| c.device_id == clean_id)
+        .cloned()
+        .collect();
+    list.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.command_id.cmp(&a.command_id))
+    });
+    list.truncate(30);
+    (StatusCode::OK, Json(list)).into_response()
+}
+
+async fn cancel_device_command(
+    State(state): State<AppState>,
+    Path((device_id, command_id)): Path<(String, String)>,
+) -> Response {
+    let clean_dev = match validate_device_id(&device_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let clean_cmd = match command::validate_command_id(&command_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let mut commands = state.commands.lock().await;
+    let Some(cmd) = commands.get_mut(&clean_cmd) else {
+        return error_response(StatusCode::NOT_FOUND, "command_not_found");
+    };
+    if cmd.device_id != clean_dev {
+        return error_response(StatusCode::NOT_FOUND, "command_not_found");
+    }
+    if cmd.status.is_terminal() {
+        return error_response(StatusCode::CONFLICT, "command_already_terminal");
+    }
+    cmd.status = RemoteCommandStatus::Cancelled;
+    cmd.updated_at_ms = now_ms();
+    let updated = cmd.clone();
+    if let Err(error) = command::persist_command(&state.config.root, &updated) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
+async fn agent_next_command(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Response {
+    let clean_id = match validate_device_id(&device_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    match lookup_enabled_device(&state.config.root, &state.config.device_registry, &clean_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return error_response(StatusCode::FORBIDDEN, "device_not_authorized"),
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+    let now = now_ms();
+    let mut commands = state.commands.lock().await;
+    command::expire_stale_commands(&state.config.root, &mut commands, now);
+    let next_id = commands
+        .values()
+        .filter(|c| c.device_id == clean_id && c.status.is_deliverable())
+        .min_by_key(|c| (c.created_at_ms, c.command_id.clone()))
+        .map(|c| c.command_id.clone());
+    let Some(cmd_id) = next_id else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let Some(cmd) = commands.get_mut(&cmd_id) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if cmd.status == RemoteCommandStatus::Pending {
+        cmd.status = RemoteCommandStatus::Dispatched;
+        cmd.updated_at_ms = now;
+        let _ = command::persist_command(&state.config.root, cmd);
+    }
+    (StatusCode::OK, Json(cmd.clone())).into_response()
+}
+
+async fn agent_report_command(
+    State(state): State<AppState>,
+    Path((device_id, command_id)): Path<(String, String)>,
+    Json(req): Json<AgentCommandReportRequest>,
+) -> Response {
+    let clean_dev = match validate_device_id(&device_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let clean_cmd = match command::validate_command_id(&command_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    if !matches!(
+        req.status,
+        RemoteCommandStatus::Running | RemoteCommandStatus::Succeeded | RemoteCommandStatus::Failed
+    ) {
+        return error_response(StatusCode::BAD_REQUEST, "command_status_invalid");
+    }
+    let mut commands = state.commands.lock().await;
+    let Some(cmd) = commands.get_mut(&clean_cmd) else {
+        return error_response(StatusCode::NOT_FOUND, "command_not_found");
+    };
+    if cmd.device_id != clean_dev {
+        return error_response(StatusCode::NOT_FOUND, "command_not_found");
+    }
+    if cmd.status.is_terminal() {
+        return (StatusCode::OK, Json(cmd.clone())).into_response();
+    }
+    cmd.status = req.status;
+    cmd.updated_at_ms = now_ms();
+    if let Some(out) = req.output {
+        cmd.output = Some(command::truncate_utf8(
+            &out,
+            command::MAX_COMMAND_OUTPUT_BYTES,
+        ));
+    }
+    if let Some(err) = req.error {
+        cmd.error = Some(command::truncate_utf8(
+            &err,
+            command::MAX_COMMAND_ERROR_BYTES,
+        ));
+    }
+    let updated = cmd.clone();
+    if let Err(error) = command::persist_command(&state.config.root, &updated) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
 fn is_active_phase(phase: &str) -> bool {
     matches!(
         phase,
@@ -2222,7 +3282,7 @@ fn load_all_releases(root: &FsPath) -> Result<Vec<ReleaseSummary>> {
             continue;
         }
         let template: ReleaseTemplate = serde_json::from_slice(&fs::read(path)?)?;
-        output.push(summary_from_manifest(&template.manifest));
+        output.push(summary_from_template(&template));
     }
     output.sort_by(|a, b| {
         a.sequence
@@ -2254,7 +3314,7 @@ fn load_releases(root: &FsPath, device: &DeviceRecord) -> Result<Vec<ReleaseSumm
                 &device.hardware_revision,
             )
         {
-            output.push(summary_from_manifest(&template.manifest));
+            output.push(summary_from_template(&template));
         }
     }
     output.sort_by_key(|release| release.sequence);
@@ -4495,6 +5555,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_bundle_release_supports_policy_packages_topological_order_requires_and_min_app_version()
+     {
+        let dir = TestDir::new();
+        let (config, key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dev-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            base_template_manifest("rel-bs-2", 0, 0),
+            "firmware/stable/rel-bs-2/brainstem.tar.gz",
+            "rel-bs-2",
+        );
+        let token = config.verify_api_token.clone();
+        let app = build_router(config).unwrap();
+
+        let mut voice_m = base_template_manifest("rel-voice-2", 0, 0);
+        voice_m["artifactType"] = serde_json::json!("component_release");
+        voice_m["component"] = serde_json::json!("voice");
+        voice_m["version"] = serde_json::json!("0.6.0");
+        voice_m["sequence"] = serde_json::json!(12);
+        voice_m["minAppVersion"] = serde_json::json!("0.0.9");
+        voice_m["requires"] = serde_json::json!({ "brainstem": "1.2.0" });
+        let r_voice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": voice_m,
+                            "objectKey": "components/voice/stable/rel-voice-2/voice.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_voice.status(), StatusCode::CREATED);
+
+        let mut pol_m = base_template_manifest("rel-pol-flat-1", 0, 0);
+        pol_m["artifactType"] = serde_json::json!("policy_package");
+        pol_m["policySlot"] = serde_json::json!("flat");
+        pol_m["shadowFrames"] = serde_json::json!(40);
+        pol_m["activate"] = serde_json::json!(true);
+        pol_m["version"] = serde_json::json!("1.1.0");
+        pol_m["sequence"] = serde_json::json!(13);
+        pol_m["minAppVersion"] = serde_json::json!("0.0.8");
+        pol_m["requires"] = serde_json::json!({ "brainstem": "1.2.0" });
+        let r_pol = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": pol_m,
+                            "objectKey": "policies/flat/stable/rel-pol-flat-1/policy.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pol.status(), StatusCode::CREATED);
+
+        // Pass sources in deliberately reverse order (policy -> voice -> brainstem) to verify auto-sorting.
+        let r_bundle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bundle")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "bundle-2.0.0-stable",
+                            "version": "2.0.0",
+                            "sequence": 40,
+                            "channel": "stable",
+                            "sourceReleaseIds": ["rel-pol-flat-1", "rel-voice-2", "rel-bs-2"],
+                            "requires": { "brainstem": "0.0.1" },
+                            "changelog": "整机原子升级含平地策略"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle.status(), StatusCode::CREATED);
+        let summary: ReleaseSummary = serde_json::from_slice(
+            &axum::body::to_bytes(r_bundle.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary.artifact_type, ArtifactType::ReleaseBundle);
+        assert_eq!(summary.min_app_version.as_deref(), Some("0.0.9"));
+        assert_eq!(
+            summary.requires.get("brainstem").map(String::as_str),
+            Some("0.0.1")
+        );
+        assert!(summary.artifact_size_bytes > 0);
+        assert_eq!(summary.bundle_items.len(), 3);
+        assert_eq!(summary.bundle_items[0].component, "brainstem");
+        assert_eq!(summary.bundle_items[1].component, "voice");
+        assert_eq!(summary.bundle_items[2].component, "policy-flat");
+        assert_eq!(summary.bundle_items[2].policy_slot.as_deref(), Some("flat"));
+
+        // Verify /v1/public/firmware/latest returns the signed ReleaseBundle with all 3 artifacts.
+        let r_pub = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER+01&hardware_revision=rdk-s100p")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub.status(), StatusCode::OK);
+        let pub_body: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_pub.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pub_body.release.release_id, "bundle-2.0.0-stable");
+        assert_eq!(pub_body.release.min_app_version.as_deref(), Some("0.0.9"));
+        assert_eq!(pub_body.artifacts.len(), 3);
+        assert_eq!(
+            pub_body.artifacts[2].component.as_deref(),
+            Some("policy-flat")
+        );
+        assert_eq!(pub_body.artifacts[2].policy_slot.as_deref(), Some("flat"));
+        let decoded = pub_body.manifest.decode(&key.verifying_key()).unwrap();
+        assert_eq!(decoded.min_app_version.as_deref(), Some("0.0.9"));
+        assert_eq!(decoded.bundle_items.len(), 3);
+        assert_eq!(decoded.bundle_items[2].policy_slot.as_deref(), Some("flat"));
+        assert_eq!(decoded.bundle_items[2].effective_shadow_frames(), 40);
+    }
+
+    #[tokio::test]
     async fn android_apk_download_accel_proxy_supports_get_head_and_rejects_mismatch() {
         let dir = TestDir::new();
         let (mut config, _key) = write_test_env(
@@ -4859,5 +6071,424 @@ mod tests {
             let manifest = env.decode(&verifying_key).unwrap();
             assert_eq!(manifest.hardware_revision, expected_hw);
         }
+    }
+
+    #[tokio::test]
+    async fn public_firmware_catalog_filters_stable_non_admin_and_signs_offline_manifest() {
+        let dir = TestDir::new();
+        let (mut cfg, signing_key) = write_test_env(
+            dir.path(),
+            serde_json::json!({}),
+            serde_json::json!({
+                "manifestVersion": 1,
+                "releaseId": "brainstem-1.0.0-qa",
+                "channel": "qa",
+                "sequence": 999,
+                "version": "1.0.0-qa.1",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "https://placeholder.invalid/qa",
+                "artifactSizeBytes": 2048,
+                "artifactSha256": "a".repeat(64),
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "brainstem_release"
+            }),
+            "firmware/qa/brainstem-1.0.0-qa/brainstem.tar.gz",
+            "brainstem-1.0.0-qa",
+        );
+        cfg.app_download_base_url = Some("https://api.dosorobotics.com/ota".into());
+
+        // Write an admin-only `stable` hardware firmware (must be hidden from public endpoints!).
+        let hw_dir = dir.path().join("releases").join("fw-esp32-2.0.0");
+        fs::create_dir_all(&hw_dir).unwrap();
+        fs::write(
+            hw_dir.join("manifest.template.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "manifest": {
+                    "manifestVersion": 1,
+                    "releaseId": "fw-esp32-2.0.0",
+                    "channel": "stable",
+                    "sequence": 500,
+                    "version": "2.0.0",
+                    "issuedAtMs": 0,
+                    "expiresAtMs": 1800000,
+                    "model": "THUNDER 01",
+                    "hardwareRevision": "rdk-s100p",
+                    "minimumBootloaderVersion": "1.0.0",
+                    "minimumBrainstemVersion": "0.0.1",
+                    "minimumBatteryPercent": 20,
+                    "artifactUrl": "https://placeholder.invalid/esp32",
+                    "artifactSizeBytes": 1024,
+                    "artifactSha256": "b".repeat(64),
+                    "keyId": "release-key-2026-01",
+                    "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                    "artifactType": "component_release",
+                    "component": "fw-esp32"
+                },
+                "objectKey": "firmware/stable/fw-esp32-2.0.0/fw.tar.gz"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Write a universal `stable` brainstem release (eligible for login-free public OTA!).
+        let stable_dir = dir.path().join("releases").join("brainstem-1.2.0-stable");
+        fs::create_dir_all(&stable_dir).unwrap();
+        fs::write(
+            stable_dir.join("manifest.template.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "manifest": {
+                    "manifestVersion": 1,
+                    "releaseId": "brainstem-1.2.0-stable",
+                    "channel": "stable",
+                    "sequence": 120,
+                    "version": "1.2.0",
+                    "issuedAtMs": 0,
+                    "expiresAtMs": 1800000,
+                    "model": "THUNDER 01",
+                    "hardwareRevision": "arm64-universal",
+                    "minimumBootloaderVersion": "1.0.0",
+                    "minimumBrainstemVersion": "0.0.1",
+                    "minimumBatteryPercent": 20,
+                    "artifactUrl": "https://placeholder.invalid/stable",
+                    "artifactSizeBytes": 8192,
+                    "artifactSha256": "c".repeat(64),
+                    "keyId": "release-key-2026-01",
+                    "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                    "artifactType": "brainstem_release"
+                },
+                "objectKey": "firmware/stable/brainstem-1.2.0/brainstem.tar.gz",
+                "changelog": "优化平地步态稳定性，新增机身升降模式",
+                "publishedAtMs": 1795800000000i64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Write bootstrap agent metadata so public /latest & /bootstrap-agent routes are also covered.
+        fs::create_dir_all(dir.path().join("bootstrap")).unwrap();
+        fs::write(
+            dir.path().join("bootstrap").join("ota-agent.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": "0.1.0",
+                "arch": "aarch64",
+                "sizeBytes": 6350328,
+                "sha256": "d".repeat(64),
+                "objectKey": "firmware/bootstrap/doso-ota-0.1.0-linux-arm64"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app = build_router(cfg).unwrap();
+
+        // 1. Unauthenticated GET /v1/public/firmware/latest returns ONLY the stable non-admin release.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(
+                        "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let parsed: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.release.release_id, "brainstem-1.2.0-stable");
+        assert_eq!(
+            parsed.release.changelog.as_deref(),
+            Some("优化平地步态稳定性，新增机身升降模式")
+        );
+        assert_eq!(parsed.release.published_at_ms, Some(1795800000000));
+        assert_eq!(parsed.available_releases.len(), 1);
+        assert_eq!(
+            parsed.download_url.as_deref(),
+            Some(
+                "https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=brainstem-1.2.0-stable"
+            )
+        );
+        let decoded = parsed
+            .manifest
+            .decode(&signing_key.verifying_key())
+            .unwrap();
+        assert_eq!(decoded.channel, "stable");
+        assert_eq!(decoded.hardware_revision, "rdk-s100p");
+        assert!(decoded.expires_at_ms - now_ms() >= 6 * 24 * 3600 * 1000);
+
+        // 2. Requesting qa or fw-esp32 explicitly via latest or download returns 404 (never leaked).
+        for blocked in ["brainstem-1.0.0-qa", "fw-esp32-2.0.0"] {
+            let r_latest = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&release_id={blocked}"
+                        ))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_latest.status(), StatusCode::NOT_FOUND, "latest {blocked}");
+
+            let r_dl = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/public/firmware/download?release_id={blocked}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_dl.status(), StatusCode::NOT_FOUND, "download {blocked}");
+        }
+
+        // 3. Public download for the eligible stable release redirects to signed OSS URL without leaking secret.
+        let r_dl_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/download?release_id=brainstem-1.2.0-stable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dl_ok.status(), StatusCode::TEMPORARY_REDIRECT);
+        let loc = r_dl_ok
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with(
+            "https://doso-ota-prod-shanghai.oss-cn-shanghai.aliyuncs.com/firmware/stable/brainstem-1.2.0/brainstem.tar.gz?"
+        ));
+        assert!(!loc.contains("sk-secret-value"));
+
+        // 4. Bootstrap agent metadata & public download route.
+        let ba = parsed
+            .bootstrap_agent
+            .as_ref()
+            .expect("bootstrap_agent present");
+        assert_eq!(ba.version, "0.1.0");
+        assert_eq!(ba.arch, "aarch64");
+        assert_eq!(ba.size_bytes, 6350328);
+        assert_eq!(
+            ba.download_url,
+            "https://api.dosorobotics.com/ota/v1/public/firmware/bootstrap-agent"
+        );
+        assert!(ba.verify_key_pem.contains("-----BEGIN PUBLIC KEY-----"));
+
+        let r_ba_dl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/bootstrap-agent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ba_dl.status(), StatusCode::TEMPORARY_REDIRECT);
+        let ba_loc = r_ba_dl
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ba_loc.starts_with(
+            "https://doso-ota-prod-shanghai.oss-cn-shanghai.aliyuncs.com/firmware/bootstrap/doso-ota-0.1.0-linux-arm64?"
+        ));
+        assert!(!ba_loc.contains("sk-secret-value"));
+    }
+
+    #[tokio::test]
+    async fn remote_command_queue_roundtrip_and_auth_enforcement() {
+        let dir = TestDir::new();
+        let (cfg, _) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dog-remote-1": {
+                    "model": "THUNDER 01",
+                    "hardwareRevision": "rdk-s100p",
+                    "enabled": true,
+                    "ring": "prod",
+                    "tags": ["customer"]
+                }
+            }),
+            serde_json::json!({
+                "manifestVersion": 1,
+                "releaseId": "rel-dummy-1",
+                "channel": "stable",
+                "sequence": 1,
+                "version": "1.0.0",
+                "issuedAtMs": 0,
+                "expiresAtMs": 1800000,
+                "model": "THUNDER 01",
+                "hardwareRevision": "rdk-s100p",
+                "minimumBootloaderVersion": "1.0.0",
+                "minimumBrainstemVersion": "0.0.1",
+                "minimumBatteryPercent": 20,
+                "artifactUrl": "https://placeholder.invalid/rel",
+                "artifactSizeBytes": 1024,
+                "artifactSha256": "a".repeat(64),
+                "keyId": "release-key-2026-01",
+                "rollbackPolicy": { "mode": "automatic", "healthTimeoutMs": 30000 },
+                "artifactType": "brainstem_release"
+            }),
+            "firmware/stable/rel-dummy-1/brainstem.tar.gz",
+            "rel-dummy-1",
+        );
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        // 1. Unauthenticated access rejected with 401.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/devices/dog-remote-1/commands")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Enqueue an ops_tunnel_ensure command -> 202 Accepted.
+        let r_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dog-remote-1/commands")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "kind": "ops_tunnel_ensure",
+                            "ttlSeconds": 300
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_create.status(), StatusCode::ACCEPTED);
+        let created: RemoteCommand = serde_json::from_slice(
+            &axum::body::to_bytes(r_create.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.status, RemoteCommandStatus::Pending);
+        assert_eq!(created.unit.as_deref(), Some("doso-ops-tunnel.service"));
+
+        // 3. Agent polls next-command -> transitions to Dispatched.
+        let r_next = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/dog-remote-1/next-command")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_next.status(), StatusCode::OK);
+        let polled: RemoteCommand = serde_json::from_slice(
+            &axum::body::to_bytes(r_next.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(polled.command_id, created.command_id);
+        assert_eq!(polled.status, RemoteCommandStatus::Dispatched);
+
+        // 4. Agent reports Succeeded with output -> persisted & next poll returns 204.
+        let r_rep = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/agent/devices/dog-remote-1/commands/{}/report",
+                        created.command_id
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "status": "succeeded",
+                            "output": "restarted doso-ops-tunnel.service"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rep.status(), StatusCode::OK);
+
+        let r_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/dog-remote-1/next-command")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), StatusCode::NO_CONTENT);
+
+        // 5. Reject non-allowlisted unit (e.g. sshd.service).
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dog-remote-1/commands")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "kind": "restart_service",
+                            "unit": "sshd.service"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

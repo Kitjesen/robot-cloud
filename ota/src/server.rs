@@ -1,24 +1,71 @@
-use crate::{ArtifactType, CloudPollConfig, ManifestEnvelope, SystemHealthCheck, Updater, cloud};
+use crate::{
+    ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HealthCheck, JobPhase,
+    LiveSafetySummary, ManifestEnvelope, SystemHealthCheck, Updater, cloud, summarize_live_safety,
+};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    body::{Body, HttpBody},
+    extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
+    io::AsyncWriteExt,
     net::TcpListener,
     sync::{Mutex, watch},
 };
 
+const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
+/// Hard ceiling on streamed local artifact uploads (512 MiB) to prevent LAN disk-fill DoS.
+const MAX_UPLOAD_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_SAFE_WINDOW_POLL_MS: u64 = 2_000;
+const SAFE_WINDOW_MAX_WAIT_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ServerOptions {
+    /// When enabled, unauthenticated LAN callers (e.g. DOSO mobile app over robot hotspot/LAN)
+    /// are permitted to query read-only status and push Ed25519-signed `stable` non-admin
+    /// firmware packages directly via streaming upload. Admin-only endpoints (`download`,
+    /// `rollback`, `health`) and non-stable/hardware manifests remain gated by Bearer token.
+    pub lan_signed_only: bool,
+    /// Poll interval while automatically retrying a `WaitingSafeWindow` job after offline install.
+    pub safe_window_poll_interval: Duration,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            lan_signed_only: false,
+            safe_window_poll_interval: Duration::from_millis(DEFAULT_SAFE_WINDOW_POLL_MS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallerRole {
+    Admin,
+    LanSigned,
+}
+
 #[derive(Clone)]
 struct ApiState {
     updater: Arc<Mutex<Updater>>,
+    upload_lock: Arc<Mutex<()>>,
+    safe_waiter_job: Arc<Mutex<Option<String>>>,
     token: Option<String>,
+    lan_signed_only: bool,
+    safe_window_poll_interval: Duration,
     health: Option<Arc<SystemHealthCheck>>,
 }
 
@@ -29,11 +76,20 @@ struct StartRequest {
     idempotency_key: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InstallQuery {
+    #[serde(default)]
+    auto_verify: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusResponse {
     profile: crate::DeviceProfile,
     job: Option<crate::Job>,
+    lan_direct_ota: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    safety: Option<LiveSafetySummary>,
 }
 
 struct ApiError {
@@ -53,7 +109,7 @@ pub async fn serve(
     token: Option<String>,
     health: Option<SystemHealthCheck>,
 ) -> anyhow::Result<()> {
-    serve_with_cloud(updater, bind, token, health, None).await
+    serve_with_options(updater, bind, token, health, None, ServerOptions::default()).await
 }
 
 pub async fn serve_with_cloud(
@@ -63,7 +119,26 @@ pub async fn serve_with_cloud(
     health: Option<SystemHealthCheck>,
     cloud_config: Option<CloudPollConfig>,
 ) -> anyhow::Result<()> {
-    if !bind.ip().is_loopback() && token.is_none() {
+    serve_with_options(
+        updater,
+        bind,
+        token,
+        health,
+        cloud_config,
+        ServerOptions::default(),
+    )
+    .await
+}
+
+pub async fn serve_with_options(
+    updater: Updater,
+    bind: SocketAddr,
+    token: Option<String>,
+    health: Option<SystemHealthCheck>,
+    cloud_config: Option<CloudPollConfig>,
+    options: ServerOptions,
+) -> anyhow::Result<()> {
+    if !bind.ip().is_loopback() && token.is_none() && !options.lan_signed_only {
         anyhow::bail!("ota_token_required_for_non_loopback_bind");
     }
     // Bind HTTP listener before startup self-upgrade reconciliation so port conflicts fail fast.
@@ -89,7 +164,7 @@ pub async fn serve_with_cloud(
         None
     };
 
-    let router = build_router(updater, token, health);
+    let router = build_router_with_options(updater, token, health, options);
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await;
@@ -106,12 +181,29 @@ pub fn build_router(
     token: Option<String>,
     health: Option<Arc<SystemHealthCheck>>,
 ) -> Router {
+    build_router_with_options(updater, token, health, ServerOptions::default())
+}
+
+pub fn build_router_with_options(
+    updater: Arc<Mutex<Updater>>,
+    token: Option<String>,
+    health: Option<Arc<SystemHealthCheck>>,
+    options: ServerOptions,
+) -> Router {
     let state = ApiState {
         updater,
+        upload_lock: Arc::new(Mutex::new(())),
+        safe_waiter_job: Arc::new(Mutex::new(None)),
         token,
+        lan_signed_only: options.lan_signed_only,
+        safe_window_poll_interval: if options.safe_window_poll_interval.is_zero() {
+            Duration::from_millis(DEFAULT_SAFE_WINDOW_POLL_MS)
+        } else {
+            options.safe_window_poll_interval
+        },
         health,
     };
-    Router::new()
+    let json_routes = Router::new()
         .route("/health", get(process_health))
         .route("/v1/ota/status", get(status))
         .route("/v1/ota/jobs", post(start))
@@ -120,17 +212,49 @@ pub fn build_router(
         .route("/v1/ota/jobs/{job_id}/health", post(check_health))
         .route("/v1/ota/jobs/{job_id}/rollback", post(rollback))
         .route("/v1/ota/jobs/{job_id}/cancel", post(cancel))
-        // Enforce Bearer auth before JSON/Path extractors so unauthenticated callers never leak schema 415/422 errors.
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES));
+
+    // Streaming artifact upload routes bypass the 256 KiB JSON cap and enforce exact
+    // manifest-verified `expected_size` + `MAX_UPLOAD_ARTIFACT_BYTES` streaming bounds.
+    let upload_routes = Router::new()
+        .route("/v1/ota/jobs/{job_id}/upload", put(upload_single))
+        .route(
+            "/v1/ota/jobs/{job_id}/upload/{component}",
+            put(upload_component),
+        )
+        .layer(DefaultBodyLimit::disable());
+
+    Router::new()
+        .merge(json_routes)
+        .merge(upload_routes)
+        // Enforce auth before JSON/Path extractors so unauthenticated callers never leak schema 415/422 errors.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
-        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
-async fn require_auth(State(state): State<ApiState>, request: Request, next: Next) -> Response {
-    if let Err(error) = authorize(request.headers(), &state) {
-        return error.into_response();
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn require_auth(State(state): State<ApiState>, mut request: Request, next: Next) -> Response {
+    match authorize(request.headers(), &state) {
+        Ok(role) => {
+            request.extensions_mut().insert(role);
+            next.run(request).await
+        }
+        Err(error) => error.into_response(),
     }
-    next.run(request).await
 }
 
 async fn shutdown_signal() {
@@ -155,42 +279,248 @@ async fn shutdown_signal() {
     }
 }
 
-async fn process_health() -> Response {
+async fn process_health(State(state): State<ApiState>) -> Response {
     (
         StatusCode::OK,
         Json(json!({
             "service": "doso-ota",
             "agentVersion": env!("CARGO_PKG_VERSION"),
-            "ready": true
+            "ready": true,
+            "lanDirectOta": state.lan_signed_only
         })),
     )
         .into_response()
 }
 
 async fn status(State(state): State<ApiState>) -> Response {
+    let (profile, job_res, checker, min_vbus_v) = {
+        let updater = state.updater.lock().await;
+        (
+            updater.profile(),
+            updater.job(),
+            updater.safety_checker(),
+            updater.config().min_vbus_v,
+        )
+    };
+    let job = match job_res {
+        Ok(job) => job,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let safety_query = match checker {
+        Some(c) => Some(
+            tokio::task::spawn_blocking(move || c.query_safety())
+                .await
+                .map_err(|e| anyhow::anyhow!("safety_check_join: {e}"))
+                .and_then(|r| r),
+        ),
+        None => None,
+    };
+    let safety = summarize_live_safety(safety_query, &profile, min_vbus_v);
+    (
+        StatusCode::OK,
+        Json(StatusResponse {
+            profile,
+            job,
+            lan_direct_ota: state.lan_signed_only,
+            safety: Some(safety),
+        }),
+    )
+        .into_response()
+}
+
+async fn start(
+    State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
+    Json(request): Json<StartRequest>,
+) -> Response {
     let updater = state.updater.lock().await;
-    match updater.job().map(|job| StatusResponse {
-        profile: updater.profile(),
-        job,
-    }) {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-    }
-}
-
-async fn start(State(state): State<ApiState>, Json(request): Json<StartRequest>) -> Response {
-    match state
-        .updater
-        .lock()
-        .await
-        .schedule(&request.manifest, &request.idempotency_key)
-    {
+    let res = match role {
+        CallerRole::Admin => updater.schedule(&request.manifest, &request.idempotency_key),
+        CallerRole::LanSigned => {
+            updater.schedule_lan_signed(&request.manifest, &request.idempotency_key)
+        }
+    };
+    match res {
         Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
-        Err(error) => error_response(StatusCode::CONFLICT, error.to_string()),
+        Err(error) => {
+            let msg = format!("{error:#}");
+            let status = if msg.contains("ota_lan_manifest_not_allowed") {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("manifest_signature") || msg.contains("decode ota manifest") {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::CONFLICT
+            };
+            error_response(status, msg)
+        }
     }
 }
 
-async fn download(State(state): State<ApiState>, Path(job_id): Path<String>) -> Response {
+async fn upload_single(
+    State(state): State<ApiState>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_upload(state, job_id, None, headers, body).await
+}
+
+async fn upload_component(
+    State(state): State<ApiState>,
+    Path((job_id, component)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    handle_upload(state, job_id, Some(component), headers, body).await
+}
+
+async fn handle_upload(
+    state: ApiState,
+    job_id: String,
+    component: Option<String>,
+    headers: HeaderMap,
+    mut body: Body,
+) -> Response {
+    let Ok(_upload_guard) = state.upload_lock.try_lock() else {
+        return error_response(StatusCode::CONFLICT, "ota_upload_in_progress".into());
+    };
+
+    let target = {
+        let updater = state.updater.lock().await;
+        if let Err(error) = verify_job(&updater, &job_id) {
+            return error.into_response();
+        }
+        match updater.prepare_local_upload(&job_id, component.as_deref()) {
+            Ok(target) => target,
+            Err(error) => {
+                let msg = error.to_string();
+                let status = if msg.contains("not_found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::CONFLICT
+                };
+                return error_response(status, msg);
+            }
+        }
+    };
+
+    if target.expected_size == 0 || target.expected_size > MAX_UPLOAD_ARTIFACT_BYTES {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ota_upload_size_limit_exceeded".into(),
+        );
+    }
+
+    if let Some(content_length) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        && content_length > target.expected_size
+    {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ota_upload_exceeds_manifest_size".into(),
+        );
+    }
+
+    let mut file = match tokio::fs::File::create(&target.part_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ota_upload_create_failed: {error}"),
+            );
+        }
+    };
+
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+
+    loop {
+        let next_frame =
+            std::future::poll_fn(|cx| HttpBody::poll_frame(Pin::new(&mut body), cx)).await;
+        match next_frame {
+            None => break,
+            Some(Err(error)) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&target.part_path).await;
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("ota_upload_stream_error: {error}"),
+                );
+            }
+            Some(Ok(frame)) => {
+                let Ok(chunk) = frame.into_data() else {
+                    continue;
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+                received = received.saturating_add(chunk.len() as u64);
+                if received > target.expected_size || received > MAX_UPLOAD_ARTIFACT_BYTES {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&target.part_path).await;
+                    return error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "ota_upload_exceeds_manifest_size".into(),
+                    );
+                }
+                hasher.update(&chunk);
+                if let Err(error) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&target.part_path).await;
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("ota_upload_write_failed: {error}"),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Err(error) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&target.part_path).await;
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("ota_upload_flush_failed: {error}"),
+        );
+    }
+    if let Err(error) = file.sync_all().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&target.part_path).await;
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("ota_upload_sync_failed: {error}"),
+        );
+    }
+    drop(file);
+
+    let computed_sha256 = format!("{:x}", hasher.finalize());
+    let updater = state.updater.lock().await;
+    match updater.commit_local_upload(
+        &job_id,
+        component.as_deref(),
+        &target.part_path,
+        received,
+        &computed_sha256,
+    ) {
+        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
+        Err(error) => {
+            let _ = std::fs::remove_file(&target.part_path);
+            error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+        }
+    }
+}
+
+async fn download(
+    State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
+    Path(job_id): Path<String>,
+) -> Response {
+    if role != CallerRole::Admin {
+        return error_response(StatusCode::FORBIDDEN, "ota_admin_required".into());
+    }
     let updater = state.updater.lock().await;
     if let Err(error) = verify_job(&updater, &job_id) {
         return error.into_response();
@@ -201,32 +531,243 @@ async fn download(State(state): State<ApiState>, Path(job_id): Path<String>) -> 
     }
 }
 
-async fn install(State(state): State<ApiState>, Path(job_id): Path<String>) -> Response {
-    let updater = state.updater.lock().await;
-    if let Err(error) = verify_job(&updater, &job_id) {
-        return error.into_response();
-    }
-    let artifact_type = updater
-        .job()
-        .ok()
-        .flatten()
-        .map(|j| j.manifest.artifact_type);
-    let outcome = match artifact_type {
-        Some(ArtifactType::PolicyPackage) => updater.install_policy().await,
-        Some(ArtifactType::ReleaseBundle) => {
-            updater
-                .install_bundle(state.health.clone(), Duration::from_millis(500))
-                .await
+async fn install(
+    State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
+    Path(job_id): Path<String>,
+    Query(query): Query<InstallQuery>,
+) -> Response {
+    let auto_verify = query.auto_verify.unwrap_or(role == CallerRole::LanSigned);
+    let outcome = {
+        let updater = state.updater.lock().await;
+        if let Err(error) = verify_job(&updater, &job_id) {
+            return error.into_response();
         }
-        _ => updater.install_async().await,
+        let artifact_type = updater
+            .job()
+            .ok()
+            .flatten()
+            .map(|j| j.manifest.artifact_type);
+        match artifact_type {
+            Some(ArtifactType::PolicyPackage) => updater.install_policy().await,
+            Some(ArtifactType::ReleaseBundle) => {
+                updater
+                    .install_bundle(state.health.clone(), Duration::from_millis(500))
+                    .await
+            }
+            _ => updater.install_async().await,
+        }
     };
     match outcome {
-        Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Ok(job) => {
+            if auto_verify && job.phase == JobPhase::Rebooting {
+                spawn_post_install_health_verifier(
+                    state.updater.clone(),
+                    state.health.clone(),
+                    job.clone(),
+                );
+            } else if auto_verify && job.phase == JobPhase::WaitingSafeWindow {
+                spawn_safe_window_waiter(state.clone(), job.job_id.clone());
+            }
+            (StatusCode::ACCEPTED, Json(job)).into_response()
+        }
         Err(error) => error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
     }
 }
 
-async fn check_health(State(state): State<ApiState>, Path(job_id): Path<String>) -> Response {
+fn spawn_safe_window_waiter(state: ApiState, job_id: String) {
+    tokio::spawn(async move {
+        {
+            let mut active = state.safe_waiter_job.lock().await;
+            if active.as_deref() == Some(job_id.as_str()) {
+                return;
+            }
+            *active = Some(job_id.clone());
+        }
+        let deadline = Instant::now() + Duration::from_secs(SAFE_WINDOW_MAX_WAIT_SECS);
+        let poll_interval = state.safe_window_poll_interval;
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (still_waiting, artifact_type, checker) = {
+                let updater = state.updater.lock().await;
+                let current = updater.job().ok().flatten();
+                match current {
+                    Some(j) if j.job_id == job_id && j.phase == JobPhase::WaitingSafeWindow => (
+                        true,
+                        Some(j.manifest.artifact_type),
+                        updater.safety_checker(),
+                    ),
+                    _ => (false, None, None),
+                }
+            };
+            if !still_waiting {
+                break;
+            }
+            if let Some(c) = checker {
+                let is_grounded_disabled = tokio::task::spawn_blocking(move || c.query_safety())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some_and(|st| {
+                        !st.motor_output_enabled
+                            && st.cms_state.as_deref().is_none_or(|s| {
+                                s.trim().is_empty() || s.trim().eq_ignore_ascii_case("grounded")
+                            })
+                    });
+                if !is_grounded_disabled {
+                    continue;
+                }
+            }
+            let outcome = {
+                let updater = state.updater.lock().await;
+                let still_same =
+                    updater.job().ok().flatten().is_some_and(|j| {
+                        j.job_id == job_id && j.phase == JobPhase::WaitingSafeWindow
+                    });
+                if !still_same {
+                    break;
+                }
+                match artifact_type {
+                    Some(ArtifactType::PolicyPackage) => updater.install_policy().await,
+                    Some(ArtifactType::ReleaseBundle) => {
+                        updater
+                            .install_bundle(state.health.clone(), Duration::from_millis(500))
+                            .await
+                    }
+                    _ => updater.install_async().await,
+                }
+            };
+            match outcome {
+                Ok(job) if job.phase == JobPhase::WaitingSafeWindow => continue,
+                Ok(job) if job.phase == JobPhase::Rebooting => {
+                    spawn_post_install_health_verifier(
+                        state.updater.clone(),
+                        state.health.clone(),
+                        job,
+                    );
+                    break;
+                }
+                Ok(_) | Err(_) => break,
+            }
+        }
+        let mut active = state.safe_waiter_job.lock().await;
+        if active.as_deref() == Some(job_id.as_str()) {
+            *active = None;
+        }
+    });
+}
+
+fn spawn_post_install_health_verifier(
+    updater: Arc<Mutex<Updater>>,
+    brainstem_health: Option<Arc<SystemHealthCheck>>,
+    job: crate::Job,
+) {
+    let is_non_brainstem_component = job.manifest.artifact_type == ArtifactType::ComponentRelease
+        && job.manifest.component.as_deref() != Some("brainstem");
+    if !is_non_brainstem_component && brainstem_health.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        if is_non_brainstem_component {
+            if let Some(ref url) = job.manifest.health_url {
+                let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                run_lock_free_health_poll(
+                    updater,
+                    comp_checker,
+                    job.job_id,
+                    job.boot_id_before,
+                    Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms),
+                    false,
+                )
+                .await;
+            } else {
+                let guard = updater.lock().await;
+                let _ = guard
+                    .execute_active_job::<SystemHealthCheck, _>(
+                        None,
+                        Duration::from_millis(500),
+                        |_| {},
+                    )
+                    .await;
+            }
+        } else if let Some(checker) = brainstem_health {
+            run_lock_free_health_poll(
+                updater,
+                checker,
+                job.job_id,
+                job.boot_id_before,
+                Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms),
+                true,
+            )
+            .await;
+        }
+    });
+}
+
+async fn run_lock_free_health_poll<C: HealthCheck + 'static>(
+    updater: Arc<Mutex<Updater>>,
+    checker: Arc<C>,
+    job_id: String,
+    boot_id_before: Option<String>,
+    timeout: Duration,
+    require_boot_change: bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let c = checker.clone();
+        let check_res = tokio::task::spawn_blocking(move || c.check())
+            .await
+            .map_err(|e| anyhow::anyhow!("health_check_join: {e}"))
+            .and_then(|r| r);
+        if let Ok(ref rep) = check_res {
+            let boot_changed = !require_boot_change
+                || boot_id_before
+                    .as_deref()
+                    .is_none_or(|b| rep.boot_id.is_empty() || rep.boot_id != b);
+            if rep.ok && rep.brainstem_ready && rep.strategy_ready && boot_changed {
+                let guard = updater.lock().await;
+                if guard
+                    .job()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|j| j.job_id == job_id && !j.phase.is_terminal())
+                    && let Ok(done) = guard.check_health(checker.as_ref())
+                    && done.phase == JobPhase::Succeeded
+                {
+                    return;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let guard = updater.lock().await;
+    if guard
+        .job()
+        .ok()
+        .flatten()
+        .is_some_and(|j| j.job_id == job_id && !j.phase.is_terminal())
+    {
+        let _ = guard.check_health(checker.as_ref());
+        let _ = guard
+            .rollback_with_poll(checker, Duration::from_millis(500))
+            .await;
+    }
+}
+
+async fn check_health(
+    State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
+    Path(job_id): Path<String>,
+) -> Response {
+    if role != CallerRole::Admin {
+        return error_response(StatusCode::FORBIDDEN, "ota_admin_required".into());
+    }
     let Some(checker) = state.health else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -243,7 +784,14 @@ async fn check_health(State(state): State<ApiState>, Path(job_id): Path<String>)
     }
 }
 
-async fn rollback(State(state): State<ApiState>, Path(job_id): Path<String>) -> Response {
+async fn rollback(
+    State(state): State<ApiState>,
+    Extension(role): Extension<CallerRole>,
+    Path(job_id): Path<String>,
+) -> Response {
+    if role != CallerRole::Admin {
+        return error_response(StatusCode::FORBIDDEN, "ota_admin_required".into());
+    }
     let Some(checker) = state.health else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -300,21 +848,27 @@ fn eq_bytes_ct(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn authorize(headers: &HeaderMap, state: &ApiState) -> Result<(), ApiError> {
-    let Some(expected) = &state.token else {
-        return Ok(());
-    };
-    let expected_header = format!("Bearer {expected}");
-    let actual = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok());
-    if actual.is_some_and(|val| eq_bytes_ct(val.as_bytes(), expected_header.as_bytes())) {
-        Ok(())
-    } else {
-        Err(ApiError {
+fn authorize(headers: &HeaderMap, state: &ApiState) -> Result<CallerRole, ApiError> {
+    if let Some(expected) = &state.token {
+        let expected_header = format!("Bearer {expected}");
+        let actual = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        if actual.is_some_and(|val| eq_bytes_ct(val.as_bytes(), expected_header.as_bytes())) {
+            return Ok(CallerRole::Admin);
+        }
+        if state.lan_signed_only {
+            return Ok(CallerRole::LanSigned);
+        }
+        return Err(ApiError {
             status: StatusCode::UNAUTHORIZED,
             message: "ota_authorization_required".into(),
-        })
+        });
+    }
+    if state.lan_signed_only {
+        Ok(CallerRole::LanSigned)
+    } else {
+        Ok(CallerRole::Admin)
     }
 }
 
@@ -325,14 +879,41 @@ fn error_response(status: StatusCode, message: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DEFAULT_KEEP_HISTORY, DEFAULT_MIN_VBUS_V, DEFAULT_OTA_UNIT, UpdaterConfig};
-    use ed25519_dalek::{SigningKey, pkcs8::EncodePublicKey};
+    use crate::{
+        DEFAULT_KEEP_HISTORY, DEFAULT_MIN_VBUS_V, DEFAULT_OTA_UNIT, Manifest, RollbackPolicy,
+        ServiceRestarter, UpdaterConfig,
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
+    use std::{
+        collections::BTreeMap,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
-    #[tokio::test]
-    async fn auth_middleware_rejects_unauthenticated_post_before_json_or_media_extractors() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = SigningKey::from_bytes(&[55; 32]);
-        let key_path = dir.path().join("pub.pem");
+    struct NoopRestarter;
+    impl ServiceRestarter for NoopRestarter {
+        fn restart(&self, _unit: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    fn sign_manifest(manifest: &Manifest, key: &SigningKey) -> ManifestEnvelope {
+        let payload = serde_json::to_vec(manifest).unwrap();
+        ManifestEnvelope {
+            payload: URL_SAFE_NO_PAD.encode(&payload),
+            signature: URL_SAFE_NO_PAD.encode(key.sign(&payload).to_bytes()),
+        }
+    }
+
+    fn make_test_updater(dir: &std::path::Path, key: &SigningKey) -> Arc<Mutex<Updater>> {
+        let key_path = dir.join("pub.pem");
         std::fs::write(
             &key_path,
             key.verifying_key()
@@ -341,7 +922,7 @@ mod tests {
         )
         .unwrap();
         let cfg = UpdaterConfig {
-            root: dir.path().join("state"),
+            root: dir.join("state"),
             device_id: "d-auth".into(),
             model: "THUNDER 01".into(),
             hardware_revision: "rdk-s100p".into(),
@@ -351,14 +932,14 @@ mod tests {
             battery_percent: 100,
             online: true,
             task_running: false,
-            boot_id_path: dir.path().join("boot_id"),
+            boot_id_path: dir.join("boot_id"),
             verify_key_path: key_path,
             brainstem_unit: "doso-brainstem.service".into(),
             staging_dir: None,
             releases_dir: None,
             current_link: None,
             last_good_link: None,
-            components_root: Some(dir.path().join("components")),
+            components_root: Some(dir.join("components")),
             keep_history: DEFAULT_KEEP_HISTORY,
             require_can_read_only: false,
             min_vbus_v: DEFAULT_MIN_VBUS_V,
@@ -367,7 +948,62 @@ mod tests {
             policy_admin_token: None,
             allow_insecure_http_loopback: true,
         };
-        let updater = Arc::new(Mutex::new(Updater::new(cfg).unwrap()));
+        Arc::new(Mutex::new(
+            Updater::with_restarter(cfg, Arc::new(NoopRestarter)).unwrap(),
+        ))
+    }
+
+    fn make_manifest(
+        channel: &str,
+        artifact_type: ArtifactType,
+        component: Option<&str>,
+        version: &str,
+        sequence: u64,
+        bytes: &[u8],
+    ) -> Manifest {
+        let now = test_now_ms();
+        Manifest {
+            manifest_version: 1,
+            release_id: format!("rel-{channel}-{version}-{sequence}"),
+            channel: channel.into(),
+            sequence,
+            version: version.into(),
+            issued_at_ms: now - 5_000,
+            expires_at_ms: now + 3_600_000,
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            minimum_bootloader_version: "1.0.0".into(),
+            minimum_brainstem_version: "0.0.1".into(),
+            minimum_battery_percent: 20,
+            min_app_version: None,
+            artifact_url:
+                "https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=test"
+                    .into(),
+            artifact_size_bytes: bytes.len() as u64,
+            artifact_sha256: Manifest::artifact_hash(bytes),
+            key_id: "prod-1".into(),
+            rollback_policy: RollbackPolicy {
+                mode: "automatic".into(),
+                health_timeout_ms: 5_000,
+            },
+            artifact_type,
+            policy_slot: None,
+            shadow_frames: None,
+            activate: None,
+            component: component.map(str::to_string),
+            systemd_unit: None,
+            health_url: None,
+            requires: BTreeMap::new(),
+            bundle_items: Vec::new(),
+            delta: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_rejects_unauthenticated_post_before_json_or_media_extractors() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[55; 32]);
+        let updater = make_test_updater(dir.path(), &key);
         let app = build_router(updater, Some("ota-secret-tok".into()), None);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -403,6 +1039,333 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_ok.status(), StatusCode::OK);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lan_signed_only_blocks_forged_qa_admin_hardware_ssrf_and_tampered_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[77; 32]);
+        let attacker_key = SigningKey::from_bytes(&[99; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        let app = build_router_with_options(
+            updater,
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                ..ServerOptions::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload_bytes = b"valid-stable-payload";
+
+        // 1. Unauthenticated GET /v1/ota/status succeeds and advertises lanDirectOta=true.
+        let status_resp = client
+            .get(format!("http://{addr}/v1/ota/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = status_resp.json().await.unwrap();
+        assert_eq!(status_json["lanDirectOta"], true);
+
+        // 2. Forged signature (signed with attacker key) is rejected with 422.
+        let forged_manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.4",
+            10,
+            payload_bytes,
+        );
+        let r_forged = client
+            .post(format!("http://{addr}/v1/ota/jobs"))
+            .json(&json!({
+                "manifest": sign_manifest(&forged_manifest, &attacker_key),
+                "idempotencyKey": "k-forged"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_forged.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 3. Non-stable (`qa`) manifest signed by valid key is rejected with 403 on LAN.
+        let qa_manifest = make_manifest(
+            "qa",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.4",
+            10,
+            payload_bytes,
+        );
+        let r_qa = client
+            .post(format!("http://{addr}/v1/ota/jobs"))
+            .json(&json!({
+                "manifest": sign_manifest(&qa_manifest, &key),
+                "idempotencyKey": "k-qa"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_qa.status(), StatusCode::FORBIDDEN);
+
+        // 4. Admin-only hardware firmware (`fw-esp32`, `fw-bms`, `ota`) rejected with 403 on LAN.
+        for comp in ["fw-esp32", "fw-bms", "ota"] {
+            let hw_manifest = make_manifest(
+                "stable",
+                ArtifactType::ComponentRelease,
+                Some(comp),
+                "1.0.0",
+                11,
+                payload_bytes,
+            );
+            let r_hw = client
+                .post(format!("http://{addr}/v1/ota/jobs"))
+                .json(&json!({
+                    "manifest": sign_manifest(&hw_manifest, &key),
+                    "idempotencyKey": format!("k-{comp}")
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_hw.status(), StatusCode::FORBIDDEN, "component={comp}");
+        }
+
+        // 5. Valid signed `stable` release is accepted without Bearer token.
+        let stable_manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.4",
+            12,
+            payload_bytes,
+        );
+        let r_ok = client
+            .post(format!("http://{addr}/v1/ota/jobs"))
+            .json(&json!({
+                "manifest": sign_manifest(&stable_manifest, &key),
+                "idempotencyKey": "k-stable-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::ACCEPTED);
+        let job_json: serde_json::Value = r_ok.json().await.unwrap();
+        let job_id = job_json["jobId"].as_str().unwrap().to_string();
+
+        // 6. SSRF defense: unauthenticated LAN caller CANNOT call /download or /rollback or /health.
+        for admin_path in ["download", "rollback", "health"] {
+            let r = client
+                .post(format!("http://{addr}/v1/ota/jobs/{job_id}/{admin_path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "path={admin_path}");
+        }
+
+        // 7. Oversized upload is rejected with 413 Payload Too Large and cleans up `.part`.
+        let r_big = client
+            .put(format!("http://{addr}/v1/ota/jobs/{job_id}/upload"))
+            .body(vec![b'X'; payload_bytes.len() + 10])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !dir.path()
+                .join("state/staging")
+                .join(format!("{job_id}.upload.part"))
+                .exists()
+        );
+
+        // 8. Tampered upload (same length, wrong SHA-256) is rejected with 422 and cleans up `.part`.
+        let r_tampered = client
+            .put(format!("http://{addr}/v1/ota/jobs/{job_id}/upload"))
+            .body(b"TAMPERED-bad-payload".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tampered.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            !dir.path()
+                .join("state/staging")
+                .join(format!("{job_id}.upload.part"))
+                .exists()
+        );
+
+        // 9. Exact matching payload upload succeeds and transitions job to `verifying`.
+        let r_upload = client
+            .put(format!("http://{addr}/v1/ota/jobs/{job_id}/upload"))
+            .body(payload_bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_upload.status(), StatusCode::OK);
+        let uploaded_job: serde_json::Value = r_upload.json().await.unwrap();
+        assert_eq!(uploaded_job["phase"], "verifying");
+        assert_eq!(uploaded_job["downloadedBytes"], payload_bytes.len() as u64);
+
+        // 10. Verified staged artifact exists on disk with exact bytes.
+        let staged = dir
+            .path()
+            .join("state/staging")
+            .join(format!("{job_id}.artifact"));
+        assert_eq!(std::fs::read(staged).unwrap(), payload_bytes);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn status_reports_live_safety_and_waiting_safe_window_auto_resumes_offline() {
+        use crate::{SafetyPreCheck, SafetyStatus};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlipSafety(Arc<AtomicBool>);
+        impl SafetyPreCheck for FlipSafety {
+            fn query_safety(&self) -> anyhow::Result<SafetyStatus> {
+                let motors_on = self.0.load(Ordering::SeqCst);
+                Ok(SafetyStatus {
+                    motor_output_enabled: motors_on,
+                    cms_state: Some(if motors_on { "standing" } else { "grounded" }.into()),
+                    vbus_min_v: Some(52.4),
+                    battery_percent: Some(86),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[88; 32]);
+        let motors_on = Arc::new(AtomicBool::new(true));
+        let updater = make_test_updater(dir.path(), &key);
+        updater
+            .lock()
+            .await
+            .set_safety_check(Some(Arc::new(FlipSafety(motors_on.clone()))));
+
+        let app = build_router_with_options(
+            updater,
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                safe_window_poll_interval: Duration::from_millis(40),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Live /v1/ota/status reports safety.ready=false while motors enabled.
+        let s1: serde_json::Value = client
+            .get(format!("http://{addr}/v1/ota/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s1["safety"]["ready"], false);
+        assert_eq!(s1["safety"]["reason"], "motor_output_enabled");
+        assert_eq!(s1["safety"]["cmsState"], "standing");
+
+        // 2. Schedule + upload a valid component tar.gz (non-brainstem, no restart needed) or brainstem.
+        // Build a valid minimal brainstem tar.gz so install_async extracts and transitions to Rebooting.
+        let src_dir = dir.path().join("pkg-src");
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        let bin_bytes = b"#!/bin/sh\necho ok\n";
+        std::fs::write(src_dir.join("bin/doso-brainstem"), bin_bytes).unwrap();
+        let sha_bin = Manifest::artifact_hash(bin_bytes);
+        std::fs::write(
+            src_dir.join("SHA256SUMS"),
+            format!("{sha_bin}  bin/doso-brainstem\n"),
+        )
+        .unwrap();
+        let tar_path = dir.path().join("brainstem-0.0.4.tar.gz");
+        let status = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&tar_path)
+            .args(["-C"])
+            .arg(&src_dir)
+            .args(["bin/doso-brainstem", "SHA256SUMS"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let tar_bytes = std::fs::read(&tar_path).unwrap();
+
+        let manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.4",
+            20,
+            &tar_bytes,
+        );
+        let job: serde_json::Value = client
+            .post(format!("http://{addr}/v1/ota/jobs"))
+            .json(&json!({
+                "manifest": sign_manifest(&manifest, &key),
+                "idempotencyKey": "k-safe-window"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_id = job["jobId"].as_str().unwrap();
+
+        let up = client
+            .put(format!("http://{addr}/v1/ota/jobs/{job_id}/upload"))
+            .body(tar_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::OK);
+
+        // 3. Calling /install while motors are ON parks cleanly in `waiting_safe_window`.
+        let inst: serde_json::Value = client
+            .post(format!("http://{addr}/v1/ota/jobs/{job_id}/install"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inst["phase"], "waiting_safe_window");
+
+        // 4. Flip motors OFF + grounded -> background safe-window watcher automatically resumes install!
+        motors_on.store(false, Ordering::SeqCst);
+        let mut advanced = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let st: serde_json::Value = client
+                .get(format!("http://{addr}/v1/ota/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(st["safety"]["ready"], true);
+            if st["job"]["phase"] == "rebooting" {
+                advanced = true;
+                break;
+            }
+        }
+        assert!(
+            advanced,
+            "waiting_safe_window job should auto-resume once robot is grounded and motors disabled"
+        );
 
         srv.abort();
     }

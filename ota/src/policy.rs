@@ -89,6 +89,25 @@ impl PolicyAdminClient {
         pkg_dir: &Path,
         manifest: &Manifest,
     ) -> std::result::Result<PolicyPushResponse, PolicyPushFailure> {
+        self.push_policy_dir_with_opts(
+            pkg_dir,
+            manifest.policy_slot.clone(),
+            manifest.effective_shadow_frames(),
+            manifest.effective_activate(),
+        )
+        .await
+    }
+
+    /// Reads `(policy.yaml, model.onnx, optional golden.json)` from `pkg_dir` and pushes
+    /// them to `doso-brainstem` `:5054/v1/policies/push` with explicit slot / shadow / activate
+    /// parameters (used by both standalone `policy_package` and `release_bundle` policy items).
+    pub async fn push_policy_dir_with_opts(
+        &self,
+        pkg_dir: &Path,
+        slot: Option<String>,
+        shadow_frames: u32,
+        activate: bool,
+    ) -> std::result::Result<PolicyPushResponse, PolicyPushFailure> {
         let (yaml_text, onnx_bytes, golden_json) =
             read_policy_package_files(pkg_dir).map_err(|e| PolicyPushFailure {
                 stage: Some("register".into()),
@@ -99,9 +118,9 @@ impl PolicyAdminClient {
             manifest_yaml: yaml_text,
             onnx_base64: B64.encode(onnx_bytes),
             golden_json,
-            slot: manifest.policy_slot.clone(),
-            shadow_frames: manifest.effective_shadow_frames(),
-            activate: manifest.effective_activate(),
+            slot,
+            shadow_frames,
+            activate,
         };
 
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
