@@ -69,6 +69,7 @@ EnvironmentFile=/etc/doso/ota.env
 ExecStart=/opt/doso/ota/bin/doso-ota serve
 Restart=on-failure
 RestartSec=2
+KillMode=process
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
@@ -1567,8 +1568,15 @@ def _install_ota_on_robot(
             f"install -o root -g root -m 0644 {shlex.quote(tmp_unit)} /etc/systemd/system/doso-ota.service"
         )
     else:
-        inner_lines.append(
-            "sed -i '/^[[:space:]]*RuntimeDirectory=/d; /^[[:space:]]*RuntimeDirectoryPreserve=/d; s| /run/doso$| -/run/doso|' /etc/systemd/system/doso-ota.service 2>/dev/null || true"
+        inner_lines.extend(
+            [
+                "sed -i '/^[[:space:]]*RuntimeDirectory=/d; /^[[:space:]]*RuntimeDirectoryPreserve=/d; s| /run/doso$| -/run/doso|' /etc/systemd/system/doso-ota.service 2>/dev/null || true",
+                "if grep -Eq '^[[:space:]]*KillMode=' /etc/systemd/system/doso-ota.service 2>/dev/null; then "
+                "sed -i 's|^[[:space:]]*KillMode=.*|KillMode=process|' /etc/systemd/system/doso-ota.service; "
+                "else "
+                "sed -i '/^\\[Service\\][[:space:]]*$/a KillMode=process' /etc/systemd/system/doso-ota.service; "
+                "fi 2>/dev/null || true",
+            ]
         )
     if resolved_version:
         ver_q = shlex.quote(resolved_version)

@@ -206,6 +206,7 @@ EnvironmentFile=/etc/doso/ota.env
 ExecStart=/opt/doso/ota/bin/doso-ota serve
 Restart=on-failure
 RestartSec=2
+KillMode=process
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
