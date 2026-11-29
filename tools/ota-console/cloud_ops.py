@@ -127,6 +127,37 @@ def _classify_oss_key(key: str) -> str:
     return "files"
 
 
+HARD_PROTECTED_OSS_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("firmware/stable/", "稳定版固件"),
+    ("firmware/bootstrap/", "离线引导服务"),
+    ("apps/android/prod/", "正式版 App"),
+)
+
+
+def _match_oss_guard(
+    key: str,
+    guard_map: dict[str, str] | None,
+    *,
+    include_hard_guards: bool = False,
+) -> str:
+    gmap = guard_map or {}
+    direct = gmap.get(key) or ""
+    if direct:
+        return direct
+    if include_hard_guards:
+        for prefix, reason in HARD_PROTECTED_OSS_PREFIXES:
+            if key.startswith(prefix):
+                return reason
+    for pattern_key, reason in gmap.items():
+        if not reason:
+            continue
+        if pattern_key.startswith("prefix:") and key.startswith(pattern_key[7:]):
+            return reason
+        if pattern_key.startswith("rid:") and f"/{pattern_key[4:]}/" in f"/{key}":
+            return reason
+    return ""
+
+
 def parse_oss_list_xml(xml_bytes: bytes) -> tuple[list[dict[str, Any]], bool, str]:
     """Parse Aliyun OSS ListObjectsV2 XML payload into object dicts."""
     try:
@@ -268,22 +299,8 @@ def oss_list_objects(
         by_category[cat]["count"] += 1
         by_category[cat]["sizeBytes"] += size
 
-        protect_reason = prot.get(key) or ""
-        if not protect_reason and key.startswith("firmware/stable/"):
-            protect_reason = "稳定版固件"
-        elif not protect_reason and key.startswith("firmware/bootstrap/"):
-            protect_reason = "离线引导服务"
-        ref_label = refs.get(key) or ""
-        if not ref_label and refs:
-            for pattern_key, label in refs.items():
-                if pattern_key.startswith("rid:") and f"/{pattern_key[4:]}/" in f"/{key}":
-                    ref_label = label
-                    break
-        if not protect_reason and prot:
-            for pattern_key, reason in prot.items():
-                if pattern_key.startswith("rid:") and f"/{pattern_key[4:]}/" in f"/{key}":
-                    protect_reason = reason
-                    break
+        protect_reason = _match_oss_guard(key, prot, include_hard_guards=True)
+        ref_label = _match_oss_guard(key, refs, include_hard_guards=False)
         enriched.append(
             {
                 "key": key,
@@ -389,17 +406,7 @@ def oss_delete_object(
 ) -> dict[str, Any]:
     bucket, endpoint, ak_id, ak_secret = _require_oss_cfg(cfg)
     clean_key = validate_oss_key(object_key)
-    prot = protected_keys or {}
-    reason = prot.get(clean_key) or (
-        "稳定版固件"
-        if clean_key.startswith("firmware/stable/")
-        else ("离线引导服务" if clean_key.startswith("firmware/bootstrap/") else "")
-    )
-    if not reason and prot:
-        for pattern_key, r_text in prot.items():
-            if pattern_key.startswith("rid:") and f"/{pattern_key[4:]}/" in f"/{clean_key}":
-                reason = r_text
-                break
+    reason = _match_oss_guard(clean_key, protected_keys, include_hard_guards=True)
     if reason:
         raise CloudOpsError(f"文件受保护（{reason}），禁止删除")
 

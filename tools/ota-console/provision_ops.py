@@ -65,8 +65,6 @@ Type=simple
 User=root
 Group=root
 CPUAffinity=0 1 2 3
-RuntimeDirectory=doso
-RuntimeDirectoryPreserve=yes
 EnvironmentFile=/etc/doso/ota.env
 ExecStart=/opt/doso/ota/bin/doso-ota serve
 Restart=on-failure
@@ -80,12 +78,46 @@ ReadWritePaths=/opt/doso /ota /var/lib/doso-ota -/run/doso
 WantedBy=multi-user.target
 """
 
-OTA_RUNTIME_DROPIN = """[Service]
-RuntimeDirectory=doso
-RuntimeDirectoryPreserve=yes
-"""
+DOSO_TMPFILES_CONF = "d /run/doso 0775 root sunrise -\n"
 
-DOSO_TMPFILES_CONF = "d /run/doso 0755 root root -\n"
+SEMVER_EXACT_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$")
+SEMVER_EMBEDDED_RE = re.compile(
+    r"(?:^|[-_/vV])(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|qa|dev)(?:\.[0-9A-Za-z]+)*)?)(?:$|[-_/+])"
+)
+
+
+def resolve_installed_brainstem_version(
+    health_version: str = "",
+    current_link_target: str = "",
+    fallback: str = "",
+) -> str:
+    """Resolve the active brainstem semver from live health output or /opt/doso/current symlink target."""
+    def _extract(raw: str, *, allow_release_name: bool = False) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        m_exact = SEMVER_EXACT_RE.fullmatch(s)
+        if m_exact:
+            return m_exact.group(1)
+        if allow_release_name:
+            base = s.rstrip("/").rsplit("/", 1)[-1]
+            m_base = SEMVER_EXACT_RE.fullmatch(base)
+            if m_base:
+                return m_base.group(1)
+            m_emb = SEMVER_EMBEDDED_RE.search(base)
+            if m_emb:
+                return m_emb.group(1)
+        return ""
+
+    for candidate, allow_rel in (
+        (health_version, True),
+        (current_link_target, True),
+        (fallback, True),
+    ):
+        resolved = _extract(candidate, allow_release_name=allow_rel)
+        if resolved:
+            return resolved
+    return ""
 
 CLOUD_LINK_SYSTEMD_UNIT = """[Unit]
 Description=DOSO robot read-only cloud link
@@ -422,6 +454,7 @@ def probe_robot(cfg: dict[str, str], req: dict[str, Any]) -> dict[str, Any]:
         "printf 'HAS_CLOUD_DROPIN=%s\\n' \"$(test -f /etc/systemd/system/doso-cloud-link.service.d/state.conf && echo 1 || echo 0)\"; "
         "printf 'HAS_FRPC=%s\\n' \"$(test -x /opt/doso/bin/frpc && echo 1 || echo 0)\"; "
         "printf 'HAS_CRT=%s\\n' \"$(test -s /etc/doso/robot-cloud/agent/device.crt && echo 1 || echo 0)\"; "
+        "printf 'CURRENT_TARGET=%s\\n' \"$(readlink -f /opt/doso/current 2>/dev/null || true)\"; "
         "printf 'TUNNEL_PORT=%s\\n' \"$(awk -F= '/^[[:space:]]*remotePort[[:space:]]*=/{gsub(/[^0-9]/,\"\",$2); print $2; exit}' /etc/doso/ops-tunnel/frpc.toml 2>/dev/null || true)\"; "
         "printf '===SVCS===\\n'; "
         "for u in doso-brainstem.service doso-ota.service doso-cloud-link.service doso-ops-tunnel.service; do "
@@ -517,7 +550,12 @@ def probe_robot(cfg: dict[str, str], req: dict[str, Any]) -> dict[str, Any]:
         "deviceTreeModel": dt_model,
         "hardwareRevision": hw_rev,
         "model": meta.get("OTA_MODEL") or cfg.get("DOSO_DEFAULT_MODEL") or "THUNDER 01",
-        "brainstemVersion": str(health.get("version") or health.get("release_id") or ""),
+        "brainstemVersion": resolve_installed_brainstem_version(
+            str(health.get("version") or ""),
+            meta.get("CURRENT_TARGET", ""),
+            str(health.get("release_id") or ""),
+        ),
+        "currentLinkTarget": meta.get("CURRENT_TARGET", ""),
         "motorOutputEnabled": bool(health.get("motor_output_enabled", False)),
         "hasOtaBin": has_ota_bin,
         "hasOtaUnit": has_ota_unit,
@@ -1419,13 +1457,15 @@ def _install_ota_on_robot(
     ota_pub_pem: str,
     ota_bin_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Ensure doso-ota binary + systemd unit + compatible ota.env are installed and active."""
+    """Ensure doso-ota binary + systemd unit + compatible ota.env + /run/doso perms + current-version are synced."""
     _, chk_out, _ = robot_ops._exec_cmd(
         client,
-        "printf 'BIN=%s\\nUNIT=%s\\nLAN=%s\\n' "
+        "printf 'BIN=%s\\nUNIT=%s\\nLAN=%s\\nCUR_TARGET=%s\\nHEALTH_VER=%s\\n' "
         "\"$(test -x /opt/doso/ota/bin/doso-ota && echo 1 || echo 0)\" "
         "\"$(test -f /etc/systemd/system/doso-ota.service && echo 1 || echo 0)\" "
-        "\"$(test -x /opt/doso/ota/bin/doso-ota && grep -a -q DOSO_OTA_LAN_SIGNED_ONLY \"$(readlink -f /opt/doso/ota/bin/doso-ota)\" 2>/dev/null && echo 1 || echo 0)\"",
+        "\"$(test -x /opt/doso/ota/bin/doso-ota && grep -a -q DOSO_OTA_LAN_SIGNED_ONLY \"$(readlink -f /opt/doso/ota/bin/doso-ota)\" 2>/dev/null && echo 1 || echo 0)\" "
+        "\"$(readlink -f /opt/doso/current 2>/dev/null || true)\" "
+        "\"$(curl -s --max-time 2 http://127.0.0.1:5054/health 2>/dev/null | sed -n 's/.*\\\"version\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' | head -n1 || true)\"",
         timeout_s=10,
     )
     chk_map: dict[str, str] = {}
@@ -1446,11 +1486,17 @@ def _install_ota_on_robot(
     else:
         supports_lan = chk_map.get("LAN") == "1"
 
+    resolved_version = resolve_installed_brainstem_version(
+        chk_map.get("HEALTH_VER", ""),
+        chk_map.get("CUR_TARGET", ""),
+        brainstem_version,
+    )
+
     env_content = render_ota_env(
         device_id=device_id,
         model=model,
         hardware_revision=hardware_revision,
-        brainstem_version=brainstem_version,
+        brainstem_version=resolved_version or brainstem_version,
         cloud_url=cloud_url,
         cloud_token=cloud_token,
         supports_lan_signed_only=supports_lan,
@@ -1471,7 +1517,6 @@ def _install_ota_on_robot(
     tmp_pub = f"/tmp/.doso_ota_pub_{tag}"
     tmp_bin = f"/tmp/.doso_ota_bin_{tag}" if need_bin else ""
     tmp_unit = f"/tmp/.doso_ota_unit_{tag}" if need_unit else ""
-    tmp_dropin = f"/tmp/.doso_ota_dropin_{tag}"
     tmp_tmpfiles = f"/tmp/.doso_tmpfiles_{tag}"
     tmp_bs = f"/tmp/.doso_bs_env_{tag}" if removed_bs_keys else ""
 
@@ -1483,8 +1528,6 @@ def _install_ota_on_robot(
         if need_unit:
             with sftp.open(tmp_unit, "wb") as fh:
                 fh.write(OTA_SYSTEMD_UNIT.encode("utf-8"))
-        with sftp.open(tmp_dropin, "wb") as fh:
-            fh.write(OTA_RUNTIME_DROPIN.encode("utf-8"))
         with sftp.open(tmp_tmpfiles, "wb") as fh:
             fh.write(DOSO_TMPFILES_CONF.encode("utf-8"))
         with sftp.open(tmp_env, "wb") as fh:
@@ -1500,15 +1543,16 @@ def _install_ota_on_robot(
         sftp.close()
 
     cleanup_paths = " ".join(
-        shlex.quote(p) for p in (tmp_env, tmp_pub, tmp_bin, tmp_unit, tmp_dropin, tmp_tmpfiles, tmp_bs) if p
+        shlex.quote(p) for p in (tmp_env, tmp_pub, tmp_bin, tmp_unit, tmp_tmpfiles, tmp_bs) if p
     )
     inner_lines = [
         "set -euo pipefail",
         f"trap 'rm -f {cleanup_paths}' EXIT",
-        "install -d -o root -g root -m 0755 /etc/doso /etc/tmpfiles.d /etc/systemd/system/doso-ota.service.d /var/lib/doso-ota /ota/staging /run/doso /opt/doso/releases /opt/doso/ota/bin /opt/doso/components/ota/releases/v0.1.0",
+        "install -d -o root -g root -m 0755 /etc/doso /etc/tmpfiles.d /etc/systemd/system/doso-ota.service.d /var/lib/doso-ota /var/lib/doso-ota/components/brainstem /ota/staging /opt/doso/releases /opt/doso/ota/bin /opt/doso/components/ota/releases/v0.1.0",
         f"install -o root -g root -m 0644 {shlex.quote(tmp_tmpfiles)} /etc/tmpfiles.d/doso.conf",
+        "if getent group sunrise >/dev/null 2>&1; then install -d -m 0775 -o root -g sunrise /run/doso; else sed -i 's/ root sunrise -$/ root root -/' /etc/tmpfiles.d/doso.conf && install -d -m 0775 -o root -g root /run/doso; fi",
         "systemd-tmpfiles --create /etc/tmpfiles.d/doso.conf 2>/dev/null || true",
-        f"install -o root -g root -m 0644 {shlex.quote(tmp_dropin)} /etc/systemd/system/doso-ota.service.d/runtime-dir.conf",
+        "rm -f /etc/systemd/system/doso-ota.service.d/runtime-dir.conf",
     ]
     if tmp_bin:
         inner_lines.extend(
@@ -1524,7 +1568,15 @@ def _install_ota_on_robot(
         )
     else:
         inner_lines.append(
-            "sed -i 's| /run/doso$| -/run/doso|' /etc/systemd/system/doso-ota.service 2>/dev/null || true"
+            "sed -i '/^[[:space:]]*RuntimeDirectory=/d; /^[[:space:]]*RuntimeDirectoryPreserve=/d; s| /run/doso$| -/run/doso|' /etc/systemd/system/doso-ota.service 2>/dev/null || true"
+        )
+    if resolved_version:
+        ver_q = shlex.quote(resolved_version)
+        inner_lines.extend(
+            [
+                f"printf '%s\\n' {ver_q} > /var/lib/doso-ota/current-version.tmp && mv -f /var/lib/doso-ota/current-version.tmp /var/lib/doso-ota/current-version && chmod 0644 /var/lib/doso-ota/current-version",
+                f"printf '%s\\n' {ver_q} > /var/lib/doso-ota/components/brainstem/current-version.tmp && mv -f /var/lib/doso-ota/components/brainstem/current-version.tmp /var/lib/doso-ota/components/brainstem/current-version && chmod 0644 /var/lib/doso-ota/components/brainstem/current-version",
+            ]
         )
     if tmp_bs:
         inner_lines.extend(
@@ -1561,6 +1613,7 @@ def _install_ota_on_robot(
         "installedUnit": need_unit,
         "supportsLanSignedOnly": supports_lan,
         "cleanedBrainstemEnvKeys": removed_bs_keys,
+        "syncedBrainstemVersion": resolved_version,
     }
 
 
