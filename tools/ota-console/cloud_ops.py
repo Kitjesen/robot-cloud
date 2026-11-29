@@ -63,6 +63,16 @@ DEFAULT_EDGE_URL = "https://api-test.dosorobotics.com/functions/v1/firmware-ota"
 DEFAULT_GITHUB_REPO = "Kitjesen/brainstem"
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _GH_CLI_CACHE: tuple[float, str] | None = None
+_GH_CLI_PROBING = False
+_GH_CLI_LOCK = None
+
+
+def _gh_lock():
+    global _GH_CLI_LOCK
+    if _GH_CLI_LOCK is None:
+        import threading
+        _GH_CLI_LOCK = threading.Lock()
+    return _GH_CLI_LOCK
 
 
 def _local_tag(tag: str) -> str:
@@ -261,6 +271,8 @@ def oss_list_objects(
         protect_reason = prot.get(key) or ""
         if not protect_reason and key.startswith("firmware/stable/"):
             protect_reason = "稳定版固件"
+        elif not protect_reason and key.startswith("firmware/bootstrap/"):
+            protect_reason = "离线引导服务"
         ref_label = refs.get(key) or ""
         if not ref_label and refs:
             for pattern_key, label in refs.items():
@@ -284,6 +296,7 @@ def oss_list_objects(
                 "protected": bool(protect_reason),
                 "protectReason": protect_reason,
                 "releaseTag": ref_label,
+                "unused": not bool(protect_reason) and not bool(ref_label),
             }
         )
 
@@ -377,7 +390,11 @@ def oss_delete_object(
     bucket, endpoint, ak_id, ak_secret = _require_oss_cfg(cfg)
     clean_key = validate_oss_key(object_key)
     prot = protected_keys or {}
-    reason = prot.get(clean_key) or ("稳定版固件" if clean_key.startswith("firmware/stable/") else "")
+    reason = prot.get(clean_key) or (
+        "稳定版固件"
+        if clean_key.startswith("firmware/stable/")
+        else ("离线引导服务" if clean_key.startswith("firmware/bootstrap/") else "")
+    )
     if not reason and prot:
         for pattern_key, r_text in prot.items():
             if pattern_key.startswith("rid:") and f"/{pattern_key[4:]}/" in f"/{clean_key}":
@@ -774,18 +791,9 @@ def validate_github_repo(raw_repo: str) -> str:
     return cleaned
 
 
-def resolve_github_token(cfg: dict[str, str]) -> tuple[str, str]:
-    """Return (source, token): 'config' | 'env' | 'gh_cli' | 'none'."""
-    global _GH_CLI_CACHE
-    tok = (cfg.get("DOSO_GITHUB_TOKEN") or "").strip()
-    if tok:
-        return "config", tok
-    env_tok = (cfg.get("GITHUB_TOKEN") or "").strip()
-    if env_tok:
-        return "env", env_tok
+def _probe_gh_cli_token() -> str:
+    global _GH_CLI_CACHE, _GH_CLI_PROBING
     now = time.monotonic()
-    if _GH_CLI_CACHE is not None and (now - _GH_CLI_CACHE[0]) < 120.0:
-        return ("gh_cli", _GH_CLI_CACHE[1]) if _GH_CLI_CACHE[1] else ("none", "")
     try:
         proc = subprocess.run(
             ["gh", "auth", "token"],
@@ -796,7 +804,36 @@ def resolve_github_token(cfg: dict[str, str]) -> tuple[str, str]:
         cli_tok = proc.stdout.strip() if proc.returncode == 0 else ""
     except Exception:
         cli_tok = ""
-    _GH_CLI_CACHE = (now, cli_tok)
+    with _gh_lock():
+        _GH_CLI_CACHE = (now, cli_tok)
+        _GH_CLI_PROBING = False
+    return cli_tok
+
+
+def resolve_github_token(cfg: dict[str, str], *, allow_subprocess: bool = True) -> tuple[str, str]:
+    """Return (source, token): 'config' | 'env' | 'gh_cli' | 'none'."""
+    global _GH_CLI_PROBING
+    tok = (cfg.get("DOSO_GITHUB_TOKEN") or "").strip()
+    if tok:
+        return "config", tok
+    env_tok = (cfg.get("GITHUB_TOKEN") or "").strip()
+    if env_tok:
+        return "env", env_tok
+    now = time.monotonic()
+    with _gh_lock():
+        cached = _GH_CLI_CACHE
+    if cached is not None and (now - cached[0]) < 120.0:
+        return ("gh_cli", cached[1]) if cached[1] else ("none", "")
+    if not allow_subprocess:
+        with _gh_lock():
+            if not _GH_CLI_PROBING:
+                _GH_CLI_PROBING = True
+                import threading
+                threading.Thread(target=_probe_gh_cli_token, daemon=True).start()
+        if cached is not None and cached[1]:
+            return "gh_cli", cached[1]
+        return "none", ""
+    cli_tok = _probe_gh_cli_token()
     return ("gh_cli", cli_tok) if cli_tok else ("none", "")
 
 

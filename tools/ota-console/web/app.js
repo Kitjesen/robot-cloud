@@ -700,7 +700,7 @@
     // Anomalies
     const anomWrap = $("det-anomalies");
     if (!d.anomalies || !d.anomalies.length) {
-      anomWrap.innerHTML = `<div class="anomaly-item" style="border-color:#bbf7d0;background:var(--ok-bg);color:var(--ok-text);"><strong>各项指标正常</strong><span>未检测到硬件、链路或升级异常</span></div>`;
+      anomWrap.innerHTML = `<div class="anomaly-item" style="border-color:var(--ok-border);background:var(--ok-bg);color:var(--ok-text);"><strong>各项指标正常</strong><span>未检测到硬件、链路或升级异常</span></div>`;
     } else {
       anomWrap.innerHTML = d.anomalies
         .map((a) => {
@@ -779,7 +779,103 @@
         })
         .join("");
     }
+    const cmdOut = $("det-cmd-output");
+    if (cmdOut) {
+      cmdOut.textContent = "";
+      cmdOut.classList.add("hidden");
+    }
+    document.querySelectorAll("#det-remote-cmd-btns button").forEach((b) => {
+      b.disabled = !d.otaRegistered;
+    });
+    if (d.otaRegistered) {
+      void loadDeviceCommands(deviceId);
+    } else if ($("det-cmds-list")) {
+      $("det-cmds-list").innerHTML = `<div class="sub-line">设备未登记 OTA，暂无法下发云端远控指令</div>`;
+    }
     openDrawer("drawer-device-detail");
+  }
+
+  const CMD_KIND_LABELS = {
+    collect_logs: "拉取云端日志",
+    ops_tunnel_ensure: "恢复运维隧道",
+    restart_service: "重启服务",
+    status_refresh: "刷新状态",
+    rollback_firmware: "回滚上一版",
+  };
+
+  const CMD_STATUS_MAP = {
+    pending: { label: "待下发", cls: "badge-info" },
+    dispatched: { label: "已送达", cls: "badge-info" },
+    running: { label: "执行中", cls: "badge-warn" },
+    succeeded: { label: "已完成", cls: "badge-ok" },
+    failed: { label: "失败", cls: "badge-err" },
+    cancelled: { label: "已取消", cls: "badge-neutral" },
+    expired: { label: "已超时", cls: "badge-neutral" },
+  };
+
+  let detCmdPollTimer = null;
+
+  async function loadDeviceCommands(deviceId, silent = false) {
+    const box = $("det-cmds-list");
+    if (!box) return;
+    if (detCmdPollTimer) {
+      clearTimeout(detCmdPollTimer);
+      detCmdPollTimer = null;
+    }
+    if (!silent) box.innerHTML = `<div class="sub-line">加载远控指令…</div>`;
+    try {
+      const items = await apiFetch(`/api/devices/${encodeURIComponent(deviceId)}/commands`);
+      if (STATE.detailDeviceId !== deviceId) return;
+      STATE.detailCommands = Array.isArray(items) ? items : [];
+      if (!STATE.detailCommands.length) {
+        box.innerHTML = `<div class="sub-line">暂无云端远控记录</div>`;
+        return;
+      }
+      box.innerHTML = STATE.detailCommands
+        .slice(0, 8)
+        .map((c) => {
+          const st = CMD_STATUS_MAP[c.status] || { label: c.status, cls: "badge-neutral" };
+          const label = CMD_KIND_LABELS[c.kind] || c.kind;
+          const extra = c.unit ? ` · ${c.unit}` : c.component ? ` · ${c.component}` : "";
+          const canCancel = c.status === "pending" || c.status === "dispatched";
+          const hasOut = Boolean(c.output || c.error);
+          return `
+            <div class="det-job-row">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <strong>${esc(label)}</strong>
+                  <span class="sub-line mono">${esc(extra)}</span>
+                  <span class="badge ${st.cls}">${esc(st.label)}</span>
+                </div>
+                <div class="sub-line">${esc(formatTime(c.updatedAtMs || c.createdAtMs))}${
+            c.error ? ` · ${esc(c.error)}` : ""
+          }</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                ${
+                  hasOut
+                    ? `<button class="btn btn-sm btn-ghost" data-view-cmd-out="${esc(c.commandId)}" type="button">查看输出</button>`
+                    : ""
+                }
+                ${
+                  canCancel
+                    ? `<button class="btn btn-sm btn-danger" data-cancel-cmd="${esc(c.commandId)}" type="button">取消</button>`
+                    : ""
+                }
+              </div>
+            </div>`;
+        })
+        .join("");
+
+      const hasPending = STATE.detailCommands.some((c) => c.status === "pending" || c.status === "dispatched" || c.status === "running");
+      if (hasPending && !$("drawer-device-detail").classList.contains("hidden")) {
+        detCmdPollTimer = setTimeout(() => {
+          void loadDeviceCommands(deviceId, true);
+        }, 4000);
+      }
+    } catch (err) {
+      if (!silent) box.innerHTML = `<div class="sub-line">${esc(err.message)}</div>`;
+    }
   }
 
   async function jumpToOpsTunnel(port) {
@@ -867,16 +963,51 @@
     tbody.innerHTML = filtered
       .map((r) => {
         const typeLabel = ARTIFACT_LABELS[r.artifactType] || r.artifactType || "核心固件";
-        const extra = r.policySlot ? ` · ${r.policySlot}` : r.component ? ` · ${r.component}` : "";
+        const bundleItems = Array.isArray(r.bundleItems) ? r.bundleItems : [];
+        const extra = r.artifactType === "release_bundle" && bundleItems.length
+          ? ` · ${bundleItems.length} 项`
+          : r.policySlot
+            ? ` · ${r.policySlot}`
+            : r.component
+              ? ` · ${r.component}`
+              : "";
         const chCls = r.channel === "stable" ? "badge-ok" : "badge-neutral";
+        const adminOnlyComp = new Set(["ota", "bootloader", "mcu", "fw-esp32", "fw-bms", "hardware"]);
+        const hasAdminBundleItem = bundleItems.some((item) => {
+          const comp = String(item.component || "").toLowerCase();
+          return adminOnlyComp.has(comp) || comp.startsWith("fw-");
+        });
+        const isPublicStable =
+          r.channel === "stable" &&
+          (!r.component || !adminOnlyComp.has(String(r.component).toLowerCase())) &&
+          !hasAdminBundleItem;
+        const reqEntries = r.requires && typeof r.requires === "object" ? Object.entries(r.requires) : [];
+        const metaBadges = [];
+        if (r.minAppVersion) {
+          metaBadges.push(`<span class="badge badge-warn" style="margin-left:4px;">App ≥ v${esc(r.minAppVersion)}</span>`);
+        }
+        if (reqEntries.length) {
+          const reqStr = reqEntries.map(([k, v]) => `${k}≥${v}`).join(", ");
+          metaBadges.push(`<span class="badge badge-neutral" style="margin-left:4px;" title="组件依赖">${esc(reqStr)}</span>`);
+        }
+        const subParts = [];
+        if (r.artifactSha256) subParts.push(r.artifactSha256.slice(0, 12));
+        if (bundleItems.length) {
+          subParts.push(bundleItems.map((it) => `${it.component} v${it.version}`).join(" + "));
+        }
+        if (r.changelog) subParts.push(String(r.changelog).slice(0, 48));
         return `
           <tr>
             <td>
               <div class="mono">${esc(r.releaseId)}</div>
-              <div class="sub-line mono">${esc((r.artifactSha256 || "").slice(0, 12))}</div>
+              <div class="sub-line mono">${esc(subParts.join(" · "))}</div>
             </td>
             <td>${esc(typeLabel + extra)}</td>
-            <td><span class="badge ${chCls}">${esc(r.channel)}</span></td>
+            <td>
+              <span class="badge ${chCls}">${esc(r.channel)}</span>
+              ${isPublicStable ? `<span class="badge badge-info" style="margin-left:4px;">App 公开</span>` : ""}
+              ${metaBadges.join("")}
+            </td>
             <td>${esc(r.version)}</td>
             <td class="mono">${esc(r.sequence)}</td>
             <td>${esc(formatBytes(r.artifactSizeBytes))}</td>
@@ -1082,18 +1213,18 @@
     }
   }
 
-  async function refreshAll(silent = false, force = false) {
-    const btn = $("btn-refresh");
-    const icon = btn.querySelector("svg");
-    if (!silent) icon.classList.add("spin");
-    try {
-      const qs = force ? "?force=1" : silent ? "?light=1" : "";
-      const ov = await apiFetch(`/api/overview${qs}`);
-      STATE.overview = ov;
-      renderConnectionStatus(ov);
-      renderMetrics(ov);
+  const OVERVIEW_CACHE_KEY = "doso_ota_overview_v1";
+  let swasHydrateTimer = null;
+
+  function applyOverviewToDom(ov, deferInactive = false) {
+    STATE.overview = ov;
+    renderConnectionStatus(ov);
+    renderMetrics(ov);
+    const renderActiveOnly = () => {
       renderTrackedJobs(ov.trackedJobs);
       renderDevices(ov);
+    };
+    const renderRest = () => {
       renderJobsHistory(ov);
       renderReleases(ov.releases);
       renderRollouts(ov.rollouts);
@@ -1102,8 +1233,69 @@
       if (STATE.detailDeviceId && !$("drawer-device-detail").classList.contains("hidden")) {
         openDeviceDetailDrawer(STATE.detailDeviceId);
       }
+    };
+    if (deferInactive && STATE.view === "devices") {
+      renderActiveOnly();
+      const schedule = typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame
+        : (fn) => setTimeout(fn, 0);
+      schedule(renderRest);
+    } else {
+      renderActiveOnly();
+      renderRest();
+    }
+  }
+
+  function hydrateCachedOverview() {
+    try {
+      const raw = sessionStorage.getItem(OVERVIEW_CACHE_KEY);
+      if (!raw) {
+        const tbody = $("devices-tbody");
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">加载中…</td></tr>`;
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && parsed.config) {
+        applyOverviewToDom(parsed, true);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  async function refreshAll(silent = false, force = false, fast = false) {
+    const btn = $("btn-refresh");
+    const icon = btn.querySelector("svg");
+    if (!silent) icon.classList.add("spin");
+    if (swasHydrateTimer) {
+      clearTimeout(swasHydrateTimer);
+      swasHydrateTimer = null;
+    }
+    try {
+      const qs = force ? "?force=1" : fast ? "?fast=1" : silent ? "?light=1" : "";
+      const ov = await apiFetch(`/api/overview${qs}`);
+      applyOverviewToDom(ov, fast);
+      try {
+        sessionStorage.setItem(OVERVIEW_CACHE_KEY, JSON.stringify(ov));
+      } catch {
+        // Ignore quota errors.
+      }
       scheduleJobPolling();
+      if (fast && (ov.swasPending || ov.androidPending)) {
+        swasHydrateTimer = setTimeout(() => {
+          swasHydrateTimer = null;
+          void refreshAll(true, false, false);
+        }, 1200);
+      }
     } catch (err) {
+      if (!STATE.overview) {
+        const dot = $("conn-dot");
+        const label = $("conn-label");
+        if (dot) dot.className = "dot dot-err";
+        if (label) label.textContent = "连接异常";
+        const tbody = $("devices-tbody");
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">加载失败，请点击右上角「刷新」重试</td></tr>`;
+      }
       if (!silent) toast(err.message, "err");
     } finally {
       icon.classList.remove("spin");
@@ -1143,29 +1335,43 @@
       .filter(
         (r) =>
           r.artifactType === "brainstem_release" ||
+          r.artifactType === "policy_package" ||
           (r.artifactType === "component_release" && r.component !== "ota")
       )
       .sort((a, b) => Number(b.sequence || 0) - Number(a.sequence || 0));
 
     const box = $("bundle-source-list");
     if (!eligible.length) {
-      box.innerHTML = `<div class="sub-line">暂无可合成的组件版本</div>`;
+      box.innerHTML = `<div class="sub-line">暂无可合成的组件或策略版本</div>`;
     } else {
       box.innerHTML = eligible
-        .map(
-          (r) => `
+        .map((r) => {
+          const badgeLabel =
+            r.artifactType === "policy_package"
+              ? `策略 · ${r.policySlot || "default"}`
+              : r.artifactType === "component_release"
+                ? `组件 · ${r.component || "unknown"}`
+                : "核心 · brainstem";
+          const appReqTag = r.minAppVersion
+            ? `<span class="badge badge-warn">App≥${esc(r.minAppVersion)}</span>`
+            : "";
+          return `
           <label class="check-row">
-            <input type="checkbox" value="${esc(r.releaseId)}" />
+            <input type="checkbox" value="${esc(r.releaseId)}" data-min-app="${esc(r.minAppVersion || "")}" />
             <span class="mono">${esc(r.releaseId)}</span>
-            <span class="badge badge-neutral">${esc(r.component || "brainstem")}</span>
+            <span class="badge badge-neutral">${esc(badgeLabel)}</span>
             <span class="sub-line">v${esc(r.version)}</span>
-          </label>`
-        )
+            ${appReqTag}
+          </label>`;
+        })
         .join("");
     }
     $("bnd-version").value = "1.0.0";
     $("bnd-sequence").value = String(maxSeq + 1);
     $("bnd-release-id").value = `bundle-1.0.0-${$("bnd-channel").value}-s${maxSeq + 1}`;
+    if ($("bnd-min-app-version")) $("bnd-min-app-version").value = "";
+    if ($("bnd-requires")) $("bnd-requires").value = "";
+    if ($("bnd-changelog")) $("bnd-changelog").value = "";
     openDrawer("drawer-bundle");
   }
 
@@ -1286,12 +1492,85 @@
       .join("");
   }
 
+  async function loadOpsCanConfig(silent = false) {
+    const meta = $("ops-can-meta");
+    const chips = $("ops-can-ifaces");
+    if (!meta || !chips) return;
+    try {
+      const data = await apiFetch("/api/ops/can/get", { json: { target: currentOpsTarget() } });
+      const m = data.mapping || {};
+      if (m.fr) $("ops-can-fr").value = m.fr;
+      if (m.fl) $("ops-can-fl").value = m.fl;
+      if (m.rr) $("ops-can-rr").value = m.rr;
+      if (m.rl) $("ops-can-rl").value = m.rl;
+      const srcLabel = data.source === "env" ? "环境变量" : data.source === "yaml" ? "硬件配置" : "默认映射";
+      meta.textContent = `${m.fr || "—"},${m.fl || "—"},${m.rr || "—"},${m.rl || "—"} · 来源：${srcLabel}`;
+      const ifaces = data.interfaces || [];
+      if (!ifaces.length) {
+        chips.innerHTML = `<span class="sub-line">未检测到在线 CAN 网卡</span>`;
+      } else {
+        chips.innerHTML = ifaces
+          .map((it) => {
+            const cls = it.state === "UP" ? "badge-ok" : "badge-warn";
+            const aliasTxt = it.alias ? ` · ${esc(it.alias)}` : "";
+            return `<span class="badge ${cls} mono">${esc(it.iface)} ${esc(it.state)}${aliasTxt}</span>`;
+          })
+          .join("");
+      }
+      if (!silent) toast("已读取机载 CAN 映射", "ok");
+    } catch (err) {
+      meta.textContent = "读取失败";
+      if (!silent) toast(err.message, "err");
+    }
+  }
+
+  async function saveOpsCanConfig() {
+    if (!STATE.opsConnected) {
+      toast("请先连接机器狗", "err");
+      return;
+    }
+    const mapping = {
+      fr: $("ops-can-fr").value,
+      fl: $("ops-can-fl").value,
+      rr: $("ops-can-rr").value,
+      rl: $("ops-can-rl").value,
+    };
+    const vals = [mapping.fr, mapping.fl, mapping.rr, mapping.rl];
+    if (new Set(vals).size !== 4) {
+      toast("四条腿的 CAN 通道不能重复", "err");
+      return;
+    }
+    const restart = Boolean($("ops-can-restart")?.checked);
+    const label = `FR=${mapping.fr}, FL=${mapping.fl}, RR=${mapping.rr}, RL=${mapping.rl}`;
+    const confirmMsg = restart
+      ? `确认将 CAN 映射保存为 ${label} 并重启主控？`
+      : `确认将 CAN 映射保存为 ${label}（不重启主控）？`;
+    if (!window.confirm(confirmMsg)) return;
+
+    const btn = $("btn-ops-can-save");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/ops/can/set", {
+        json: { target: currentOpsTarget(), mapping, restartBrainstem: restart },
+      });
+      const h = res.health || {};
+      const onlineOk = h.onlineMask === 65535 ? " · 16轴在线" : "";
+      toast(`CAN 映射已保存 (${res.envValue})${onlineOk}`, "ok");
+      await loadOpsStatus();
+      await loadOpsCanConfig(true);
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function connectOpsRobot() {
     const btn = $("btn-ops-connect");
     btn.disabled = true;
     try {
       await loadOpsStatus();
-      await loadOpsFiles(STATE.opsPath);
+      await Promise.all([loadOpsFiles(STATE.opsPath), loadOpsCanConfig(true)]);
       toast("已连接机器狗", "ok");
     } catch (err) {
       toast(err.message, "err");
@@ -1474,7 +1753,10 @@
       model: $("pub-model").value.trim(),
       hardwareRevision: $("pub-hw").value.trim(),
       minBattery: Number($("pub-min-battery").value || 20),
+      minAppVersion: $("pub-min-app-version")?.value.trim() || "",
+      requires: $("pub-requires")?.value.trim() || "",
       objectKey: $("pub-object-key").value.trim(),
+      changelog: $("pub-changelog")?.value.trim() || "",
       overwrite: $("pub-overwrite").checked,
       dryRun,
     };
@@ -1489,6 +1771,14 @@
     try {
       const res = await apiFetch("/api/releases/publish", { json: payload });
       renderSteps(resultEl, res.steps, dryRun ? "预检通过，未修改云端状态" : `版本 ${res.releaseId} 已就绪`);
+      if (!dryRun && res.releaseId) {
+        const actions = document.createElement("div");
+        actions.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;";
+        actions.innerHTML = `
+          <button class="btn btn-primary btn-sm" type="button" data-quick-push-release="${esc(res.releaseId)}">立即推送测试机</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-quick-rollout-release="${esc(res.releaseId)}">创建灰度</button>`;
+        resultEl.appendChild(actions);
+      }
       toast(dryRun ? "预检通过" : `版本 ${res.releaseId} 发布成功`, "ok");
       if (!dryRun) {
         await refreshAll(true);
@@ -1901,10 +2191,28 @@
     $("oss-bucket-meta").textContent = `${data.bucket || ""}${data.endpoint ? ` · ${data.endpoint}` : ""}`;
     if ($("tab-count-oss")) $("tab-count-oss").textContent = String(data.totalCount || 0);
 
+    const unusedList = objects.filter((obj) => !obj.protected && !obj.releaseTag);
+    const unusedBytes = unusedList.reduce((sum, obj) => sum + Number(obj.sizeBytes || 0), 0);
+    const cleanupBtn = $("btn-oss-cleanup");
+    if (cleanupBtn) {
+      cleanupBtn.disabled = unusedList.length === 0;
+      cleanupBtn.textContent = unusedList.length > 0
+        ? `清理闲置包 (${unusedList.length} · ${formatBytes(unusedBytes)})`
+        : "无闲置包";
+    }
+
     const q = ($("oss-search").value || "").trim().toLowerCase();
     const filtered = objects.filter((obj) => {
       if (STATE.ossFilter === "protected" && !obj.protected) return false;
-      if (STATE.ossFilter !== "all" && STATE.ossFilter !== "protected" && obj.category !== STATE.ossFilter) return false;
+      if (STATE.ossFilter === "unused" && (obj.protected || obj.releaseTag)) return false;
+      if (
+        STATE.ossFilter !== "all" &&
+        STATE.ossFilter !== "protected" &&
+        STATE.ossFilter !== "unused" &&
+        obj.category !== STATE.ossFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         String(obj.key || "").toLowerCase().includes(q) ||
@@ -2098,10 +2406,12 @@
         $("prov-serial").value = res.suggestedSerial || "";
         $("prov-tunnel-port").value = String(res.suggestedTunnelPort || 22004);
         $("prov-device-id").value = res.existingValidUuid || res.suggestedUuid || "";
+        const missing = Array.isArray(res.missingComponents) ? res.missingComponents : [];
+        const autoNote = missing.length ? ` · 待补齐：${missing.join("、")}` : " · 组件齐全";
         summary.textContent = res.alreadyProvisioned
-          ? `已存在身份 ${res.existingValidUuid} · ${res.hardwareRevision}`
-          : `${res.hostname} · ${res.hardwareRevision} · ${res.brainstemVersion || "就绪"}`;
-        toast("探测成功，已自动填充推荐参数", "ok");
+          ? `已登记 ${res.suggestedSerial || res.existingValidUuid.slice(0, 8)} · ${res.hardwareRevision}${autoNote}`
+          : `${res.hostname} · ${res.hardwareRevision}${autoNote}`;
+        toast("探测完成", "ok");
       } catch (err) {
         summary.textContent = err.message;
         toast(err.message, "err");
@@ -2401,6 +2711,64 @@
       }
     });
 
+    $("btn-det-cmds-refresh")?.addEventListener("click", () => {
+      if (STATE.detailDeviceId) void loadDeviceCommands(STATE.detailDeviceId);
+    });
+    $("det-remote-cmd-btns")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-remote-cmd]");
+      if (!btn || !STATE.detailDeviceId) return;
+      const kind = btn.dataset.remoteCmd;
+      const unit = btn.dataset.remoteUnit || "";
+      if (kind === "rollback_firmware") {
+        if (!confirm("确认下发远程回滚指令？机器狗将在电机失能后切换回上一版本并重启主控。")) return;
+      } else if (kind === "restart_service" && unit === "doso-brainstem.service") {
+        if (!confirm("确认远程重启主控服务？（若电机处于使能状态，机端会自动拒绝重启）")) return;
+      }
+      btn.disabled = true;
+      try {
+        const body = { kind };
+        if (unit) body.unit = unit;
+        if (kind === "collect_logs") body.lines = 120;
+        if (kind === "rollback_firmware") body.component = "brainstem";
+        await apiFetch(`/api/devices/${encodeURIComponent(STATE.detailDeviceId)}/commands`, {
+          method: "POST",
+          json: body,
+        });
+        toast("远控指令已入队，等待机器狗轮询执行", "ok");
+        await loadDeviceCommands(STATE.detailDeviceId);
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $("det-cmds-list")?.addEventListener("click", async (e) => {
+      const viewBtn = e.target.closest("[data-view-cmd-out]");
+      if (viewBtn) {
+        const cmd = (STATE.detailCommands || []).find((c) => c.commandId === viewBtn.dataset.viewCmdOut);
+        const box = $("det-cmd-output");
+        if (cmd && box) {
+          box.textContent = cmd.output || cmd.error || "无输出";
+          box.classList.remove("hidden");
+        }
+        return;
+      }
+      const cancelBtn = e.target.closest("[data-cancel-cmd]");
+      if (!cancelBtn || !STATE.detailDeviceId) return;
+      cancelBtn.disabled = true;
+      try {
+        await apiFetch(
+          `/api/devices/${encodeURIComponent(STATE.detailDeviceId)}/commands/${encodeURIComponent(cancelBtn.dataset.cancelCmd)}/cancel`,
+          { method: "POST", json: {} }
+        );
+        toast("已取消远控指令", "ok");
+        await loadDeviceCommands(STATE.detailDeviceId);
+      } catch (err) {
+        toast(err.message, "err");
+        cancelBtn.disabled = false;
+      }
+    });
+
     // Persisted Jobs History View Events
     document.querySelectorAll("#jobs-filter-chips .filter-pill").forEach((b) => {
       b.addEventListener("click", () => {
@@ -2624,6 +2992,30 @@
 
     // OSS Storage Events
     $("btn-oss-refresh").addEventListener("click", () => loadOssObjects(false));
+    $("btn-oss-cleanup")?.addEventListener("click", async () => {
+      const objects = STATE.ossData?.objects || [];
+      const unusedList = objects.filter((obj) => !obj.protected && !obj.releaseTag);
+      if (!unusedList.length) {
+        toast("当前没有可清理的闲置包", "info");
+        return;
+      }
+      const totalBytes = unusedList.reduce((sum, obj) => sum + Number(obj.sizeBytes || 0), 0);
+      const ok = window.confirm(
+        `确认清理 ${unusedList.length} 个未被引用的闲置对象（可释放 ${formatBytes(totalBytes)}）？线上固件、App 安装包与离线引导服务均受保护不会被删除。`
+      );
+      if (!ok) return;
+      const btn = $("btn-oss-cleanup");
+      btn.disabled = true;
+      btn.textContent = "清理中…";
+      try {
+        const res = await apiFetch("/api/cloud/oss/cleanup-unused", { json: {} });
+        toast(`已清理 ${res.deletedCount} 个闲置对象，释放 ${formatBytes(res.deletedBytes)}`, "ok");
+        await loadOssObjects(true);
+      } catch (err) {
+        toast(err.message, "err");
+        renderOssObjects();
+      }
+    });
     $("oss-search").addEventListener("input", () => renderOssObjects());
     document.querySelectorAll("#oss-filter-chips .filter-pill").forEach((b) => {
       b.addEventListener("click", () => {
@@ -2844,6 +3236,9 @@
             sequence: Number($("bnd-sequence").value),
             channel: $("bnd-channel").value,
             sourceReleaseIds: checked,
+            minAppVersion: $("bnd-min-app-version")?.value.trim() || "",
+            requires: $("bnd-requires")?.value.trim() || "",
+            changelog: $("bnd-changelog")?.value.trim() || "",
           },
         });
         toast(`整机包 ${rel.releaseId} 已生成`, "ok");
@@ -2908,6 +3303,19 @@
     });
     $("btn-ops-scan").addEventListener("click", () => scanOpsTunnels(false));
     $("btn-ops-connect").addEventListener("click", () => connectOpsRobot());
+    $("btn-ops-can-reload")?.addEventListener("click", () => loadOpsCanConfig(false));
+    $("btn-ops-can-save")?.addEventListener("click", () => saveOpsCanConfig());
+    $("ops-can-section")?.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-can-preset]");
+      if (!chip) return;
+      const parts = String(chip.dataset.canPreset || "").split(",");
+      if (parts.length === 4) {
+        $("ops-can-fr").value = parts[0];
+        $("ops-can-fl").value = parts[1];
+        $("ops-can-rr").value = parts[2];
+        $("ops-can-rl").value = parts[3];
+      }
+    });
 
     $("ops-services-tbody").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-svc-unit]");
@@ -3169,6 +3577,19 @@
       e.preventDefault();
       submitRobotPublish(false);
     });
+    $("robot-publish-result").addEventListener("click", (e) => {
+      const pushBtn = e.target.closest("[data-quick-push-release]");
+      if (pushBtn) {
+        closeDrawer("drawer-publish");
+        openPushDrawer({ releaseId: pushBtn.dataset.quickPushRelease });
+        return;
+      }
+      const roBtn = e.target.closest("[data-quick-rollout-release]");
+      if (roBtn) {
+        closeDrawer("drawer-publish");
+        openRolloutDrawer(roBtn.dataset.quickRolloutRelease);
+      }
+    });
 
     // Push Job & Rollout Forms
     $("push-job-form").addEventListener("submit", async (e) => {
@@ -3321,6 +3742,47 @@
       }
     });
 
+    $("btn-cfg-export")?.addEventListener("click", async () => {
+      if (!window.confirm("导出的配置文件包含云端令牌与存储密钥，请仅在团队内部流转。确认导出？")) return;
+      try {
+        const bundle = await apiFetch("/api/config/export");
+        const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "doso-ota-console-config.json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast("配置已导出", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-cfg-import")?.addEventListener("click", () => $("cfg-import-input")?.click());
+    $("cfg-import-input")?.addEventListener("change", async () => {
+      const file = $("cfg-import-input").files?.[0];
+      $("cfg-import-input").value = "";
+      if (!file) return;
+      try {
+        const text = await file.text();
+        let payload;
+        if (file.name.toLowerCase().endsWith(".json") || text.trim().startsWith("{")) {
+          payload = JSON.parse(text);
+        } else {
+          payload = { envText: text };
+        }
+        const res = await apiFetch("/api/config/import", { json: payload });
+        populateSettingsForm(res.config);
+        toast(`已导入 ${res.importedKeys?.length || 0} 项配置`, "ok");
+        await refreshAll(true);
+      } catch (err) {
+        toast(err.message || "导入失败", "err");
+      }
+    });
+
     $("btn-test-conn").addEventListener("click", async () => {
       const box = $("conn-test-result");
       box.innerHTML = "正在检测连接…";
@@ -3353,6 +3815,7 @@
   }
 
   bindEvents();
-  refreshAll(false);
+  hydrateCachedOverview();
+  refreshAll(false, false, true);
   loadLocalArtifacts();
 })();

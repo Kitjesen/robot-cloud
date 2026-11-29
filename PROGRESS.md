@@ -1,5 +1,11 @@
 # 云端系统：当前进度与产品推进
 
+## 2026-11-27 3 号机云端状态上报打通与 App ↔ 云端 OTA 闭环
+
+3 号机（`13131313-1313-4131-8131-131313131313`，`THUNDER-DEV-003`）已完成 `doso-cloud-link` 安装、机端独立密钥生成与现网 MQTT CA 证书签发、Supabase 绑定开启上报（研发归属账号）及 ECS `8.153.169.177` 公钥/ACL 登记。实测 `doso-cloud-link` `cloud_connected`，ECS 网关 `/status/latest` 返回 `HTTP 200`（`reachable=true`、`fresh=true`、`CMS_STATE_KIND_GROUNDED`、`motorOutputEnabled=false`），Supabase `private.device_remote_state` 实时持续同步（`last_seq=1388`）。
+
+App ↔ 云端 ↔ 机器狗 OTA 升级通道已上线：在 `doso-app` 新增并部署 Supabase Edge Function `firmware-ota`（SWAS `47.103.89.137` 完成 Compose/Envoy/Nginx 叠层上线，公网返回预期 `401 missing_authorization`，既有接口无损），后端强校验普通用户仅可见/触发整机、主控、步态与语音升级、屏蔽 `fw-esp32`/`fw-bms`/`ota`（仅管理员可见）；App 端已上线真实 `FirmwareUpdateScreen` 与 `firmwareOta` 服务（`npx tsc --noEmit` 零错、Node 单测 3/3 通过）。待用真机 App 登录账号实点一次 `sequence > 202` 新发布包做最终 UI 验收。详情见 [3 号机云端状态与 App OTA 交付记录](docs/DOG3_CLOUD_AND_APP_OTA_20261127.md)。
+
 ## 2026-11-26 研发机 1 状态链路恢复与 443 WSS 反向运维通道（3 号机端到端验收）
 
 OTA 正式生产域名切流已于同日完成上线：在阿里云 ESA 与云解析补齐 `api.dosorobotics.com -> 47.103.89.137` A 记录（仅 DNS 模式），签发 Let's Encrypt 证书（有效期至 `2027-02-24`），并启用最小暴露面 Nginx 配置 `/etc/nginx/sites-available/doso-api-prod-ota`（仅反代 `/ota/` → `127.0.0.1:8140`，其余路径返回 `404`）。3 号机（`192.168.66.13`）已迁移至 `https://api.dosorobotics.com/ota` 并完成 `policy_package` 实包验收（Job `a8e1835d-dd45-4ab3-87a1-636a2a46bb72`，`sequence=202`，`724,464 B`，`phase=succeeded`，`motor_output_enabled=false`，`vbus_min_v=53.27V`，零重启）。同日将工具脚本与模板默认 OTA 域名同步切换为 `https://api.dosorobotics.com/ota`，并整理交接手册见 [OTA 与机器狗项目交接手册](docs/HANDOVER_OTA_AND_ROBOT_20261126.md) 与 [OTA 生产运维手册](docs/OTA_PRODUCTION_RUNBOOK.md)。

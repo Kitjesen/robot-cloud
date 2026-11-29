@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 import webbrowser
 from http import HTTPStatus
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,9 @@ CONFIG_KEYS = (
     "DOSO_ECS_REGION",
     "DOSO_ECS_ACCESS_KEY_ID",
     "DOSO_ECS_ACCESS_KEY_SECRET",
+    "DOSO_MQTT_CA_CERT",
+    "DOSO_MQTT_CA_KEY",
+    "DOSO_GATEWAY_SIGNING_PUB",
     "DOSO_DEFAULT_OWNER_EMAIL",
     "DOSO_GITHUB_REPO",
     "DOSO_GITHUB_TOKEN",
@@ -112,6 +116,9 @@ DEFAULT_CONFIG: dict[str, str] = {
     "DOSO_ECS_REGION": "cn-shanghai",
     "DOSO_ECS_ACCESS_KEY_ID": "",
     "DOSO_ECS_ACCESS_KEY_SECRET": "",
+    "DOSO_MQTT_CA_CERT": "",
+    "DOSO_MQTT_CA_KEY": "",
+    "DOSO_GATEWAY_SIGNING_PUB": "",
     "DOSO_DEFAULT_OWNER_EMAIL": "995632531@qq.com",
     "DOSO_GITHUB_REPO": "Kitjesen/brainstem",
     "DOSO_GITHUB_TOKEN": "",
@@ -207,7 +214,7 @@ class ConfigStore:
         with self._lock:
             return self._effective_unlocked()
 
-    def public_view(self) -> dict[str, Any]:
+    def public_view(self, *, probe_gh_cli: bool = True) -> dict[str, Any]:
         cfg = self.effective()
         token = cfg["DOSO_RELEASE_API_TOKEN"]
         ak_id = cfg["DOSO_OSS_ACCESS_KEY_ID"]
@@ -216,7 +223,9 @@ class ConfigStore:
         ecs_ak_id = cfg["DOSO_ECS_ACCESS_KEY_ID"]
         ecs_ak_sec = cfg["DOSO_ECS_ACCESS_KEY_SECRET"]
         gh_token = cfg["DOSO_GITHUB_TOKEN"]
-        gh_auth_source, gh_resolved = cloud_ops.resolve_github_token(cfg)
+        gh_auth_source, gh_resolved = cloud_ops.resolve_github_token(
+            cfg, allow_subprocess=probe_gh_cli
+        )
         jump_key_auto = (Path.home() / ".ssh" / "inovxio_deploy").is_file()
         return {
             "cloudUrl": cfg["DOSO_OTA_CLOUD_URL"],
@@ -311,6 +320,70 @@ class ConfigStore:
                     pass
             self._file_values = next_vals
         return self.public_view()
+
+    def export_bundle(self) -> dict[str, Any]:
+        cfg = self.effective()
+        return {
+            "format": "doso-ota-console-config",
+            "version": 1,
+            "exportedAtMs": int(time.time() * 1000),
+            "config": {key: cfg.get(key, "") for key in CONFIG_KEYS},
+        }
+
+    def import_bundle(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_cfg: dict[str, str] = {}
+        if isinstance(payload.get("config"), dict):
+            for key, val in payload["config"].items():
+                if key in CONFIG_KEYS and val is not None:
+                    raw_cfg[key] = str(val).strip()
+        elif isinstance(payload.get("envText"), str):
+            for raw_line in payload["envText"].splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                if k in CONFIG_KEYS:
+                    raw_cfg[k] = v
+        else:
+            for key, val in payload.items():
+                if key in CONFIG_KEYS and val is not None:
+                    raw_cfg[key] = str(val).strip()
+
+        if not raw_cfg:
+            raise ops.OpsError("未检测到有效的配置项")
+
+        if raw_cfg.get("DOSO_OTA_CLOUD_URL"):
+            url_val = raw_cfg["DOSO_OTA_CLOUD_URL"]
+            if not url_val.startswith(("http://", "https://")):
+                raise ops.OpsError("云端地址必须以 http:// 或 https:// 开头")
+            raw_cfg["DOSO_OTA_CLOUD_URL"] = url_val.rstrip("/")
+
+        replace_all = bool(payload.get("replaceAll", False))
+        imported_keys: list[str] = []
+        with self._lock:
+            next_vals = {} if replace_all else dict(self._file_values)
+            for key in CONFIG_KEYS:
+                if key not in raw_cfg:
+                    continue
+                val = raw_cfg[key]
+                if val != "" or replace_all:
+                    next_vals[key] = val
+                    imported_keys.append(key)
+            ops.atomic_write_bytes(self.path, serialize_env_file(next_vals))
+            if os.name != "nt":
+                try:
+                    os.chmod(self.path, 0o600)
+                except OSError:
+                    pass
+            self._file_values = next_vals
+        return {
+            "importedKeys": imported_keys,
+            "config": self.public_view(),
+        }
 
 
 class UploadStore:
@@ -445,6 +518,8 @@ def raw_http_json(
         return err.code, parsed
     except urllib.error.URLError as err:
         raise ops.OpsError(f"无法连接云端服务: {err.reason}") from err
+    except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as err:
+        raise ops.OpsError(f"云端请求超时或中断: {err}") from err
 
 
 def detect_local_artifacts() -> dict[str, list[dict[str, Any]]]:
@@ -621,12 +696,109 @@ class ConsoleContext:
         self.allow_remote = allow_remote
         self._cache_lock = threading.Lock()
         self._swas_cache: tuple[float, dict[str, Any]] | None = None
+        self._swas_refreshing = False
         self._android_cache: tuple[float, dict[str, Any]] | None = None
+        self._android_refreshing = False
+        self._overview_cache: tuple[float, dict[str, Any]] | None = None
+        self._overview_refreshing = False
 
     def invalidate_caches(self) -> None:
         with self._cache_lock:
             self._swas_cache = None
             self._android_cache = None
+            self._overview_cache = None
+
+    def invalidate_overview_cache(self) -> None:
+        with self._cache_lock:
+            self._android_cache = None
+            self._overview_cache = None
+
+    def _trigger_android_refresh_async(self, cfg: dict[str, str]) -> None:
+        with self._cache_lock:
+            if self._android_refreshing:
+                return
+            self._android_refreshing = True
+
+        base_url = cfg["DOSO_OTA_CLOUD_URL"]
+
+        def _worker() -> None:
+            fresh_android: dict[str, Any] = {ch: None for ch in ANDROID_CHANNELS}
+            try:
+                def _fetch_ch(ch: str) -> tuple[str, Any]:
+                    try:
+                        st_a, body_a = raw_http_json(
+                            base_url,
+                            "GET",
+                            f"/v1/apps/android/latest?channel={urllib.parse.quote(ch)}&version_code=0",
+                            token=None,
+                            timeout_s=10,
+                        )
+                        return ch, (body_a if st_a == 200 else None)
+                    except ops.OpsError:
+                        return ch, None
+
+                with ThreadPoolExecutor(max_workers=len(ANDROID_CHANNELS)) as pool:
+                    for ch, val in pool.map(_fetch_ch, ANDROID_CHANNELS):
+                        fresh_android[ch] = val
+            finally:
+                with self._cache_lock:
+                    self._android_cache = (time.monotonic(), fresh_android)
+                    self._android_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _trigger_overview_refresh_async(self) -> None:
+        with self._cache_lock:
+            if self._overview_refreshing:
+                return
+            self._overview_refreshing = True
+
+        def _worker() -> None:
+            try:
+                self.get_overview(force=False, light=True, fast=False)
+            except Exception:
+                pass
+            finally:
+                with self._cache_lock:
+                    self._overview_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _trigger_swas_refresh_async(self, cfg: dict[str, str]) -> None:
+        with self._cache_lock:
+            if self._swas_refreshing:
+                return
+            self._swas_refreshing = True
+
+        def _worker() -> None:
+            try:
+                snap = fleet_ops.fetch_swas_fleet_snapshot(cfg)
+            except Exception as exc:
+                snap = {"available": False, "error": str(exc), "inventory": [], "tunnelPorts": []}
+            with self._cache_lock:
+                self._swas_cache = (time.monotonic(), snap)
+                self._swas_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def warmup_background(self) -> None:
+        """Pre-warm slow SSH/HTTP probes on server startup without blocking HTTP boot."""
+        cfg = self.config_store.effective()
+        cloud_ops.resolve_github_token(cfg, allow_subprocess=False)
+        if os.environ.get("DOSO_OTA_CONSOLE_DISABLE_SWAS", "").strip() != "1":
+            self._trigger_swas_refresh_async(cfg)
+        self._trigger_android_refresh_async(cfg)
+        self._trigger_overview_refresh_async()
+
+    def _get_swas_snapshot_nonblocking(self, cfg: dict[str, str]) -> tuple[dict[str, Any] | None, bool]:
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._swas_cache
+            refreshing = self._swas_refreshing
+        if cached and (now - cached[0]) < 30.0:
+            return cached[1], False
+        self._trigger_swas_refresh_async(cfg)
+        return (cached[1] if cached else None), True
 
     def _get_swas_snapshot_cached(self, cfg: dict[str, str], force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -703,15 +875,54 @@ class ConsoleContext:
         res["releasesApiReady"] = st_rel == 200
         return res
 
-    def get_overview(self, *, force: bool = False, light: bool = False) -> dict[str, Any]:
+    def get_overview(self, *, force: bool = False, light: bool = False, fast: bool = False) -> dict[str, Any]:
         cfg = self.config_store.effective()
         base_url = cfg["DOSO_OTA_CLOUD_URL"]
         token = cfg["DOSO_RELEASE_API_TOKEN"]
+        disable_swas = os.environ.get("DOSO_OTA_CONSOLE_DISABLE_SWAS", "").strip() == "1"
+
+        if fast and not force:
+            now = time.monotonic()
+            with self._cache_lock:
+                ov_entry = self._overview_cache
+                and_entry = self._android_cache
+                swas_entry = self._swas_cache
+            if ov_entry and (now - ov_entry[0]) < 90.0:
+                cached = dict(ov_entry[1])
+                cached["config"] = self.config_store.public_view(probe_gh_cli=False)
+                if and_entry:
+                    cached["android"] = dict(and_entry[1])
+                    cached["androidPending"] = False
+                else:
+                    self._trigger_android_refresh_async(cfg)
+                    cached["androidPending"] = True
+                if not disable_swas:
+                    swas_snap, swas_pending = self._get_swas_snapshot_nonblocking(cfg)
+                    cached["swasPending"] = swas_pending
+                    if swas_snap is not None:
+                        unified = fleet_ops.build_unified_fleet(
+                            registered_devices=cached.get("registeredDevices", []),
+                            ota_statuses=cached.get("devices", []),
+                            jobs=cached.get("jobs", []),
+                            releases=cached.get("releases", []),
+                            swas_snapshot=swas_snap,
+                        )
+                        cached["fleet"] = unified["fleet"]
+                        cached["fleetSummary"] = unified["summary"]
+                        cached["tunnelPorts"] = unified["tunnelPorts"]
+                else:
+                    cached["swasPending"] = False
+                if (now - ov_entry[0]) > 10.0:
+                    self._trigger_overview_refresh_async()
+                return cached
+
         out: dict[str, Any] = {
-            "config": self.config_store.public_view(),
+            "config": self.config_store.public_view(probe_gh_cli=False),
             "cloudReachable": False,
             "authOk": False,
             "releasesApiReady": False,
+            "swasPending": False,
+            "androidPending": False,
             "devices": [],
             "registeredDevices": [],
             "fleet": [],
@@ -745,12 +956,23 @@ class ConsoleContext:
                     cached_android = self._android_cache[1]
 
         tracked_list = self.jobs.list_items()
-        disable_swas = os.environ.get("DOSO_OTA_CONSOLE_DISABLE_SWAS", "").strip() == "1"
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            f_health = pool.submit(_safe_get, "/health", False, 8)
+        http_timeout = 10 if fast else 12
+        swas_fast_snap: dict[str, Any] | None = None
+        swas_pending = False
+        if fast and not disable_swas:
+            swas_fast_snap, swas_pending = self._get_swas_snapshot_nonblocking(cfg)
+            out["swasPending"] = swas_pending
+
+        defer_android = fast and cached_android is None
+        if defer_android:
+            out["androidPending"] = True
+            self._trigger_android_refresh_async(cfg)
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            f_health = pool.submit(_safe_get, "/health", False, 8 if fast else 10)
             f_android = (
                 {}
-                if cached_android is not None
+                if (cached_android is not None or defer_android)
                 else {
                     ch: pool.submit(
                         _safe_get,
@@ -761,14 +983,14 @@ class ConsoleContext:
                     for ch in ANDROID_CHANNELS
                 }
             )
-            f_dev = pool.submit(_safe_get, "/v1/devices/status", True, 12) if token else None
-            f_reg = pool.submit(_safe_get, "/v1/devices", True, 12) if token else None
-            f_rel = pool.submit(_safe_get, "/v1/releases", True, 12) if token else None
-            f_ro = pool.submit(_safe_get, "/v1/rollouts", True, 12) if token else None
-            f_jobs_all = pool.submit(_safe_get, "/v1/jobs?limit=100", True, 12) if token else None
+            f_dev = pool.submit(_safe_get, "/v1/devices/status", True, http_timeout) if token else None
+            f_reg = pool.submit(_safe_get, "/v1/devices", True, http_timeout) if token else None
+            f_rel = pool.submit(_safe_get, "/v1/releases", True, http_timeout) if token else None
+            f_ro = pool.submit(_safe_get, "/v1/rollouts", True, http_timeout) if token else None
+            f_jobs_all = pool.submit(_safe_get, "/v1/jobs?limit=100", True, http_timeout) if token else None
             f_swas = (
                 pool.submit(self._get_swas_snapshot_cached, cfg, force and not light)
-                if not disable_swas
+                if (not disable_swas and not fast)
                 else None
             )
             f_jobs = [
@@ -789,7 +1011,7 @@ class ConsoleContext:
             out["cloudReachable"] = st_h == 200
             if err_h:
                 out["warnings"].append(err_h)
-                swas_snap = f_swas.result() if f_swas is not None else None
+                swas_snap = swas_fast_snap if fast else (f_swas.result() if f_swas is not None else None)
                 unified = fleet_ops.build_unified_fleet(
                     registered_devices=[], ota_statuses=[], jobs=[], releases=[], swas_snapshot=swas_snap
                 )
@@ -800,7 +1022,7 @@ class ConsoleContext:
 
             if cached_android is not None:
                 out["android"] = dict(cached_android)
-            else:
+            elif not defer_android:
                 fresh_android: dict[str, Any] = {}
                 for ch, fut in f_android.items():
                     st_a, body_a, _ = fut.result()
@@ -810,7 +1032,7 @@ class ConsoleContext:
                     self._android_cache = (time.monotonic(), dict(fresh_android))
 
             if not token:
-                swas_snap = f_swas.result() if f_swas is not None else None
+                swas_snap = swas_fast_snap if fast else (f_swas.result() if f_swas is not None else None)
                 unified = fleet_ops.build_unified_fleet(
                     registered_devices=[], ota_statuses=[], jobs=[], releases=[], swas_snapshot=swas_snap
                 )
@@ -895,7 +1117,7 @@ class ConsoleContext:
                 j for j in merged_jobs if str(j.get("phase") or "") in fleet_ops.ACTIVE_JOB_PHASES
             ][:20] or refreshed_jobs
 
-            swas_snap = f_swas.result() if f_swas is not None else None
+            swas_snap = swas_fast_snap if fast else (f_swas.result() if f_swas is not None else None)
             unified = fleet_ops.build_unified_fleet(
                 registered_devices=out["registeredDevices"],
                 ota_statuses=out["devices"],
@@ -906,6 +1128,9 @@ class ConsoleContext:
             out["fleet"] = unified["fleet"]
             out["fleetSummary"] = unified["summary"]
             out["tunnelPorts"] = unified["tunnelPorts"]
+        if out.get("cloudReachable") and out.get("authOk"):
+            with self._cache_lock:
+                self._overview_cache = (time.monotonic(), dict(out))
         return out
 
     def publish_robot_release(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1055,6 +1280,7 @@ class ConsoleContext:
                 min_bootloader=str(payload.get("minBootloader") or "1.0.0").strip(),
                 min_brainstem=str(payload.get("minBrainstem") or "0.0.1").strip(),
                 min_battery=int(payload.get("minBattery", 20)),
+                min_app_version=str(payload.get("minAppVersion", "") or "").strip() or None,
                 health_timeout_ms=int(payload.get("healthTimeoutMs", 30000)),
                 manifest_ttl_seconds=int(payload.get("manifestTtlSeconds", 1800)),
                 key_id=str(payload.get("keyId") or cfg["DOSO_SIGNING_KEY_ID"]).strip(),
@@ -1065,6 +1291,7 @@ class ConsoleContext:
                 systemd_unit=str(payload.get("systemdUnit", "") or "").strip() or None,
                 health_url=str(payload.get("healthUrl", "") or "").strip() or None,
                 requires=payload.get("requires") or None,
+                changelog=str(payload.get("changelog", "") or "").strip() or None,
             )
             template = ops.render_template(tpl_args)
 
@@ -1269,12 +1496,16 @@ class ConsoleContext:
             "verifiedLatest": verified,
         }
 
-    def _collect_oss_key_guards(self, cfg: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    def _collect_oss_key_guards(
+        self, cfg: dict[str, str], *, require_releases: bool = False
+    ) -> tuple[dict[str, str], dict[str, str]]:
         """Collect OSS object keys referenced by live releases so prod/stable artifacts stay protected."""
         protected: dict[str, str] = {}
         referenced: dict[str, str] = {}
         base_url = cfg.get("DOSO_OTA_CLOUD_URL", "").strip()
         token = cfg.get("DOSO_RELEASE_API_TOKEN", "").strip()
+        if require_releases and (not base_url or not token):
+            raise ops.OpsError("请先配置云端地址与发布令牌后再清理闲置包")
         if not base_url:
             return protected, referenced
 
@@ -1296,6 +1527,8 @@ class ConsoleContext:
                 for ch in ANDROID_CHANNELS
             }
             rels = f_rel.result() if f_rel else None
+            if require_releases and not isinstance(rels, list):
+                raise ops.OpsError("无法读取云端版本列表，已取消清理以保护线上资源")
             if isinstance(rels, list):
                 for r in rels:
                     if not isinstance(r, dict):
@@ -1384,6 +1617,59 @@ class ConsoleContext:
         object_key = str(payload.get("objectKey") or "").strip()
         protected, _ = self._collect_oss_key_guards(cfg)
         return cloud_ops.oss_delete_object(cfg, ops, object_key, protected_keys=protected)
+
+    def cleanup_unused_oss_objects(self, payload: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.config_store.effective()
+        prefix = str(payload.get("prefix") or "").strip()
+        dry_run = bool(payload.get("dryRun", False))
+        protected, referenced = self._collect_oss_key_guards(cfg, require_releases=True)
+        listed = cloud_ops.oss_list_objects(
+            cfg,
+            prefix=prefix,
+            protected_keys=protected,
+            referenced_keys=referenced,
+        )
+        all_objects = listed.get("objects") or []
+        candidates = [
+            obj for obj in all_objects
+            if not obj.get("protected") and not obj.get("releaseTag")
+        ]
+        skipped_count = len(all_objects) - len(candidates)
+        if dry_run:
+            return {
+                "dryRun": True,
+                "candidateCount": len(candidates),
+                "candidateBytes": sum(int(o.get("sizeBytes") or 0) for o in candidates),
+                "skippedCount": skipped_count,
+                "candidates": [
+                    {
+                        "key": o["key"],
+                        "sizeBytes": int(o.get("sizeBytes") or 0),
+                        "category": o.get("category") or "files",
+                    }
+                    for o in candidates
+                ],
+            }
+
+        deleted_keys: list[str] = []
+        deleted_bytes = 0
+        failed: list[dict[str, str]] = []
+        for obj in candidates:
+            key = str(obj["key"])
+            try:
+                cloud_ops.oss_delete_object(cfg, ops, key, protected_keys=protected)
+                deleted_keys.append(key)
+                deleted_bytes += int(obj.get("sizeBytes") or 0)
+            except Exception as exc:
+                failed.append({"key": key, "error": str(exc)})
+        return {
+            "dryRun": False,
+            "deletedCount": len(deleted_keys),
+            "deletedBytes": deleted_bytes,
+            "deletedKeys": deleted_keys,
+            "skippedCount": skipped_count,
+            "failed": failed,
+        }
 
 
 def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
@@ -1490,6 +1776,11 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/config":
                     self._send_json(HTTPStatus.OK, ctx.config_store.public_view())
                     return
+                if path == "/api/config/export":
+                    if not self._check_local_guard(is_mutation=True):
+                        return
+                    self._send_json(HTTPStatus.OK, ctx.config_store.export_bundle())
+                    return
                 if path == "/api/health":
                     self._send_json(HTTPStatus.OK, ctx.check_health())
                     return
@@ -1497,7 +1788,8 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     qs = urllib.parse.parse_qs(parsed.query)
                     force = qs.get("force", ["0"])[0] == "1"
                     light = qs.get("light", ["0"])[0] == "1"
-                    self._send_json(HTTPStatus.OK, ctx.get_overview(force=force, light=light))
+                    fast = qs.get("fast", ["0"])[0] == "1"
+                    self._send_json(HTTPStatus.OK, ctx.get_overview(force=force, light=light, fast=fast))
                     return
                 if path == "/api/local-artifacts":
                     self._send_json(HTTPStatus.OK, detect_local_artifacts())
@@ -1524,6 +1816,20 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     qs = urllib.parse.parse_qs(parsed.query)
                     repo = qs.get("repo", [""])[0]
                     self._send_json(HTTPStatus.OK, cloud_ops.list_github_releases(cfg, repo=repo))
+                    return
+
+                m_dev_cmds = re.fullmatch(r"/api/devices/([^/]+)/commands", path)
+                if m_dev_cmds:
+                    cfg = ctx.config_store.effective()
+                    token = ctx._require_token(cfg)
+                    dev_id = ops.validate_device_id(urllib.parse.unquote(m_dev_cmds.group(1)))
+                    _, data = ops.api_call(
+                        cfg["DOSO_OTA_CLOUD_URL"],
+                        "GET",
+                        f"/v1/devices/{urllib.parse.quote(dev_id)}/commands",
+                        token,
+                    )
+                    self._send_json(HTTPStatus.OK, data)
                     return
 
                 m_dev_rel = re.fullmatch(r"/api/devices/([^/]+)/releases", path)
@@ -1591,7 +1897,14 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/config":
                     updated = ctx.config_store.update(body)
+                    ctx.invalidate_caches()
                     self._send_json(HTTPStatus.OK, updated)
+                    return
+
+                if path == "/api/config/import":
+                    imported = ctx.config_store.import_bundle(body)
+                    ctx.invalidate_caches()
+                    self._send_json(HTTPStatus.OK, imported)
                     return
 
                 if path == "/api/inspect-path":
@@ -1606,6 +1919,7 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/releases/publish":
                     res = ctx.publish_robot_release(body)
+                    ctx.invalidate_overview_cache()
                     self._send_json(HTTPStatus.OK, res)
                     return
 
@@ -1621,7 +1935,7 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     src_ids = [str(s).strip() for s in (body.get("sourceReleaseIds") or []) if str(s).strip()]
                     if not src_ids:
                         raise ops.OpsError("请至少勾选 1 个组件版本")
-                    bundle_payload = {
+                    bundle_payload: dict[str, Any] = {
                         "releaseId": release_id,
                         "version": version,
                         "sequence": sequence,
@@ -1632,6 +1946,17 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                         "minimumBatteryPercent": int(body.get("minBattery", 20)),
                         "healthTimeoutMs": int(body.get("healthTimeoutMs", 30000)),
                     }
+                    raw_min_app = str(body.get("minAppVersion", "") or "").strip()
+                    if raw_min_app:
+                        bundle_payload["minAppVersion"] = ops.validate_semver(
+                            raw_min_app.lstrip("vV"), "minAppVersion"
+                        )
+                    parsed_requires = ops.parse_requires_spec(body.get("requires"))
+                    if parsed_requires:
+                        bundle_payload["requires"] = parsed_requires
+                    raw_changelog = str(body.get("changelog", "") or "").strip()
+                    if raw_changelog:
+                        bundle_payload["changelog"] = raw_changelog
                     st_b, rel = ops.api_call(
                         cfg["DOSO_OTA_CLOUD_URL"],
                         "POST",
@@ -1639,6 +1964,7 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                         token,
                         body=bundle_payload,
                     )
+                    ctx.invalidate_overview_cache()
                     self._send_json(HTTPStatus.CREATED if st_b == 201 else HTTPStatus.OK, rel)
                     return
 
@@ -1669,6 +1995,46 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                         body=dev_payload,
                     )
                     self._send_json(HTTPStatus.OK, saved)
+                    return
+
+                m_dev_cmd_cancel = re.fullmatch(r"/api/devices/([^/]+)/commands/([^/]+)/cancel", path)
+                if m_dev_cmd_cancel:
+                    cfg = ctx.config_store.effective()
+                    token = ctx._require_token(cfg)
+                    dev_id = ops.validate_device_id(urllib.parse.unquote(m_dev_cmd_cancel.group(1)))
+                    cmd_id = urllib.parse.unquote(m_dev_cmd_cancel.group(2)).strip()
+                    _, cancelled = ops.api_call(
+                        cfg["DOSO_OTA_CLOUD_URL"],
+                        "POST",
+                        f"/v1/devices/{urllib.parse.quote(dev_id)}/commands/{urllib.parse.quote(cmd_id)}/cancel",
+                        token,
+                        body={},
+                    )
+                    self._send_json(HTTPStatus.OK, cancelled)
+                    return
+
+                m_dev_cmd = re.fullmatch(r"/api/devices/([^/]+)/commands", path)
+                if m_dev_cmd:
+                    cfg = ctx.config_store.effective()
+                    token = ctx._require_token(cfg)
+                    dev_id = ops.validate_device_id(urllib.parse.unquote(m_dev_cmd.group(1)))
+                    cmd_payload: dict[str, Any] = {"kind": str(body.get("kind") or "").strip()}
+                    if body.get("unit"):
+                        cmd_payload["unit"] = str(body["unit"]).strip()
+                    if body.get("lines") is not None:
+                        cmd_payload["lines"] = int(body["lines"])
+                    if body.get("component"):
+                        cmd_payload["component"] = str(body["component"]).strip()
+                    if body.get("ttlSeconds") is not None:
+                        cmd_payload["ttlSeconds"] = int(body["ttlSeconds"])
+                    st_c, created = ops.api_call(
+                        cfg["DOSO_OTA_CLOUD_URL"],
+                        "POST",
+                        f"/v1/devices/{urllib.parse.quote(dev_id)}/commands",
+                        token,
+                        body=cmd_payload,
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED if st_c == 202 else HTTPStatus.OK, created)
                     return
 
                 m_dev_del = re.fullmatch(r"/api/devices/([^/]+)/delete", path)
@@ -1916,6 +2282,11 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, res)
                     return
 
+                if path == "/api/cloud/oss/cleanup-unused":
+                    res = ctx.cleanup_unused_oss_objects(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 if path == "/api/devices/owner":
                     cfg = ctx.config_store.effective()
                     res = fleet_ops.update_device_owner(
@@ -1937,6 +2308,23 @@ def make_handler(ctx: ConsoleContext) -> type[BaseHTTPRequestHandler]:
                         body.get("target") or {},
                         str(body.get("unit") or ""),
                         str(body.get("action") or ""),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/ops/can/get":
+                    cfg = ctx.config_store.effective()
+                    res = robot_ops.get_can_config(cfg, body.get("target") or {})
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/ops/can/set":
+                    cfg = ctx.config_store.effective()
+                    res = robot_ops.update_can_config(
+                        cfg,
+                        body.get("target") or {},
+                        body.get("mapping") or {},
+                        restart_brainstem=bool(body.get("restartBrainstem", True)),
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
@@ -2142,6 +2530,7 @@ def create_server(
     handler_cls = make_handler(ctx)
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.daemon_threads = True
+    server.console_ctx = ctx  # type: ignore[attr-defined]
     return server
 
 
@@ -2176,6 +2565,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     actual_port = server.server_address[1]
     actual_url = f"http://{args.host}:{actual_port}/"
+    ctx_ref = getattr(server, "console_ctx", None)
+    if ctx_ref is not None:
+        ctx_ref.warmup_background()
     print(f"DOSO OTA 管理台已启动: {actual_url}", flush=True)
     if getattr(sys, "frozen", False):
         print("关闭此窗口即可停止本地服务。", flush=True)

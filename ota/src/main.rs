@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use doso_ota::{
     CloudPollConfig, DEFAULT_KEEP_HISTORY, DEFAULT_MIN_VBUS_V, DEFAULT_OTA_UNIT,
-    HttpSafetyPreCheck, SystemHealthCheck, Updater, UpdaterConfig, serve_with_cloud,
+    HttpSafetyPreCheck, ServerOptions, SystemHealthCheck, Updater, UpdaterConfig,
+    serve_with_options,
 };
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -111,9 +112,27 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "127.0.0.1:13147".into())
                 .parse::<SocketAddr>()?;
             let token = env_str_opt("DOSO_OTA_TOKEN");
+            let lan_signed_only = matches!(
+                std::env::var("DOSO_OTA_LAN_SIGNED_ONLY")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("1" | "true" | "TRUE" | "yes")
+            );
             let health = SystemHealthCheck::from_env().ok();
             let cloud = CloudPollConfig::from_env();
-            serve_with_cloud(updater, bind, token, health, cloud).await?;
+            serve_with_options(
+                updater,
+                bind,
+                token,
+                health,
+                cloud,
+                ServerOptions {
+                    lan_signed_only,
+                    ..ServerOptions::default()
+                },
+            )
+            .await?;
         }
         _ => anyhow::bail!("commands: inspect | job | serve"),
     }

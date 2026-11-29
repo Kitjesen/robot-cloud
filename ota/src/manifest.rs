@@ -22,6 +22,43 @@ pub fn hardware_revision_matches(manifest_hw: &str, device_hw: &str) -> bool {
     is_universal_hardware_revision(manifest_hw) || manifest_hw == device_hw
 }
 
+/// Returns true when a component touches low-level hardware/MCU firmware or the OTA daemon itself,
+/// which must remain restricted to authenticated operator/admin workflows.
+pub fn is_admin_only_component(component: &str) -> bool {
+    let lower = component.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "fw-esp32" | "fw-bms" | "ota") || lower.starts_with("fw-")
+}
+
+/// Returns true when a manifest is eligible for login-free public catalog distribution and
+/// LAN signed-only direct push from the DOSO mobile app.
+///
+/// Only official `stable` channel packages that do NOT touch low-level hardware/MCU firmware
+/// (`fw-esp32`, `fw-bms`, `fw-*`) or the OTA self-upgrade component (`ota`) are allowed.
+pub fn is_public_direct_ota_allowed(manifest: &Manifest) -> bool {
+    if manifest.channel != "stable" {
+        return false;
+    }
+    match manifest.artifact_type {
+        ArtifactType::BrainstemRelease => !manifest
+            .component
+            .as_deref()
+            .is_some_and(is_admin_only_component),
+        ArtifactType::PolicyPackage => true,
+        ArtifactType::ComponentRelease => manifest
+            .component
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|comp| !comp.is_empty() && !is_admin_only_component(comp)),
+        ArtifactType::ReleaseBundle => {
+            !manifest.bundle_items.is_empty()
+                && manifest
+                    .bundle_items
+                    .iter()
+                    .all(|item| !is_admin_only_component(&item.component))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactType {
@@ -73,6 +110,26 @@ pub struct BundleItem {
     pub artifact_sha256: String,
     #[serde(
         default,
+        alias = "artifact_type",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub artifact_type: Option<ArtifactType>,
+    #[serde(
+        default,
+        alias = "policy_slot",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub policy_slot: Option<String>,
+    #[serde(
+        default,
+        alias = "shadow_frames",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shadow_frames: Option<u32>,
+    #[serde(default, alias = "activate", skip_serializing_if = "Option::is_none")]
+    pub activate: Option<bool>,
+    #[serde(
+        default,
         alias = "systemd_unit",
         skip_serializing_if = "Option::is_none"
     )]
@@ -90,6 +147,27 @@ pub struct BundleItem {
     pub delta: Option<DeltaSpec>,
 }
 
+impl BundleItem {
+    pub fn is_policy_package(&self) -> bool {
+        self.artifact_type == Some(ArtifactType::PolicyPackage) || self.policy_slot.is_some()
+    }
+
+    pub fn effective_shadow_frames(&self) -> u32 {
+        self.shadow_frames.unwrap_or(50)
+    }
+
+    pub fn effective_activate(&self) -> bool {
+        if self
+            .policy_slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("recovery"))
+        {
+            return false;
+        }
+        self.activate.unwrap_or(true)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
@@ -105,6 +183,12 @@ pub struct Manifest {
     pub minimum_bootloader_version: String,
     pub minimum_brainstem_version: String,
     pub minimum_battery_percent: u8,
+    #[serde(
+        default,
+        alias = "min_app_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_app_version: Option<String>,
     pub artifact_url: String,
     pub artifact_size_bytes: u64,
     pub artifact_sha256: String,
@@ -179,6 +263,13 @@ impl Manifest {
     }
 
     pub fn effective_activate(&self) -> bool {
+        if self
+            .policy_slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("recovery"))
+        {
+            return false;
+        }
         self.activate.unwrap_or(true)
     }
 
@@ -278,6 +369,12 @@ impl Manifest {
             "brainstem_too_old"
         );
         ensure!(parse_version(&self.version).is_ok(), "version_invalid");
+        if let Some(min_app) = &self.min_app_version {
+            ensure!(
+                !min_app.trim().is_empty() && parse_version(min_app).is_ok(),
+                "min_app_version_invalid"
+            );
+        }
 
         if let Some(unit) = &self.systemd_unit {
             validate_unit_name(unit)?;
@@ -307,14 +404,7 @@ impl Manifest {
             }
             ArtifactType::PolicyPackage => {
                 if let Some(slot) = &self.policy_slot {
-                    ensure!(
-                        !slot.trim().is_empty()
-                            && !slot.contains("..")
-                            && slot
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
-                        "policy_slot_invalid"
-                    );
+                    validate_policy_slot(slot)?;
                 }
             }
             ArtifactType::ComponentRelease => {
@@ -335,6 +425,10 @@ impl Manifest {
                 let mut seen = BTreeSet::new();
                 let mut simulated_installed = installed;
                 for item in &self.bundle_items {
+                    ensure!(
+                        item.artifact_type != Some(ArtifactType::ReleaseBundle),
+                        "bundle_nested_unsupported"
+                    );
                     validate_component_name(&item.component)?;
                     ensure!(
                         item.component != "ota",
@@ -346,6 +440,10 @@ impl Manifest {
                         item.component
                     );
                     ensure!(parse_version(&item.version).is_ok(), "version_invalid");
+                    if item.is_policy_package() {
+                        let slot = item.policy_slot.as_deref().context("policy_slot_missing")?;
+                        validate_policy_slot(slot)?;
+                    }
                     if let Some(unit) = &item.systemd_unit {
                         validate_unit_name(unit)?;
                     }
@@ -409,6 +507,51 @@ pub fn validate_component_name(name: &str) -> Result<()> {
         "component_name_invalid"
     );
     Ok(())
+}
+
+pub fn validate_policy_slot(slot: &str) -> Result<()> {
+    let trimmed = slot.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 48
+            && !trimmed.contains("..")
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+        "policy_slot_invalid"
+    );
+    Ok(())
+}
+
+/// Derives the canonical unique `BundleItem::component` key for a `policy_package` slot
+/// (e.g. `"flat"` -> `"policy-flat"`, `"locomotion_v2"` -> `"policy-locomotion-v2"`).
+pub fn policy_bundle_component_key(slot: &str) -> Result<String> {
+    validate_policy_slot(slot)?;
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in slot.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    ensure!(!slug.is_empty(), "policy_slot_invalid");
+    let key = format!("policy-{slug}");
+    validate_component_name(&key)?;
+    Ok(key)
+}
+
+pub fn validate_semver(value: &str) -> Result<String> {
+    let trimmed = normalize_version(value);
+    ensure!(parse_version(trimmed).is_ok(), "version_invalid");
+    Ok(trimmed.to_owned())
 }
 
 pub fn validate_unit_name(value: &str) -> Result<()> {
@@ -583,6 +726,7 @@ mod tests {
                 minimum_bootloader_version: "1.0.0".into(),
                 minimum_brainstem_version: "1.0.0".into(),
                 minimum_battery_percent: 40,
+                min_app_version: None,
                 artifact_url: "https://example.test/release".into(),
                 artifact_size_bytes: 3,
                 artifact_sha256: Manifest::artifact_hash(b"abc"),
@@ -744,6 +888,7 @@ mod tests {
         let (mut m, _) = fixture();
         m.artifact_type = ArtifactType::ReleaseBundle;
         m.version = "2.0.0".into();
+        m.min_app_version = Some("0.0.8".into());
         m.bundle_items = vec![
             BundleItem {
                 component: "brainstem".into(),
@@ -751,6 +896,10 @@ mod tests {
                 artifact_url: "https://example.test/brainstem.tar.gz".into(),
                 artifact_size_bytes: 10,
                 artifact_sha256: Manifest::artifact_hash(b"0123456789"),
+                artifact_type: Some(ArtifactType::BrainstemRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
                 systemd_unit: Some("doso-brainstem.service".into()),
                 health_url: Some("http://127.0.0.1:5054/health".into()),
                 requires: BTreeMap::new(),
@@ -762,7 +911,26 @@ mod tests {
                 artifact_url: "https://example.test/cloud-link.tar.gz".into(),
                 artifact_size_bytes: 10,
                 artifact_sha256: Manifest::artifact_hash(b"abcdefghij"),
+                artifact_type: Some(ArtifactType::ComponentRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
                 systemd_unit: Some("doso-cloud-link.service".into()),
+                health_url: None,
+                requires: BTreeMap::from([("brainstem".into(), "1.5.0".into())]),
+                delta: None,
+            },
+            BundleItem {
+                component: policy_bundle_component_key("flat").unwrap(),
+                version: "1.0.0".into(),
+                artifact_url: "https://example.test/policy-flat.tar.gz".into(),
+                artifact_size_bytes: 10,
+                artifact_sha256: Manifest::artifact_hash(b"klmnopqrst"),
+                artifact_type: Some(ArtifactType::PolicyPackage),
+                policy_slot: Some("flat".into()),
+                shadow_frames: Some(30),
+                activate: Some(true),
+                systemd_unit: None,
                 health_url: None,
                 requires: BTreeMap::from([("brainstem".into(), "1.5.0".into())]),
                 delta: None,
@@ -770,6 +938,21 @@ mod tests {
         ];
         let profile = base_profile();
         assert!(m.validate(100, &profile, 1).is_ok());
+        assert!(is_public_direct_ota_allowed(&{
+            let mut s = m.clone();
+            s.channel = "stable".into();
+            s
+        }));
+
+        // Invalid minAppVersion is rejected.
+        let mut bad_app_ver = m.clone();
+        bad_app_ver.min_app_version = Some("not-a-semver".into());
+        assert!(bad_app_ver.validate(100, &profile, 1).is_err());
+
+        // Policy item without policySlot is rejected.
+        let mut bad_policy = m.clone();
+        bad_policy.bundle_items[2].policy_slot = None;
+        assert!(bad_policy.validate(100, &profile, 1).is_err());
 
         // Reversing order breaks topological dependency (cloud-link needs brainstem >= 1.5.0).
         m.bundle_items.reverse();
@@ -783,6 +966,10 @@ mod tests {
             artifact_url: "https://example.test/ota.tar.gz".into(),
             artifact_size_bytes: 10,
             artifact_sha256: Manifest::artifact_hash(b"0123456789"),
+            artifact_type: Some(ArtifactType::ComponentRelease),
+            policy_slot: None,
+            shadow_frames: None,
+            activate: None,
             systemd_unit: None,
             health_url: None,
             requires: BTreeMap::new(),

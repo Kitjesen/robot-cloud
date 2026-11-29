@@ -244,6 +244,7 @@ async fn channel_a_release_install_flips_current_symlink_and_commits_on_healthy_
         minimum_bootloader_version: "1.0.0".into(),
         minimum_brainstem_version: "1.0.0".into(),
         minimum_battery_percent: 20,
+        min_app_version: None,
         artifact_url: format!("http://{addr}/release.tar.gz"),
         artifact_size_bytes: bundle_bytes.len() as u64,
         artifact_sha256: Manifest::artifact_hash(&bundle_bytes),
@@ -364,6 +365,7 @@ async fn channel_a_failed_health_automatically_rolls_back_to_last_known_good() {
         minimum_bootloader_version: "1.0.0".into(),
         minimum_brainstem_version: "1.0.0".into(),
         minimum_battery_percent: 20,
+        min_app_version: None,
         artifact_url: format!("http://{addr}/bad-release.tar.gz"),
         artifact_size_bytes: bundle_bytes.len() as u64,
         artifact_sha256: Manifest::artifact_hash(&bundle_bytes),
@@ -549,6 +551,7 @@ async fn channel_b_policy_hot_push_zero_restart_and_failure_auto_rollback() {
             minimum_bootloader_version: "1.0.0".into(),
             minimum_brainstem_version: "1.0.0".into(),
             minimum_battery_percent: 20,
+            min_app_version: None,
             artifact_url: format!("http://{addr}/policy.tar.gz"),
             artifact_size_bytes: policy_bundle.len() as u64,
             artifact_sha256: Manifest::artifact_hash(&policy_bundle),
@@ -692,6 +695,7 @@ async fn cloud_poll_executes_and_reports_progress_and_recovers_interrupted_boot(
                         minimum_bootloader_version: "1.0.0".into(),
                         minimum_brainstem_version: "1.0.0".into(),
                         minimum_battery_percent: 20,
+                        min_app_version: None,
                         artifact_url: format!("http://{pol_addr}/artifact.tar.gz"),
                         artifact_size_bytes: bundle_len,
                         artifact_sha256: sha,
@@ -812,6 +816,7 @@ async fn startup_recovery_finishes_interrupted_rebooting_job_and_rolls_back_on_f
         minimum_bootloader_version: "1.0.0".into(),
         minimum_brainstem_version: "1.0.0".into(),
         minimum_battery_percent: 20,
+        min_app_version: None,
         artifact_url: "https://example.test/v1.3.0.tar.gz".into(),
         artifact_size_bytes: 16,
         artifact_sha256: Manifest::artifact_hash(b"0123456789abcdef"),
@@ -1089,6 +1094,7 @@ async fn multi_component_install_never_restarts_brainstem_rolls_back_and_runs_gc
         minimum_bootloader_version: "1.0.0".into(),
         minimum_brainstem_version: "1.0.0".into(),
         minimum_battery_percent: 20,
+        min_app_version: None,
         artifact_url: format!("http://{addr}/cloud-link-good.tar.gz"),
         artifact_size_bytes: good_bundle.len() as u64,
         artifact_sha256: Manifest::artifact_hash(&good_bundle),
@@ -1274,6 +1280,7 @@ async fn real_robot_waiting_safe_window_blocks_while_walking_then_succeeds_with_
         minimum_bootloader_version: "1.0.0".into(),
         minimum_brainstem_version: "1.0.0".into(),
         minimum_battery_percent: 30,
+        min_app_version: None,
         artifact_url: format!("http://{addr}/real-brainstem.tar.gz"),
         artifact_size_bytes: bundle_bytes.len() as u64,
         artifact_sha256: Manifest::artifact_hash(&bundle_bytes),
@@ -1463,6 +1470,7 @@ async fn release_bundle_installs_in_order_and_rolls_back_all_items_on_failure() 
         minimum_bootloader_version: "1.0.0".into(),
         minimum_brainstem_version: "1.0.0".into(),
         minimum_battery_percent: 20,
+        min_app_version: None,
         artifact_url: String::new(),
         artifact_size_bytes: 0,
         artifact_sha256: String::new(),
@@ -1486,6 +1494,10 @@ async fn release_bundle_installs_in_order_and_rolls_back_all_items_on_failure() 
                 artifact_url: format!("http://{addr}/bs.tar.gz"),
                 artifact_size_bytes: bs_pkg.len() as u64,
                 artifact_sha256: Manifest::artifact_hash(&bs_pkg),
+                artifact_type: Some(ArtifactType::BrainstemRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
                 systemd_unit: Some("doso-brainstem.service".into()),
                 health_url: None,
                 requires: Default::default(),
@@ -1497,6 +1509,10 @@ async fn release_bundle_installs_in_order_and_rolls_back_all_items_on_failure() 
                 artifact_url: format!("http://{addr}/cl.tar.gz"),
                 artifact_size_bytes: cl_pkg.len() as u64,
                 artifact_sha256: Manifest::artifact_hash(&cl_pkg),
+                artifact_type: Some(ArtifactType::ComponentRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
                 systemd_unit: Some("doso-cloud-link.service".into()),
                 health_url: Some(format!("http://{addr}/cl-health")),
                 requires: std::collections::BTreeMap::from([("brainstem".into(), "1.2.0".into())]),
@@ -1572,6 +1588,323 @@ async fn release_bundle_installs_in_order_and_rolls_back_all_items_on_failure() 
     assert_eq!(
         restarter.units().last().map(String::as_str),
         Some("doso-cloud-link.service")
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_release_bundle_with_policy_installs_and_rolls_back_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[72; 32]);
+    let key_path = dir.path().join("pub.pem");
+    fs::write(
+        &key_path,
+        key.verifying_key()
+            .to_public_key_pem(Default::default())
+            .unwrap(),
+    )
+    .unwrap();
+
+    let components_root = dir.path().join("opt/doso/components");
+    let bs_v1 = components_root.join("brainstem/releases/1.0.0");
+    let cl_v1 = components_root.join("cloud-link/releases/0.1.0");
+    fs::create_dir_all(bs_v1.join("bin")).unwrap();
+    fs::create_dir_all(cl_v1.join("bin")).unwrap();
+    fs::write(bs_v1.join("bin/doso-brainstem"), b"bs-v1").unwrap();
+    fs::write(cl_v1.join("bin/doso-cloud-link"), b"cl-v1").unwrap();
+    atomic_swap_link(&components_root.join("brainstem/current"), &bs_v1).unwrap();
+    atomic_swap_link(&components_root.join("brainstem/last-known-good"), &bs_v1).unwrap();
+    atomic_swap_link(&components_root.join("cloud-link/current"), &cl_v1).unwrap();
+    atomic_swap_link(&components_root.join("cloud-link/last-known-good"), &cl_v1).unwrap();
+
+    // Build brainstem, policy_package (flat), and cloud-link tarballs.
+    let bs_src = dir.path().join("src-bs");
+    fs::create_dir_all(bs_src.join("bin")).unwrap();
+    fs::write(bs_src.join("bin/doso-brainstem"), b"bs-v2").unwrap();
+    let bs_pkg = make_tar_gz(&bs_src, &dir.path().join("bs.tar.gz"));
+
+    let pol_src = dir.path().join("src-pol");
+    fs::create_dir_all(&pol_src).unwrap();
+    fs::write(
+        pol_src.join("policy.yaml"),
+        "name: flat-v1\nfile: model.onnx\n",
+    )
+    .unwrap();
+    fs::write(pol_src.join("model.onnx"), b"fake-onnx-weights-v1").unwrap();
+    let pol_pkg = make_tar_gz(&pol_src, &dir.path().join("pol.tar.gz"));
+
+    let cl_src = dir.path().join("src-cl");
+    fs::create_dir_all(cl_src.join("bin")).unwrap();
+    fs::write(cl_src.join("bin/doso-cloud-link"), b"cl-v2").unwrap();
+    let cl_pkg = make_tar_gz(&cl_src, &dir.path().join("cl.tar.gz"));
+
+    let fail_cl = Arc::new(AtomicBool::new(true));
+    let pushed_slots: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let rolled_back_slots: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+    let fail_cl_srv = fail_cl.clone();
+    let pushed_srv = pushed_slots.clone();
+    let rb_srv = rolled_back_slots.clone();
+    let bs_srv = Arc::new(bs_pkg.clone());
+    let pol_srv = Arc::new(pol_pkg.clone());
+    let cl_srv = Arc::new(cl_pkg.clone());
+
+    let app = Router::new()
+        .route(
+            "/bs.tar.gz",
+            get(move || {
+                let b = bs_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/pol.tar.gz",
+            get(move || {
+                let b = pol_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/cl.tar.gz",
+            get(move || {
+                let b = cl_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/bs-health",
+            get(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "version": "1.2.0",
+                    "brainstem_ready": true,
+                    "strategy_ready": true,
+                    "can_read_only": false,
+                    "motor_output_enabled": false
+                }))
+            }),
+        )
+        .route(
+            "/cl-health",
+            get(move || {
+                let fail = fail_cl_srv.load(Ordering::SeqCst);
+                async move {
+                    if fail {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({ "ok": false })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "version": "0.2.0" })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/policies/push",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let pushed = pushed_srv.clone();
+                async move {
+                    let slot = body
+                        .get("slot")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    pushed.lock().unwrap().push(slot);
+                    Json(serde_json::json!({ "ok": true, "name": "flat-v1" }))
+                }
+            }),
+        )
+        .route(
+            "/v1/policies/rollback",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rb = rb_srv.clone();
+                async move {
+                    let slot = body
+                        .get("slot")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    rb.lock().unwrap().push(slot);
+                    Json(serde_json::json!({ "ok": true, "restored_policy": "flat-prev" }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let restarter = Arc::new(UnitRecordingRestarter::new());
+    let cfg = UpdaterConfig {
+        root: dir.path().join("var/lib/doso-ota"),
+        device_id: "dev-bundle-pol-01".into(),
+        model: "THUNDER 01".into(),
+        hardware_revision: "rdk-s100p".into(),
+        bootloader_version: "1.0.0".into(),
+        brainstem_version: "1.0.0".into(),
+        current_version: "1.0.0".into(),
+        battery_percent: 95,
+        online: true,
+        task_running: false,
+        boot_id_path: dir.path().join("run/boot_id"),
+        verify_key_path: key_path,
+        brainstem_unit: "doso-brainstem.service".into(),
+        staging_dir: Some(dir.path().join("ota/staging")),
+        releases_dir: None,
+        current_link: None,
+        last_good_link: None,
+        components_root: Some(components_root.clone()),
+        keep_history: 0,
+        require_can_read_only: false,
+        min_vbus_v: 44.0,
+        ota_unit: "doso-ota.service".into(),
+        policy_admin_url: Some(format!("http://{addr}")),
+        policy_admin_token: None,
+        allow_insecure_http_loopback: true,
+    };
+    let updater = Updater::with_restarter(cfg, restarter.clone()).unwrap();
+
+    let now = now_ms();
+    let make_bundle_manifest = |seq: u64| Manifest {
+        manifest_version: 1,
+        release_id: format!("bundle-pol-{seq}"),
+        channel: "stable".into(),
+        sequence: seq,
+        version: format!("2.1.{seq}"),
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        model: "THUNDER 01".into(),
+        hardware_revision: "rdk-s100p".into(),
+        minimum_bootloader_version: "1.0.0".into(),
+        minimum_brainstem_version: "1.0.0".into(),
+        minimum_battery_percent: 20,
+        min_app_version: Some("0.0.8".into()),
+        artifact_url: String::new(),
+        artifact_size_bytes: 0,
+        artifact_sha256: String::new(),
+        key_id: "k1".into(),
+        rollback_policy: RollbackPolicy {
+            mode: "automatic".into(),
+            health_timeout_ms: 150,
+        },
+        artifact_type: ArtifactType::ReleaseBundle,
+        policy_slot: None,
+        shadow_frames: None,
+        activate: None,
+        component: None,
+        systemd_unit: None,
+        health_url: None,
+        requires: Default::default(),
+        bundle_items: vec![
+            doso_ota::BundleItem {
+                component: "brainstem".into(),
+                version: "1.2.0".into(),
+                artifact_url: format!("http://{addr}/bs.tar.gz"),
+                artifact_size_bytes: bs_pkg.len() as u64,
+                artifact_sha256: Manifest::artifact_hash(&bs_pkg),
+                artifact_type: Some(ArtifactType::BrainstemRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
+                systemd_unit: Some("doso-brainstem.service".into()),
+                health_url: None,
+                requires: Default::default(),
+                delta: None,
+            },
+            doso_ota::BundleItem {
+                component: doso_ota::policy_bundle_component_key("flat").unwrap(),
+                version: "1.1.0".into(),
+                artifact_url: format!("http://{addr}/pol.tar.gz"),
+                artifact_size_bytes: pol_pkg.len() as u64,
+                artifact_sha256: Manifest::artifact_hash(&pol_pkg),
+                artifact_type: Some(ArtifactType::PolicyPackage),
+                policy_slot: Some("flat".into()),
+                shadow_frames: Some(25),
+                activate: Some(true),
+                systemd_unit: None,
+                health_url: None,
+                requires: std::collections::BTreeMap::from([("brainstem".into(), "1.2.0".into())]),
+                delta: None,
+            },
+            doso_ota::BundleItem {
+                component: "cloud-link".into(),
+                version: "0.2.0".into(),
+                artifact_url: format!("http://{addr}/cl.tar.gz"),
+                artifact_size_bytes: cl_pkg.len() as u64,
+                artifact_sha256: Manifest::artifact_hash(&cl_pkg),
+                artifact_type: Some(ArtifactType::ComponentRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
+                systemd_unit: Some("doso-cloud-link.service".into()),
+                health_url: Some(format!("http://{addr}/cl-health")),
+                requires: std::collections::BTreeMap::from([("brainstem".into(), "1.2.0".into())]),
+                delta: None,
+            },
+        ],
+        delta: None,
+    };
+
+    let bs_health = Arc::new(SystemHealthCheck::simple_http(format!(
+        "http://{addr}/bs-health"
+    )));
+
+    // 1) Third item (cloud-link) fails health -> policy-flat AND brainstem roll back atomically!
+    updater
+        .schedule(
+            &sign_manifest(&make_bundle_manifest(1), &key),
+            "idem-bpol-1",
+        )
+        .unwrap();
+    let j1 = updater
+        .execute_active_job(Some(bs_health.clone()), Duration::from_millis(20), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j1.phase, JobPhase::RolledBack);
+    assert_eq!(*pushed_slots.lock().unwrap(), vec!["flat".to_string()]);
+    assert_eq!(*rolled_back_slots.lock().unwrap(), vec!["flat".to_string()]);
+    assert_eq!(
+        read_link_target(&components_root.join("brainstem/current")).unwrap(),
+        bs_v1
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("cloud-link/current")).unwrap(),
+        cl_v1
+    );
+    assert_eq!(updater.component_version("policy-flat"), None);
+
+    // 2) Fix cloud-link health -> all 3 items commit cleanly!
+    fail_cl.store(false, Ordering::SeqCst);
+    updater
+        .schedule(
+            &sign_manifest(&make_bundle_manifest(2), &key),
+            "idem-bpol-2",
+        )
+        .unwrap();
+    let j2 = updater
+        .execute_active_job(Some(bs_health), Duration::from_millis(20), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j2.phase, JobPhase::Succeeded);
+    assert_eq!(
+        updater.component_version("brainstem").as_deref(),
+        Some("1.2.0")
+    );
+    assert_eq!(
+        updater.component_version("policy-flat").as_deref(),
+        Some("1.1.0")
+    );
+    assert_eq!(
+        updater.component_version("cloud-link").as_deref(),
+        Some("0.2.0")
     );
 
     srv.abort();

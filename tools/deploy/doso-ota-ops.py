@@ -370,6 +370,35 @@ def oss_request(
         conn.close()
 
 
+def parse_requires_spec(raw: Any) -> dict[str, str]:
+    """Parses component dependency specs from a dict, list of `comp=ver`/`comp>=ver` strings,
+    or comma/newline-separated text into a validated `{component: semver}` mapping."""
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            dep = validate_component_name(str(k).strip())
+            ver = validate_semver(str(v).strip().lstrip("vV"), f"requires[{dep}]")
+            out[dep] = ver
+        return out
+    entries: list[str]
+    if isinstance(raw, str):
+        entries = [part.strip() for part in re.split(r"[,，;\n]+", raw) if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        entries = [str(part).strip() for part in raw if str(part).strip()]
+    else:
+        raise OpsError(f"invalid requires format: {raw!r}")
+    for item in entries:
+        m = re.match(r"^([a-z0-9-]+)\s*(?:>=|==|=|:)\s*v?(.+)$", item, re.IGNORECASE)
+        if not m:
+            raise OpsError(f"组件依赖格式错误，应为 component=semver（如 brainstem=0.0.7）: {item!r}")
+        dep = validate_component_name(m.group(1).strip().lower())
+        ver = validate_semver(m.group(2).strip(), f"requires[{dep}]")
+        out[dep] = ver
+    return out
+
+
 def render_template(args: argparse.Namespace) -> dict[str, Any]:
     release_id = validate_release_id(args.release_id)
     if args.channel not in ALLOWED_CHANNELS:
@@ -427,8 +456,8 @@ def render_template(args: argparse.Namespace) -> dict[str, Any]:
                 "artifactSizeBytes": item_size,
                 "artifactSha256": item_sha,
             }
-            for opt_key in ("systemdUnit", "healthUrl", "requires"):
-                if entry.get(opt_key):
+            for opt_key in ("artifactType", "policySlot", "shadowFrames", "activate", "systemdUnit", "healthUrl", "requires"):
+                if entry.get(opt_key) is not None and entry.get(opt_key) != "":
                     bundle_obj[opt_key] = entry[opt_key]
             bundle_items.append(bundle_obj)
             bundle_object_keys[comp] = item_obj_key
@@ -451,12 +480,13 @@ def render_template(args: argparse.Namespace) -> dict[str, Any]:
             sha256 = args.sha256.lower()
         artifact_url = "https://placeholder.invalid/signed-at-dispatch"
 
-    requires: dict[str, str] = {}
-    for item in args.requires or []:
-        if "=" not in item:
-            raise OpsError(f"--requires entry must be component=semver: {item!r}")
-        dep, dep_ver = item.split("=", 1)
-        requires[validate_component_name(dep.strip())] = validate_semver(dep_ver.strip(), f"requires[{dep}]")
+    requires = parse_requires_spec(getattr(args, "requires", None))
+    raw_min_app = getattr(args, "min_app_version", None)
+    min_app_version = (
+        validate_semver(str(raw_min_app).strip().lstrip("vV"), "minAppVersion")
+        if raw_min_app and str(raw_min_app).strip()
+        else None
+    )
 
     manifest: dict[str, Any] = {
         "manifestVersion": 1,
@@ -481,6 +511,8 @@ def render_template(args: argparse.Namespace) -> dict[str, Any]:
         },
         "artifactType": args.artifact_type,
     }
+    if min_app_version:
+        manifest["minAppVersion"] = min_app_version
 
     if args.artifact_type == "policy_package":
         if not args.policy_slot:
@@ -510,6 +542,9 @@ def render_template(args: argparse.Namespace) -> dict[str, Any]:
         out["bundleObjectKeys"] = bundle_object_keys
     if args.delta_object_key:
         out["deltaObjectKey"] = args.delta_object_key.lstrip("/")
+    changelog = getattr(args, "changelog", None)
+    if changelog and changelog.strip():
+        out["changelog"] = changelog.strip()
     return out
 
 
@@ -1071,6 +1106,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             min_bootloader=args.min_bootloader,
             min_brainstem=args.min_brainstem,
             min_battery=args.min_battery,
+            min_app_version=getattr(args, "min_app_version", None),
             health_timeout_ms=args.health_timeout_ms,
             manifest_ttl_seconds=args.manifest_ttl_seconds,
             key_id=args.key_id,
@@ -1372,6 +1408,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tpl.add_argument("--min-bootloader", default="1.0.0")
     sp_tpl.add_argument("--min-brainstem", default="0.0.1")
     sp_tpl.add_argument("--min-battery", type=int, default=20)
+    sp_tpl.add_argument("--min-app-version", help="Minimum DOSO App semver required before installing")
     sp_tpl.add_argument("--health-timeout-ms", type=int, default=30000)
     sp_tpl.add_argument("--manifest-ttl-seconds", type=int, default=1800)
     sp_tpl.add_argument("--key-id", default="release-key-2026-01")
@@ -1382,6 +1419,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tpl.add_argument("--systemd-unit")
     sp_tpl.add_argument("--health-url")
     sp_tpl.add_argument("--requires", action="append", help="component=semver dependency (repeatable)")
+    sp_tpl.add_argument("--changelog", help="User-facing release notes shown in DOSO App")
     sp_tpl.add_argument("--output", type=Path)
     sp_tpl.set_defaults(func=cmd_render_template)
 
@@ -1480,6 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pub.add_argument("--min-bootloader", default="1.0.0")
     sp_pub.add_argument("--min-brainstem", default="0.0.1")
     sp_pub.add_argument("--min-battery", type=int, default=20)
+    sp_pub.add_argument("--min-app-version", help="Minimum DOSO App semver required before installing")
     sp_pub.add_argument("--health-timeout-ms", type=int, default=30000)
     sp_pub.add_argument("--manifest-ttl-seconds", type=int, default=1800)
     sp_pub.add_argument("--key-id", default="release-key-2026-01")
