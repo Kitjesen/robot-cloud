@@ -251,8 +251,77 @@ pub fn is_systemd_unit_active(unit: &str) -> Result<bool> {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct SystemdRestarter;
+const SIGTERM_SIGNAL: i32 = 15;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemdRestarter {
+    ota_unit: String,
+}
+
+impl Default for SystemdRestarter {
+    fn default() -> Self {
+        Self {
+            ota_unit: DEFAULT_OTA_UNIT.to_owned(),
+        }
+    }
+}
+
+impl SystemdRestarter {
+    pub fn new(ota_unit: impl Into<String>) -> Self {
+        let unit = ota_unit.into();
+        let trimmed = unit.trim();
+        Self {
+            ota_unit: if trimmed.is_empty() {
+                DEFAULT_OTA_UNIT.to_owned()
+            } else {
+                trimmed.to_owned()
+            },
+        }
+    }
+
+    pub fn ota_unit(&self) -> &str {
+        &self.ota_unit
+    }
+
+    /// Evaluates the outcome of `systemctl restart --no-block -- <unit>`.
+    ///
+    /// Under systemd's default `KillMode=control-group`, restarting our own unit (`unit == self.ota_unit`)
+    /// sends `SIGTERM` (signal 15) to the entire cgroup, which can terminate the short-lived `systemctl`
+    /// child before it exits `0` while `doso-ota` is still shutting down gracefully. In that specific
+    /// case systemd has already initiated the restart, so return `Ok(())` instead of falsely rolling
+    /// back `current` and deleting `pending-self-upgrade.json`.
+    fn classify_restart_outcome(
+        &self,
+        unit: &str,
+        succeeded: bool,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Result<()> {
+        if succeeded {
+            return Ok(());
+        }
+        if unit.trim() == self.ota_unit && exit_code.is_none() && signal == Some(SIGTERM_SIGNAL) {
+            eprintln!(
+                "ota_self_restart_sigterm_accepted: unit={unit} (systemctl terminated by SIGTERM during self-restart)"
+            );
+            return Ok(());
+        }
+        match (exit_code, signal) {
+            (Some(code), _) => anyhow::bail!("service_restart_failed: {unit} (exit={code})"),
+            (None, Some(sig)) => anyhow::bail!("service_restart_failed: {unit} (signal={sig})"),
+            (None, None) => anyhow::bail!("service_restart_failed: {unit}"),
+        }
+    }
+
+    fn evaluate_restart_status(&self, unit: &str, status: std::process::ExitStatus) -> Result<()> {
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+        #[cfg(not(unix))]
+        let signal = None;
+
+        self.classify_restart_outcome(unit, status.success(), status.code(), signal)
+    }
+}
 
 impl ServiceRestarter for SystemdRestarter {
     fn restart(&self, unit: &str) -> Result<()> {
@@ -268,8 +337,7 @@ impl ServiceRestarter for SystemdRestarter {
             .args(["restart", "--no-block", "--", unit])
             .status()
             .context("systemctl_restart")?;
-        ensure!(status.success(), "service_restart_failed: {unit}");
-        Ok(())
+        self.evaluate_restart_status(unit, status)
     }
 
     fn is_active(&self, unit: &str) -> Result<bool> {
@@ -321,7 +389,8 @@ pub struct Updater {
 
 impl Updater {
     pub fn new(config: UpdaterConfig) -> Result<Self> {
-        Self::with_restarter(config, Arc::new(SystemdRestarter))
+        let restarter = Arc::new(SystemdRestarter::new(config.ota_unit.clone()));
+        Self::with_restarter(config, restarter)
     }
 
     pub fn with_restarter(
@@ -5212,5 +5281,281 @@ mod tests {
         write_json(&cfg.root.join("job.json"), &verifying).unwrap();
         let cancelled = updater.cancel().unwrap();
         assert_eq!(cancelled.phase, JobPhase::Cancelled);
+    }
+
+    #[test]
+    fn systemd_restarter_accepts_self_sigterm_and_rejects_other_failures() {
+        let restarter = SystemdRestarter::default();
+        assert_eq!(restarter.ota_unit(), DEFAULT_OTA_UNIT);
+
+        // (a) Self-unit SIGTERM (signal 15) -> restart already initiated (`Ok(())`).
+        restarter
+            .classify_restart_outcome(DEFAULT_OTA_UNIT, false, None, Some(SIGTERM_SIGNAL))
+            .expect("self-unit SIGTERM must be treated as restart initiated");
+
+        // (b) Non-self unit SIGTERM (signal 15) MUST still fail.
+        let brainstem_err = restarter
+            .classify_restart_outcome("doso-brainstem.service", false, None, Some(SIGTERM_SIGNAL))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            brainstem_err.contains("service_restart_failed: doso-brainstem.service"),
+            "unexpected error: {brainstem_err}"
+        );
+        assert!(
+            brainstem_err.contains("signal=15"),
+            "unexpected error: {brainstem_err}"
+        );
+
+        // (c) Self-unit non-zero exit code (exit 1) MUST still fail.
+        let exit1_err = restarter
+            .classify_restart_outcome(DEFAULT_OTA_UNIT, false, Some(1), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            exit1_err.contains("service_restart_failed: doso-ota.service"),
+            "unexpected error: {exit1_err}"
+        );
+        assert!(
+            exit1_err.contains("exit=1"),
+            "unexpected error: {exit1_err}"
+        );
+
+        // (d) Self-unit SIGKILL (signal 9) MUST still fail.
+        let sigkill_err = restarter
+            .classify_restart_outcome(DEFAULT_OTA_UNIT, false, None, Some(9))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sigkill_err.contains("service_restart_failed: doso-ota.service"),
+            "unexpected error: {sigkill_err}"
+        );
+        assert!(
+            sigkill_err.contains("signal=9"),
+            "unexpected error: {sigkill_err}"
+        );
+
+        // (e) Normal exit 0 succeeds for any unit.
+        restarter
+            .classify_restart_outcome(DEFAULT_OTA_UNIT, true, Some(0), None)
+            .unwrap();
+        restarter
+            .classify_restart_outcome("doso-brainstem.service", true, Some(0), None)
+            .unwrap();
+
+        // (f) Custom DOSO_OTA_UNIT matches only that configured unit.
+        let custom = SystemdRestarter::new("doso-ota-custom.service");
+        assert_eq!(custom.ota_unit(), "doso-ota-custom.service");
+        custom
+            .classify_restart_outcome("doso-ota-custom.service", false, None, Some(SIGTERM_SIGNAL))
+            .expect("custom self-unit SIGTERM must be accepted");
+        assert!(
+            custom
+                .classify_restart_outcome(DEFAULT_OTA_UNIT, false, None, Some(SIGTERM_SIGNAL))
+                .is_err()
+        );
+        assert_eq!(SystemdRestarter::new("   ").ota_unit(), DEFAULT_OTA_UNIT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_restarter_unix_exit_status_accepts_self_sigterm_only() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let restarter = SystemdRestarter::default();
+        restarter
+            .evaluate_restart_status(DEFAULT_OTA_UNIT, std::process::ExitStatus::from_raw(15))
+            .expect("Unix SIGTERM on self unit must succeed");
+        assert!(
+            restarter
+                .evaluate_restart_status(
+                    "doso-brainstem.service",
+                    std::process::ExitStatus::from_raw(15)
+                )
+                .is_err()
+        );
+        assert!(
+            restarter
+                .evaluate_restart_status(DEFAULT_OTA_UNIT, std::process::ExitStatus::from_raw(9))
+                .is_err()
+        );
+        assert!(
+            restarter
+                .evaluate_restart_status(
+                    DEFAULT_OTA_UNIT,
+                    std::process::ExitStatus::from_raw(1 << 8)
+                )
+                .is_err()
+        );
+        restarter
+            .evaluate_restart_status(DEFAULT_OTA_UNIT, std::process::ExitStatus::from_raw(0))
+            .unwrap();
+    }
+
+    #[test]
+    fn self_upgrade_and_rollback_survive_self_sigterm_while_brainstem_sigterm_rolls_back() {
+        struct SigtermRestarter {
+            inner: SystemdRestarter,
+            restarted: Mutex<Vec<String>>,
+        }
+
+        impl ServiceRestarter for SigtermRestarter {
+            fn restart(&self, unit: &str) -> Result<()> {
+                self.restarted.lock().unwrap().push(unit.to_owned());
+                self.inner
+                    .classify_restart_outcome(unit, false, None, Some(SIGTERM_SIGNAL))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[36; 32]);
+        let key_path = dir.path().join("key.pem");
+        fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let components_root = dir.path().join("opt/doso/components");
+        let ota_v1 = components_root.join("ota/releases/1.0.0");
+        fs::create_dir_all(ota_v1.join("bin")).unwrap();
+        fs::write(ota_v1.join("bin/doso-ota"), b"ota-v1").unwrap();
+        atomic_swap_link(&components_root.join("ota/current"), &ota_v1).unwrap();
+        atomic_swap_link(&components_root.join("ota/last-known-good"), &ota_v1).unwrap();
+
+        let bs_v1 = components_root.join("brainstem/releases/1.0.0");
+        fs::create_dir_all(bs_v1.join("bin")).unwrap();
+        fs::write(bs_v1.join("bin/doso-brainstem"), b"bs-v1").unwrap();
+        atomic_swap_link(&components_root.join("brainstem/current"), &bs_v1).unwrap();
+        atomic_swap_link(&components_root.join("brainstem/last-known-good"), &bs_v1).unwrap();
+
+        let make_tar = |name: &str, rel_bin: &str, payload: &[u8]| -> Vec<u8> {
+            let src = dir.path().join(format!("src-{name}"));
+            let bin_path = src.join(rel_bin);
+            fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+            fs::write(&bin_path, payload).unwrap();
+            let archive_path = dir.path().join(format!("{name}.tar.gz"));
+            assert!(
+                Command::new("tar")
+                    .args(["-czf"])
+                    .arg(&archive_path)
+                    .args(["-C"])
+                    .arg(&src)
+                    .arg(".")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::read(&archive_path).unwrap()
+        };
+        let ota_bytes = make_tar("ota-1.1.0", "bin/doso-ota", b"ota-v2");
+        let bs_bytes = make_tar("bs-1.1.0", "bin/doso-brainstem", b"bs-v2");
+
+        let custom_ota_unit = "doso-ota-custom.service";
+        let make_cfg = || UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "d-sigterm".into(),
+            model: "m1".into(),
+            hardware_revision: "h1".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "1.0.0".into(),
+            current_version: "1.0.0".into(),
+            battery_percent: 90,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path.clone(),
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root.clone()),
+            keep_history: 2,
+            require_can_read_only: false,
+            min_vbus_v: DEFAULT_MIN_VBUS_V,
+            ota_unit: custom_ota_unit.into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+
+        // Ensure Updater::new constructs cleanly with custom ota_unit.
+        let _default_updater = Updater::new(make_cfg()).unwrap();
+
+        let restarter = Arc::new(SigtermRestarter {
+            inner: SystemdRestarter::new(custom_ota_unit),
+            restarted: Mutex::new(Vec::new()),
+        });
+        let updater = Updater::with_restarter(make_cfg(), restarter.clone()).unwrap();
+
+        // 1. Self-upgrade under cgroup SIGTERM keeps `current` on 1.1.0 and retains pending-self-upgrade.json!
+        let mut ota_m = base_manifest();
+        ota_m.artifact_type = ArtifactType::ComponentRelease;
+        ota_m.component = Some("ota".into());
+        ota_m.version = "1.1.0".into();
+        ota_m.artifact_size_bytes = ota_bytes.len() as u64;
+        ota_m.artifact_sha256 = Manifest::artifact_hash(&ota_bytes);
+        let job = updater
+            .schedule(&sign(&ota_m, &key), "sigterm-self-1")
+            .unwrap();
+        fs::write(updater.staging_artifact_path(&job.job_id), &ota_bytes).unwrap();
+        let mut verifying = updater.job().unwrap().unwrap();
+        verifying.phase = JobPhase::Verifying;
+        write_json(&updater.config.root.join("job.json"), &verifying).unwrap();
+
+        let installed = updater.install().unwrap();
+        assert_eq!(installed.phase, JobPhase::Rebooting);
+        assert!(updater.pending_self_upgrade().unwrap().is_some());
+        assert_eq!(
+            read_link_target(&components_root.join("ota/current")).unwrap(),
+            components_root.join("ota/releases/1.1.0")
+        );
+
+        // 2. Startup rollback self-restart under cgroup SIGTERM lands cleanly in RolledBack (not RecoveryRequired).
+        let rolled = updater.reconcile_self_upgrade(false).unwrap().unwrap();
+        assert_eq!(rolled.phase, JobPhase::RolledBack);
+        assert!(updater.pending_self_upgrade().unwrap().is_none());
+        assert_eq!(
+            read_link_target(&components_root.join("ota/current")).unwrap(),
+            ota_v1
+        );
+
+        // 3. Non-self unit (`doso-brainstem.service`) SIGTERM STILL fails and rolls back `current`!
+        let mut bs_m = base_manifest();
+        bs_m.artifact_type = ArtifactType::ComponentRelease;
+        bs_m.component = Some("brainstem".into());
+        bs_m.version = "1.1.0".into();
+        bs_m.sequence = 2;
+        bs_m.artifact_size_bytes = bs_bytes.len() as u64;
+        bs_m.artifact_sha256 = Manifest::artifact_hash(&bs_bytes);
+        let bs_job = updater
+            .schedule(&sign(&bs_m, &key), "sigterm-bs-1")
+            .unwrap();
+        fs::write(updater.staging_artifact_path(&bs_job.job_id), &bs_bytes).unwrap();
+        let mut bs_verifying = updater.job().unwrap().unwrap();
+        bs_verifying.phase = JobPhase::Verifying;
+        write_json(&updater.config.root.join("job.json"), &bs_verifying).unwrap();
+
+        let err = updater.install().unwrap_err().to_string();
+        assert!(
+            err.contains("service_restart_failed: doso-brainstem.service"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            read_link_target(&components_root.join("brainstem/current")).unwrap(),
+            bs_v1
+        );
+        assert_eq!(updater.job().unwrap().unwrap().phase, JobPhase::Failed);
+        assert_eq!(
+            *restarter.restarted.lock().unwrap(),
+            vec![
+                custom_ota_unit.to_owned(),
+                custom_ota_unit.to_owned(),
+                "doso-brainstem.service".to_owned(),
+            ]
+        );
     }
 }

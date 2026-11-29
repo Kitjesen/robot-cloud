@@ -1822,6 +1822,8 @@ class OtaConsoleTests(unittest.TestCase):
         self.assertNotIn("RuntimeDirectory=doso", po.OTA_SYSTEMD_UNIT)
         self.assertNotIn("RuntimeDirectoryPreserve", po.OTA_SYSTEMD_UNIT)
         self.assertIn("ReadWritePaths=/opt/doso /ota /var/lib/doso-ota -/run/doso", po.OTA_SYSTEMD_UNIT)
+        ota_svc_section = po.OTA_SYSTEMD_UNIT.split("[Service]", 1)[1].split("[Install]", 1)[0]
+        self.assertIn("\nKillMode=process\n", ota_svc_section)
 
         # Version resolver prefers live health version, falls back to /opt/doso/current symlink target
         self.assertEqual(po.resolve_installed_brainstem_version("v0.0.8-qa.1", "/opt/doso/releases/v0.0.7"), "0.0.8-qa.1")
@@ -1889,6 +1891,7 @@ class OtaConsoleTests(unittest.TestCase):
         unit_blobs = [v.decode("utf-8") for k, v in uploaded_files.items() if ".doso_ota_unit_" in k]
         self.assertEqual(len(unit_blobs), 1)
         self.assertNotIn("RuntimeDirectory=doso", unit_blobs[0])
+        self.assertIn("KillMode=process", unit_blobs[0])
 
         tmpfiles_blobs = [v.decode("utf-8") for k, v in uploaded_files.items() if ".doso_tmpfiles_" in k]
         self.assertEqual(tmpfiles_blobs, ["d /run/doso 0775 root sunrise -\n"])
@@ -1931,6 +1934,9 @@ class OtaConsoleTests(unittest.TestCase):
             )
         self.assertEqual(res2["syncedBrainstemVersion"], "0.0.8")
         self.assertIn("RuntimeDirectory=/d", sudo_scripts[-1])
+        self.assertIn("KillMode=process", sudo_scripts[-1])
+        self.assertIn("grep -Eq '^[[:space:]]*KillMode='", sudo_scripts[-1])
+        self.assertIn("a KillMode=process", sudo_scripts[-1])
 
     def test_p0_4_5_6_phases_clear_recovery_and_preflight_safety(self) -> None:
         self._configure_console()

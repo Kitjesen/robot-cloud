@@ -14,6 +14,8 @@ EnvironmentFile=/etc/doso/robot-cloud/ota/ota.env
 ExecStart=/usr/local/lib/doso-ota/doso-ota serve
 Restart=on-failure
 RestartSec=2
+# Only signal the main doso-ota PID on self-restart so child `systemctl restart --no-block` exits 0 cleanly.
+KillMode=process
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
