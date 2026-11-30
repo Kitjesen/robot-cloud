@@ -1,6 +1,7 @@
 use crate::{
-    ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HealthCheck, JobOrigin, JobPhase,
-    LiveSafetySummary, ManifestEnvelope, SystemHealthCheck, Updater, cloud, summarize_live_safety,
+    ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HardwareProbeConfig,
+    HardwareStatusCache, HealthCheck, JobOrigin, JobPhase, LiveSafetySummary, ManifestEnvelope,
+    SystemHealthCheck, Updater, cloud, summarize_live_safety,
 };
 use axum::{
     Json, Router,
@@ -63,6 +64,7 @@ struct ApiState {
     updater: Arc<Mutex<Updater>>,
     upload_lock: Arc<Mutex<()>>,
     safe_waiter_job: Arc<Mutex<Option<String>>>,
+    hardware_cache: Arc<HardwareStatusCache>,
     token: Option<String>,
     lan_signed_only: bool,
     safe_window_poll_interval: Duration,
@@ -200,6 +202,7 @@ pub fn build_router_with_options(
         updater,
         upload_lock: Arc::new(Mutex::new(())),
         safe_waiter_job: Arc::new(Mutex::new(None)),
+        hardware_cache: Arc::new(HardwareStatusCache::new(HardwareProbeConfig::default())),
         token,
         lan_signed_only: options.lan_signed_only,
         safe_window_poll_interval: if options.safe_window_poll_interval.is_zero() {
@@ -212,6 +215,7 @@ pub fn build_router_with_options(
     let json_routes = Router::new()
         .route("/health", get(process_health))
         .route("/v1/ota/status", get(status))
+        .route("/v1/hardware/status", get(hardware_status))
         .route("/v1/ota/jobs", post(start))
         .route("/v1/ota/jobs/{job_id}/download", post(download))
         .route("/v1/ota/jobs/{job_id}/install", post(install))
@@ -353,6 +357,11 @@ async fn status(State(state): State<ApiState>) -> Response {
         }),
     )
         .into_response()
+}
+
+async fn hardware_status(State(state): State<ApiState>) -> Response {
+    let report = state.hardware_cache.get_or_refresh().await;
+    (StatusCode::OK, Json(report)).into_response()
 }
 
 async fn start(
@@ -1732,5 +1741,83 @@ mod tests {
         assert_eq!(race_body["phase"], "rebooting");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hardware_status_route_respects_lan_signed_and_token_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[97; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1) lan_signed_only=true: read-only LAN clients can fetch /v1/hardware/status without Bearer token.
+        let app_lan = build_router_with_options(
+            updater.clone(),
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                ..ServerOptions::default()
+            },
+        );
+        let listener_lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_lan = listener_lan.local_addr().unwrap();
+        let srv_lan = tokio::spawn(async move {
+            let _ = axum::serve(listener_lan, app_lan).await;
+        });
+
+        let r_lan = client
+            .get(format!("http://{addr_lan}/v1/hardware/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_lan.status(), StatusCode::OK);
+        assert_eq!(
+            r_lan
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body: serde_json::Value = r_lan.json().await.unwrap();
+        assert!(body["observedAtMs"].as_u64().is_some());
+        assert!(body["motors"].is_object());
+        assert!(body["voice"].is_object());
+        assert!(body["camera"].is_object());
+        assert!(body["lidar"].is_object());
+        assert!(body["imu"].is_object());
+        srv_lan.abort();
+
+        // 2) lan_signed_only=false with token: unauthenticated request gets 401; Bearer token gets 200.
+        let app_tok = build_router_with_options(
+            updater,
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: false,
+                ..ServerOptions::default()
+            },
+        );
+        let listener_tok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_tok = listener_tok.local_addr().unwrap();
+        let srv_tok = tokio::spawn(async move {
+            let _ = axum::serve(listener_tok, app_tok).await;
+        });
+
+        let r_unauth = client
+            .get(format!("http://{addr_tok}/v1/hardware/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_auth = client
+            .get(format!("http://{addr_tok}/v1/hardware/status"))
+            .bearer_auth("admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_auth.status(), StatusCode::OK);
+        srv_tok.abort();
     }
 }

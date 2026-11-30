@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod cloud;
 mod download;
+pub mod hardware;
 mod health;
 mod manifest;
 pub mod policy;
@@ -11,6 +12,10 @@ pub use cloud::{
     CloudClient, CloudJobReport, CloudJobStatus, CloudNextJob, CloudPollConfig,
     DeviceLocalJobSnapshot, DeviceSafetySnapshot, DeviceStatusReport, ReportJobOutcome,
     agent_git_sha, collect_device_status_report, report_device_status_once,
+};
+pub use hardware::{
+    CameraHardwareStatus, HardwareProbeConfig, HardwareStatusCache, HardwareStatusReport,
+    ImuHardwareStatus, LidarHardwareStatus, MotorsHardwareStatus, VoiceHardwareStatus,
 };
 pub use health::{
     ComponentHttpHealthCheck, HealthCheck, HealthReport, HttpSafetyPreCheck, SafetyPreCheck,
