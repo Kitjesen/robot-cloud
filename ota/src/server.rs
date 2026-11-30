@@ -309,9 +309,15 @@ async fn shutdown_signal() {
 }
 
 async fn process_health(State(state): State<ApiState>) -> Response {
+    let agent_version = state
+        .updater
+        .try_lock()
+        .ok()
+        .map(|u| u.effective_agent_version())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
     let mut body = json!({
         "service": "doso-ota",
-        "agentVersion": env!("CARGO_PKG_VERSION"),
+        "agentVersion": agent_version,
         "ready": true,
         "lanDirectOta": state.lan_signed_only
     });

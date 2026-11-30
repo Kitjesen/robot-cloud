@@ -8,7 +8,22 @@ use std::{
     time::Duration,
 };
 
+const PROGRESS_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+const PROGRESS_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+
 pub async fn download_resumable(url: &str, destination: &Path, size: u64) -> Result<u64> {
+    download_resumable_with_progress(url, destination, size, |_| {}).await
+}
+
+pub async fn download_resumable_with_progress<F>(
+    url: &str,
+    destination: &Path,
+    size: u64,
+    mut on_progress: F,
+) -> Result<u64>
+where
+    F: FnMut(u64),
+{
     let partial = destination.with_extension("part");
     let journal = destination.with_extension("journal");
     let mut offset = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
@@ -37,6 +52,11 @@ pub async fn download_resumable(url: &str, destination: &Path, size: u64) -> Res
                 offset = 0;
             }
         }
+    }
+    let mut last_reported = 0u64;
+    if offset > 0 {
+        on_progress(offset);
+        last_reported = offset;
     }
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -76,23 +96,57 @@ pub async fn download_resumable(url: &str, destination: &Path, size: u64) -> Res
             OpenOptions::new().append(true).open(&partial)?
         };
         let mut received = offset;
+        let mut bytes_since_checkpoint = 0u64;
+        let mut last_checkpoint = tokio::time::Instant::now();
         let mut response = response;
-        while let Some(chunk) = response.chunk().await? {
-            received += chunk.len() as u64;
-            ensure!(received <= size, "download_exceeds_manifest_size");
-            file.write_all(&chunk)?;
-            file.flush()?;
-            fs::write(&journal, received.to_string())?;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    received += chunk.len() as u64;
+                    ensure!(received <= size, "download_exceeds_manifest_size");
+                    file.write_all(&chunk)?;
+                    bytes_since_checkpoint += chunk.len() as u64;
+                    if bytes_since_checkpoint >= PROGRESS_CHECKPOINT_BYTES
+                        || last_checkpoint.elapsed() >= PROGRESS_CHECKPOINT_INTERVAL
+                    {
+                        file.flush()?;
+                        fs::write(&journal, received.to_string())?;
+                        if received != last_reported {
+                            on_progress(received);
+                            last_reported = received;
+                        }
+                        bytes_since_checkpoint = 0;
+                        last_checkpoint = tokio::time::Instant::now();
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = file.flush();
+                    let _ = fs::write(&journal, received.to_string());
+                    return Err(err.into());
+                }
+            }
         }
+        file.flush()?;
         file.sync_all()?;
+        fs::write(&journal, received.to_string())?;
+        if received != last_reported {
+            on_progress(received);
+        }
         offset = received;
     }
     ensure!(
         offset == size && fs::metadata(&partial)?.len() == size,
         "download_incomplete"
     );
-    verify_hash(&partial, size, None)?;
-    fs::rename(&partial, destination)?;
+    if let Err(err) = fs::rename(&partial, destination) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied && destination.exists() {
+            fs::remove_file(destination)?;
+            fs::rename(&partial, destination)?;
+        } else {
+            return Err(err.into());
+        }
+    }
     let _ = fs::remove_file(journal);
     Ok(size)
 }
@@ -104,7 +158,7 @@ pub fn verify_hash(path: &Path, expected_size: u64, expected_hash: Option<&str>)
         "artifact_size_mismatch"
     );
     let mut hash = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
@@ -300,6 +354,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"abcdef");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn emits_monotonic_progress_and_resumes_with_checkpoints() {
+        let total_size = PROGRESS_CHECKPOINT_BYTES as usize + 256 * 1024;
+        let payload = vec![0x5au8; total_size];
+        let payload_srv = std::sync::Arc::new(payload.clone());
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/big",
+            get(move |request: Request<Body>| {
+                let data = payload_srv.clone();
+                async move {
+                    let start = request
+                        .headers()
+                        .get("range")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix("bytes="))
+                        .and_then(|value| value.strip_suffix("-"))
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let remaining = data[start..].to_vec();
+                    let body = Body::from(remaining.clone());
+                    if start == 0 {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(body)
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header("content-length", remaining.len())
+                            .body(body)
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("big.artifact");
+        let partial = destination.with_extension("part");
+        let journal = destination.with_extension("journal");
+        let seed_len = 64 * 1024;
+        fs::write(&partial, &payload[..seed_len]).unwrap();
+        fs::write(&journal, seed_len.to_string()).unwrap();
+
+        let mut progress = Vec::new();
+        let got = download_resumable_with_progress(
+            &format!("http://{address}/big"),
+            &destination,
+            total_size as u64,
+            |bytes| progress.push(bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, total_size as u64);
+        assert_eq!(fs::read(&destination).unwrap(), payload);
+        assert!(
+            progress.len() >= 3,
+            "expected resume + checkpoint + completion callbacks, got {progress:?}"
+        );
+        assert_eq!(progress[0], seed_len as u64);
+        assert_eq!(progress.last().copied(), Some(total_size as u64));
+        assert!(progress.windows(2).all(|w| w[0] < w[1]));
         server.abort();
     }
 }
