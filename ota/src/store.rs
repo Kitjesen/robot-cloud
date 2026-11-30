@@ -1691,8 +1691,20 @@ impl Updater {
         self.install_inner(false, None)
     }
 
+    fn park_waiting_safe_window(&self, mut job: Job, reason: String) -> Result<Job> {
+        if job.phase == JobPhase::WaitingSafeWindow && job.error.as_deref() == Some(reason.as_str())
+        {
+            return Ok(job);
+        }
+        job.phase = JobPhase::WaitingSafeWindow;
+        job.error = Some(reason);
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(job)
+    }
+
     pub async fn install_async(&self) -> Result<Job> {
-        let mut job = self.required_job()?;
+        let job = self.required_job()?;
         ensure!(
             matches!(job.phase, JobPhase::Verifying | JobPhase::WaitingSafeWindow),
             "ota_install_phase_invalid"
@@ -1700,11 +1712,7 @@ impl Updater {
         if let SafetyDecision::Unsafe(reason) =
             self.evaluate_safety_pre_check_async(&job.manifest).await
         {
-            job.phase = JobPhase::WaitingSafeWindow;
-            job.error = Some(reason);
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+            return self.park_waiting_safe_window(job, reason);
         }
         let pre_captured_boot_id = if job.manifest.effective_component() == Some("brainstem") {
             Some(self.snapshot_brainstem_boot_id_async().await)
@@ -1736,11 +1744,7 @@ impl Updater {
         if !safety_already_verified
             && let SafetyDecision::Unsafe(reason) = self.evaluate_safety_pre_check(&manifest)
         {
-            job.phase = JobPhase::WaitingSafeWindow;
-            job.error = Some(reason);
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+            return self.park_waiting_safe_window(job, reason);
         }
         job.error = None;
 
@@ -2058,11 +2062,7 @@ impl Updater {
         if let SafetyDecision::Unsafe(reason) =
             self.evaluate_safety_pre_check_async(&job.manifest).await
         {
-            job.phase = JobPhase::WaitingSafeWindow;
-            job.error = Some(reason);
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+            return self.park_waiting_safe_window(job, reason);
         }
         job.error = None;
 
@@ -2167,11 +2167,7 @@ impl Updater {
         if let SafetyDecision::Unsafe(reason) =
             self.evaluate_safety_pre_check_async(&job.manifest).await
         {
-            job.phase = JobPhase::WaitingSafeWindow;
-            job.error = Some(reason);
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+            return self.park_waiting_safe_window(job, reason);
         }
         job.error = None;
         job.phase = JobPhase::Installing;
