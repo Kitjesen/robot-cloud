@@ -688,7 +688,7 @@ def patrol_fleet(
         }
         try:
             # Single SSH session & single compound command per robot to minimize tunnel load.
-            svc_args = " ".join(robot_ops.ALLOWED_SERVICES)
+            svc_args = " ".join(robot_ops.CORE_SERVICES)
             compound = (
                 "printf '===HOST===\\n'; hostname; "
                 "printf '===UPTIME===\\n'; uptime -p 2>/dev/null || uptime; "

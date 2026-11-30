@@ -256,6 +256,8 @@ def start_mock_cloud(state: MockCloudState) -> tuple[ThreadingHTTPServer, str]:
                     "deviceId": dev_id,
                     "kind": body["kind"],
                     "unit": body.get("unit"),
+                    **({"component": body["component"]} if body.get("component") else {}),
+                    **({"lines": body["lines"]} if body.get("lines") is not None else {}),
                     "status": "pending",
                     "createdAtMs": 1764200300000,
                     "updatedAtMs": 1764200300000,
@@ -2279,6 +2281,48 @@ class OtaConsoleTests(unittest.TestCase):
             self.assertEqual(len(self.cloud_state.jobs), 0)
         finally:
             self.cloud_state.fail_devices_status = False
+
+    def test_voice_and_lingtu_remote_ops_allowlists_and_command_forwarding(self) -> None:
+        self._configure_console()
+        ro = console.robot_ops
+
+        self.assertEqual(
+            ro.CORE_SERVICES,
+            (
+                "doso-brainstem.service",
+                "doso-ota.service",
+                "doso-cloud-link.service",
+                "doso-ops-tunnel.service",
+            ),
+        )
+        for unit in ("doso-voice.service", "doso-voice-api.service", "lt-stack.target", "lt-host.service"):
+            self.assertEqual(ro.validate_service(unit), unit)
+            self.assertIn(unit, ro.ALLOWED_SERVICES)
+            self.assertNotIn(unit, ro.CORE_SERVICES)
+        self.assertIn("lt-stack.target", ro.MOTION_GUARDED_SERVICES)
+        self.assertNotIn("doso-voice.service", ro.MOTION_GUARDED_SERVICES)
+        with self.assertRaises(ro.RobotOpsError):
+            ro.validate_service("sshd.service")
+
+        for unit in ("lt-stack.target", "doso-voice.service"):
+            st, created = self._req(
+                "POST",
+                "/api/devices/dog-01/commands",
+                body={"kind": "restart_service", "unit": unit},
+            )
+            self.assertEqual(st, 202)
+            self.assertEqual(created["kind"], "restart_service")
+            self.assertEqual(created["unit"], unit)
+
+        for comp in ("lingtu", "voice"):
+            st_rb, rb_cmd = self._req(
+                "POST",
+                "/api/devices/dog-01/commands",
+                body={"kind": "rollback_firmware", "component": comp},
+            )
+            self.assertEqual(st_rb, 202)
+            self.assertEqual(rb_cmd["kind"], "rollback_firmware")
+            self.assertEqual(rb_cmd["component"], comp)
 
 
 if __name__ == "__main__":

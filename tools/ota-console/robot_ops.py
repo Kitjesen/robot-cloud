@@ -18,11 +18,35 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
-ALLOWED_SERVICES = (
+CORE_SERVICES = (
     "doso-brainstem.service",
     "doso-ota.service",
     "doso-cloud-link.service",
     "doso-ops-tunnel.service",
+)
+OPTIONAL_SERVICES = (
+    "doso-voice.service",
+    "doso-voice-api.service",
+    "doso-voice-audio.service",
+    "doso-voice-memory.service",
+    "lt-stack.target",
+    "lt-host.service",
+    "lt-driver.service",
+    "lt-lidar.service",
+    "lt-slam.service",
+    "lt-maps.service",
+    "lt-nav.service",
+    "lt-terrain.service",
+    "lt-explore.service",
+)
+ALLOWED_SERVICES = CORE_SERVICES + OPTIONAL_SERVICES
+MOTION_GUARDED_SERVICES = frozenset(
+    {
+        "doso-brainstem.service",
+        "lt-stack.target",
+        "lt-driver.service",
+        "lt-nav.service",
+    }
 )
 ALLOWED_SERVICE_ACTIONS = ("restart", "start", "stop")
 
@@ -377,14 +401,14 @@ def control_service(cfg: dict[str, str], target: dict[str, Any], unit: str, acti
     clean_action = validate_service_action(action)
 
     with open_robot_ssh(cfg, target) as client:
-        if clean_unit == "doso-brainstem.service" and clean_action in ("restart", "stop"):
+        if clean_unit in MOTION_GUARDED_SERVICES and clean_action in ("restart", "stop"):
             _, h_out, _ = _exec_cmd(client, "curl -s --max-time 3 http://127.0.0.1:5054/health || echo '{}'", timeout_s=6)
             try:
                 h = json.loads(h_out.strip() or "{}")
             except ValueError:
                 h = {}
             if h.get("motor_output_enabled") is True:
-                raise RobotOpsError("电机使能开启中，禁止停止或重启主控")
+                raise RobotOpsError(f"电机使能开启中，禁止停止或重启 {clean_unit}")
 
         code, out, err = _exec_sudo(client, cfg, f"systemctl {clean_action} {shlex.quote(clean_unit)}", timeout_s=20, target=target)
         if code != 0:

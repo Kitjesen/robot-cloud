@@ -3115,6 +3115,8 @@
         if (!confirm("确认下发「解除恢复锁定」指令？")) return;
       } else if (kind === "restart_service" && unit === "doso-brainstem.service") {
         if (!confirm("确认远程重启主控服务？（若电机处于使能状态，机端会自动拒绝重启）")) return;
+      } else if (kind === "restart_service" && unit === "lt-stack.target") {
+        if (!confirm("确认远程重启导航服务栈？（若电机处于使能状态，机端会自动拒绝重启）")) return;
       }
       btn.disabled = true;
       try {
