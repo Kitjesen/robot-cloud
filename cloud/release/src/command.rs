@@ -17,6 +17,19 @@ pub const ALLOWED_REMOTE_UNITS: &[&str] = &[
     "doso-ota.service",
     "doso-cloud-link.service",
     "doso-ops-tunnel.service",
+    "doso-voice.service",
+    "doso-voice-api.service",
+    "doso-voice-audio.service",
+    "doso-voice-memory.service",
+    "lt-stack.target",
+    "lt-host.service",
+    "lt-driver.service",
+    "lt-lidar.service",
+    "lt-slam.service",
+    "lt-maps.service",
+    "lt-nav.service",
+    "lt-terrain.service",
+    "lt-explore.service",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +155,10 @@ pub fn validate_remote_unit(raw: &str) -> Result<String> {
 pub fn validate_rollback_component(raw: &str) -> Result<String> {
     let comp = raw.trim();
     ensure!(
-        matches!(comp, "brainstem" | "ota" | "cloud-link"),
+        matches!(
+            comp,
+            "brainstem" | "ota" | "cloud-link" | "voice" | "lingtu"
+        ),
         "rollback_component_not_allowed"
     );
     Ok(comp.to_string())
@@ -358,5 +374,74 @@ mod tests {
         assert_eq!(cmd.expires_at_ms, 185_000);
         let encoded = serde_json::to_value(&cmd).unwrap();
         assert_eq!(encoded["kind"], "clear_recovery");
+    }
+
+    #[test]
+    fn allows_voice_and_lingtu_units_and_rollback_components() {
+        for unit in [
+            "lt-stack.target",
+            "lt-host.service",
+            "doso-voice.service",
+            "doso-voice-api.service",
+        ] {
+            let restart = build_command(
+                "dog-3",
+                CreateCommandRequest {
+                    kind: RemoteCommandKind::RestartService,
+                    unit: Some(unit.into()),
+                    lines: None,
+                    component: None,
+                    ttl_seconds: None,
+                },
+                2_000,
+            )
+            .unwrap();
+            assert_eq!(restart.unit.as_deref(), Some(unit));
+
+            let logs = build_command(
+                "dog-3",
+                CreateCommandRequest {
+                    kind: RemoteCommandKind::CollectLogs,
+                    unit: Some(unit.into()),
+                    lines: Some(50),
+                    component: None,
+                    ttl_seconds: None,
+                },
+                2_000,
+            )
+            .unwrap();
+            assert_eq!(logs.unit.as_deref(), Some(unit));
+        }
+
+        for comp in ["voice", "lingtu", "brainstem", "ota", "cloud-link"] {
+            let rb = build_command(
+                "dog-3",
+                CreateCommandRequest {
+                    kind: RemoteCommandKind::RollbackFirmware,
+                    unit: None,
+                    lines: None,
+                    component: Some(comp.into()),
+                    ttl_seconds: None,
+                },
+                2_000,
+            )
+            .unwrap();
+            assert_eq!(rb.component.as_deref(), Some(comp));
+        }
+
+        assert!(
+            build_command(
+                "dog-3",
+                CreateCommandRequest {
+                    kind: RemoteCommandKind::RollbackFirmware,
+                    unit: None,
+                    lines: None,
+                    component: Some("fw-esp32".into()),
+                    ttl_seconds: None,
+                },
+                2_000,
+            )
+            .is_err()
+        );
     }
 }
