@@ -1,5 +1,5 @@
 use crate::{
-    ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HealthCheck, JobPhase,
+    ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HealthCheck, JobOrigin, JobPhase,
     LiveSafetySummary, ManifestEnvelope, SystemHealthCheck, Updater, cloud, summarize_live_safety,
 };
 use axum::{
@@ -230,6 +230,10 @@ pub fn build_router_with_options(
         )
         .layer(DefaultBodyLimit::disable());
 
+    if state.lan_signed_only && tokio::runtime::Handle::try_current().is_ok() {
+        rearm_safe_window_waiter_if_needed(state.clone());
+    }
+
     Router::new()
         .merge(json_routes)
         .merge(upload_routes)
@@ -237,6 +241,21 @@ pub fn build_router_with_options(
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+fn rearm_safe_window_waiter_if_needed(state: ApiState) {
+    tokio::spawn(async move {
+        let waiting_lan_job_id = {
+            let updater = state.updater.lock().await;
+            updater.job().ok().flatten().and_then(|j| {
+                (j.origin == JobOrigin::Lan && j.phase == JobPhase::WaitingSafeWindow)
+                    .then_some(j.job_id)
+            })
+        };
+        if let Some(job_id) = waiting_lan_job_id {
+            spawn_safe_window_waiter(state, job_id);
+        }
+    });
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
@@ -404,7 +423,7 @@ async fn handle_upload(
         match updater.prepare_local_upload(&job_id, component.as_deref()) {
             Ok(target) => target,
             Err(error) => {
-                let msg = error.to_string();
+                let msg = format!("{error:#}");
                 let status = if msg.contains("not_found") {
                     StatusCode::NOT_FOUND
                 } else {
@@ -519,7 +538,7 @@ async fn handle_upload(
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
         Err(error) => {
             let _ = std::fs::remove_file(&target.part_path);
-            error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+            error_response(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}"))
         }
     }
 }
@@ -538,7 +557,7 @@ async fn download(
     }
     match updater.download().await {
         Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+        Err(error) => error_response(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
     }
 }
 
@@ -555,6 +574,13 @@ async fn install(
             Ok(job) => job,
             Err(error) => return error.into_response(),
         };
+        // Idempotent retry when the background safe-window watcher has already advanced the job.
+        if matches!(
+            job.phase,
+            JobPhase::Installing | JobPhase::Rebooting | JobPhase::HealthChecking
+        ) {
+            return (StatusCode::ACCEPTED, Json(job)).into_response();
+        }
         match job.manifest.artifact_type {
             ArtifactType::PolicyPackage => updater.install_policy().await,
             ArtifactType::ReleaseBundle => {
@@ -578,7 +604,7 @@ async fn install(
             }
             (StatusCode::ACCEPTED, Json(job)).into_response()
         }
-        Err(error) => error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+        Err(error) => error_response(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
     }
 }
 
@@ -598,35 +624,57 @@ fn spawn_safe_window_waiter(state: ApiState, job_id: String) {
             if Instant::now() >= deadline {
                 break;
             }
-            let (still_waiting, artifact_type, checker) = {
+            let wait_snapshot = {
                 let updater = state.updater.lock().await;
                 let current = updater.job().ok().flatten();
+                let profile = updater.profile();
                 match current {
-                    Some(j) if j.job_id == job_id && j.phase == JobPhase::WaitingSafeWindow => (
-                        true,
-                        Some(j.manifest.artifact_type),
-                        updater.safety_checker(),
-                    ),
-                    _ => (false, None, None),
+                    Some(j) if j.job_id == job_id && j.phase == JobPhase::WaitingSafeWindow => {
+                        Some((
+                            j.manifest.artifact_type,
+                            j.manifest.minimum_battery_percent,
+                            updater.safety_checker(),
+                            updater.config().min_vbus_v,
+                            profile.battery_percent,
+                            profile.task_running,
+                        ))
+                    }
+                    _ => None,
                 }
             };
-            if !still_waiting {
+            let Some((
+                artifact_type,
+                min_battery,
+                checker,
+                min_vbus_v,
+                profile_battery,
+                task_running,
+            )) = wait_snapshot
+            else {
                 break;
+            };
+            if task_running {
+                continue;
             }
             if let Some(c) = checker {
-                let is_grounded_disabled = tokio::task::spawn_blocking(move || c.query_safety())
+                let is_safe_ready = tokio::task::spawn_blocking(move || c.query_safety())
                     .await
                     .ok()
                     .and_then(|r| r.ok())
                     .is_some_and(|st| {
-                        !st.motor_output_enabled
-                            && st.cms_state.as_deref().is_none_or(|s| {
-                                s.trim().is_empty() || s.trim().eq_ignore_ascii_case("grounded")
-                            })
+                        let grounded = st.cms_state.as_deref().is_none_or(|s| {
+                            s.trim().is_empty() || s.trim().eq_ignore_ascii_case("grounded")
+                        });
+                        let vbus_ok = st.vbus_min_v.is_none_or(|v| v <= 0.0 || v >= min_vbus_v);
+                        let battery_ok =
+                            st.battery_percent.unwrap_or(profile_battery) >= min_battery;
+                        !st.motor_output_enabled && grounded && vbus_ok && battery_ok
                     });
-                if !is_grounded_disabled {
+                if !is_safe_ready {
                     continue;
                 }
+            } else if profile_battery < min_battery {
+                continue;
             }
             let outcome = {
                 let updater = state.updater.lock().await;
@@ -638,8 +686,8 @@ fn spawn_safe_window_waiter(state: ApiState, job_id: String) {
                     break;
                 }
                 match artifact_type {
-                    Some(ArtifactType::PolicyPackage) => updater.install_policy().await,
-                    Some(ArtifactType::ReleaseBundle) => {
+                    ArtifactType::PolicyPackage => updater.install_policy().await,
+                    ArtifactType::ReleaseBundle => {
                         updater
                             .install_bundle(state.health.clone(), Duration::from_millis(500))
                             .await
@@ -1515,6 +1563,173 @@ mod tests {
             updater.lock().await.job().unwrap().unwrap().phase,
             JobPhase::Cancelled
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn waiting_safe_window_rearms_after_daemon_restart_and_gates_vbus_idempotently() {
+        use crate::{SafetyPreCheck, SafetyStatus};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        struct DynamicSafety {
+            motors_on: Arc<AtomicBool>,
+            vbus_dv: Arc<AtomicU32>, // decivolts, e.g. 400 = 40.0V, 515 = 51.5V
+        }
+        impl SafetyPreCheck for DynamicSafety {
+            fn query_safety(&self) -> anyhow::Result<SafetyStatus> {
+                let motors_on = self.motors_on.load(Ordering::SeqCst);
+                let vbus = self.vbus_dv.load(Ordering::SeqCst) as f32 / 10.0;
+                Ok(SafetyStatus {
+                    motor_output_enabled: motors_on,
+                    cms_state: Some(if motors_on { "standing" } else { "grounded" }.into()),
+                    vbus_min_v: Some(vbus),
+                    battery_percent: Some(80),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[95; 32]);
+        let motors_on = Arc::new(AtomicBool::new(false));
+        let vbus_dv = Arc::new(AtomicU32::new(400)); // 40.0V < 44.0V default min_vbus_v
+
+        let src_dir = dir.path().join("pkg-src-rearm");
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        let bin_bytes = b"#!/bin/sh\necho rearm-ok\n";
+        std::fs::write(src_dir.join("bin/doso-brainstem"), bin_bytes).unwrap();
+        let sha_bin = Manifest::artifact_hash(bin_bytes);
+        std::fs::write(
+            src_dir.join("SHA256SUMS"),
+            format!("{sha_bin}  bin/doso-brainstem\n"),
+        )
+        .unwrap();
+        let tar_path = dir.path().join("brainstem-0.0.5.tar.gz");
+        let status = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&tar_path)
+            .args(["-C"])
+            .arg(&src_dir)
+            .args(["bin/doso-brainstem", "SHA256SUMS"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let tar_bytes = std::fs::read(&tar_path).unwrap();
+
+        let manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.5",
+            25,
+            &tar_bytes,
+        );
+
+        // Simulate initial daemon parking a LAN job in WaitingSafeWindow due to low voltage,
+        // then exiting (dropping its background waiter).
+        let job_id = {
+            let updater1 = make_test_updater(dir.path(), &key);
+            updater1
+                .lock()
+                .await
+                .set_safety_check(Some(Arc::new(DynamicSafety {
+                    motors_on: motors_on.clone(),
+                    vbus_dv: vbus_dv.clone(),
+                })));
+            let guard = updater1.lock().await;
+            let scheduled = guard
+                .schedule_lan_signed(&sign_manifest(&manifest, &key), "k-rearm")
+                .unwrap();
+            let target = guard.prepare_local_upload(&scheduled.job_id, None).unwrap();
+            std::fs::write(&target.part_path, &tar_bytes).unwrap();
+            guard
+                .commit_local_upload(
+                    &scheduled.job_id,
+                    None,
+                    &target.part_path,
+                    tar_bytes.len() as u64,
+                    &Manifest::artifact_hash(&tar_bytes),
+                )
+                .unwrap();
+            let parked = guard.install_async().await.unwrap();
+            assert_eq!(parked.phase, JobPhase::WaitingSafeWindow);
+            let seq_after_park = parked.progress_sequence;
+            // Re-evaluating with the same unsafe reason must NOT churn progress_sequence.
+            let parked_again = guard.install_async().await.unwrap();
+            assert_eq!(parked_again.progress_sequence, seq_after_park);
+            scheduled.job_id
+        };
+
+        // Restart daemon with a fresh Updater + Router (no manual POST /install called!).
+        let updater2 = make_test_updater(dir.path(), &key);
+        updater2
+            .lock()
+            .await
+            .set_safety_check(Some(Arc::new(DynamicSafety {
+                motors_on: motors_on.clone(),
+                vbus_dv: vbus_dv.clone(),
+            })));
+        let app = build_router_with_options(
+            updater2.clone(),
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                safe_window_poll_interval: Duration::from_millis(30),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // While vbus is still 40.0V, waiter must keep job parked without bumping progressSequence.
+        let seq_before = updater2
+            .lock()
+            .await
+            .job()
+            .unwrap()
+            .unwrap()
+            .progress_sequence;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let still_parked = updater2.lock().await.job().unwrap().unwrap();
+        assert_eq!(still_parked.phase, JobPhase::WaitingSafeWindow);
+        assert_eq!(still_parked.progress_sequence, seq_before);
+
+        // Raise vbus to 51.5V -> re-armed waiter automatically resumes without any /install call!
+        vbus_dv.store(515, Ordering::SeqCst);
+        let mut resumed = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let st: serde_json::Value = client
+                .get(format!("http://{addr}/v1/ota/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["job"]["phase"] == "rebooting" {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(
+            resumed,
+            "persisted WaitingSafeWindow LAN job must auto-resume after daemon restart once vbus recovers"
+        );
+
+        // Calling POST /install after watcher already transitioned to rebooting is race-free (202)!
+        let r_race = client
+            .post(format!("http://{addr}/v1/ota/jobs/{job_id}/install"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_race.status(), StatusCode::ACCEPTED);
+        let race_body: serde_json::Value = r_race.json().await.unwrap();
+        assert_eq!(race_body["phase"], "rebooting");
 
         srv.abort();
     }
