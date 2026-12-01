@@ -488,7 +488,30 @@ class OtaConsoleTests(unittest.TestCase):
                 "sha256": sha,
             }
 
-        with mock.patch.object(console.ops, "upload_to_oss", side_effect=fake_oss_upload):
+        gh_sync_calls: list[dict[str, Any]] = []
+
+        def fake_gh_sync(**kwargs: Any) -> dict[str, Any]:
+            gh_sync_calls.append(kwargs)
+            return {
+                "repo": kwargs["repo"],
+                "tagName": kwargs["tag_name"],
+                "title": kwargs["title"],
+                "prerelease": bool(kwargs.get("prerelease")),
+                "releaseId": 1,
+                "htmlUrl": f"https://github.com/{kwargs['repo']}/releases/tag/{kwargs['tag_name']}",
+                "assetName": kwargs["asset_name"],
+                "assetSizeBytes": 123,
+                "assetSha256": "0" * 64,
+                "assetUrl": f"https://github.com/{kwargs['repo']}/releases/download/{kwargs['tag_name']}/{kwargs['asset_name']}",
+                "action": "created",
+                "assetAction": "uploaded",
+                "authSource": "test",
+            }
+
+        with (
+            mock.patch.object(console.ops, "upload_to_oss", side_effect=fake_oss_upload),
+            mock.patch.object(console.ops, "sync_github_release", side_effect=fake_gh_sync),
+        ):
             st_pub, res = self._req(
                 "POST",
                 "/api/releases/publish",
@@ -506,6 +529,12 @@ class OtaConsoleTests(unittest.TestCase):
             )
 
         self.assertEqual(st_pub, 200)
+        self.assertEqual(len(gh_sync_calls), 1)
+        self.assertEqual(gh_sync_calls[0]["repo"], "Kitjesen/brainstem")
+        self.assertEqual(gh_sync_calls[0]["tag_name"], "v0.2.0")
+        self.assertTrue(gh_sync_calls[0]["prerelease"])
+        self.assertEqual(gh_sync_calls[0]["asset_name"], "doso-brainstem-v0.2.0-linux-arm64.tar.gz")
+        self.assertEqual(res["githubRelease"]["tagName"], "v0.2.0")
         self.assertEqual(res["releaseId"], "brainstem-0.2.0-qa-s10")
         self.assertEqual(uploaded_keys, ["firmware/qa/brainstem-0.2.0-qa-s10/brainstem.tar.gz"])
         self.assertEqual(res["job"]["deviceId"], "dog-01")
@@ -612,7 +641,30 @@ class OtaConsoleTests(unittest.TestCase):
             sha, size = console.ops.sha256_file(kwargs["file_path"])
             return {"uploaded": True, "objectKey": kwargs["object_key"], "sizeBytes": size, "sha256": sha}
 
-        with mock.patch.object(console.ops, "upload_to_oss", side_effect=fake_apk_oss):
+        gh_apk_calls: list[dict[str, Any]] = []
+
+        def fake_apk_gh_sync(**kwargs: Any) -> dict[str, Any]:
+            gh_apk_calls.append(kwargs)
+            return {
+                "repo": kwargs["repo"],
+                "tagName": kwargs["tag_name"],
+                "title": kwargs["title"],
+                "prerelease": bool(kwargs.get("prerelease")),
+                "releaseId": 2,
+                "htmlUrl": f"https://github.com/{kwargs['repo']}/releases/tag/{kwargs['tag_name']}",
+                "assetName": kwargs["asset_name"],
+                "assetSizeBytes": len(apk_bytes),
+                "assetSha256": hashlib.sha256(apk_bytes).hexdigest(),
+                "assetUrl": f"https://github.com/{kwargs['repo']}/releases/download/{kwargs['tag_name']}/{kwargs['asset_name']}",
+                "action": "created",
+                "assetAction": "uploaded",
+                "authSource": "test",
+            }
+
+        with (
+            mock.patch.object(console.ops, "upload_to_oss", side_effect=fake_apk_oss),
+            mock.patch.object(console.ops, "sync_github_release", side_effect=fake_apk_gh_sync),
+        ):
             st_pub, res = self._req(
                 "POST",
                 "/api/android/publish",
@@ -628,6 +680,12 @@ class OtaConsoleTests(unittest.TestCase):
         self.assertEqual(st_pub, 200)
         self.assertTrue(res["verifiedLatest"]["updateAvailable"])
         self.assertEqual(res["verifiedLatest"]["versionCode"], 57)
+        self.assertEqual(len(gh_apk_calls), 1)
+        self.assertEqual(gh_apk_calls[0]["repo"], "Kitjesen/doso-app")
+        self.assertEqual(gh_apk_calls[0]["tag_name"], "v0.1.0-qa-code57")
+        self.assertTrue(gh_apk_calls[0]["prerelease"])
+        self.assertTrue(any(s["step"] == "github" and s["status"] == "ok" for s in res["steps"]))
+        self.assertEqual(res["githubRelease"]["tagName"], "v0.1.0-qa-code57")
 
         st_ov, ov = self._req("GET", "/api/overview")
         self.assertEqual(st_ov, 200)
@@ -1328,6 +1386,11 @@ class OtaConsoleTests(unittest.TestCase):
                 "upload_to_oss",
                 return_value={"objectKey": "firmware/stable/brainstem-0.0.5-stable-s205/brainstem.tar.gz", "uploaded": True},
             ),
+            mock.patch.object(
+                console.ops,
+                "sync_github_release",
+                side_effect=AssertionError("sourceMode=github must not re-sync back to GitHub"),
+            ),
         ):
             st_pub_gh, pub_gh = self._req(
                 "POST",
@@ -1348,6 +1411,7 @@ class OtaConsoleTests(unittest.TestCase):
             self.assertEqual(st_pub_gh, 200)
             self.assertEqual(pub_gh["releaseId"], "brainstem-0.0.5-stable-s205")
             self.assertEqual(pub_gh["steps"][0]["step"], "download")
+            self.assertTrue(pub_gh["githubRelease"]["skipped"])
 
         # Cloud command guardrails & protected cloud file path guards
         self.assertEqual(co.validate_cloud_command("df -h"), "df -h")
@@ -1643,24 +1707,29 @@ class OtaConsoleTests(unittest.TestCase):
             (pol_dir / "policy.yaml").write_text("name: flat-v2\nfile: model.onnx\n", encoding="utf-8")
             (pol_dir / "model.onnx").write_bytes(b"fake-onnx-v2")
 
-            st_pub, pub_res = self._req(
-                "POST",
-                "/api/releases/publish",
-                body={
-                    "artifactType": "policy_package",
-                    "policySlot": "flat",
-                    "channel": "stable",
-                    "version": "1.2.0",
-                    "sequence": 90,
-                    "releaseId": "policy-flat-1.2.0-stable-s90",
-                    "sourceMode": "local_dir",
-                    "localPath": str(pol_dir),
-                    "minAppVersion": "v0.0.9",
-                    "requires": "brainstem>=0.0.7, voice=0.1.0",
-                    "skipUpload": True,
-                    "dryRun": False,
-                },
-            )
+            with mock.patch.object(
+                console.ops,
+                "sync_github_release",
+                return_value={"repo": "Kitjesen/robot-cloud", "tagName": "policy-policy-flat-1.2.0-stable-s90", "action": "created", "assetAction": "uploaded"},
+            ):
+                st_pub, pub_res = self._req(
+                    "POST",
+                    "/api/releases/publish",
+                    body={
+                        "artifactType": "policy_package",
+                        "policySlot": "flat",
+                        "channel": "stable",
+                        "version": "1.2.0",
+                        "sequence": 90,
+                        "releaseId": "policy-flat-1.2.0-stable-s90",
+                        "sourceMode": "local_dir",
+                        "localPath": str(pol_dir),
+                        "minAppVersion": "v0.0.9",
+                        "requires": "brainstem>=0.0.7, voice=0.1.0",
+                        "skipUpload": True,
+                        "dryRun": False,
+                    },
+                )
             self.assertEqual(st_pub, 200)
             self.assertEqual(pub_res["release"]["minAppVersion"], "0.0.9")
             self.assertEqual(
@@ -2323,6 +2392,100 @@ class OtaConsoleTests(unittest.TestCase):
             self.assertEqual(st_rb, 202)
             self.assertEqual(rb_cmd["kind"], "rollback_firmware")
             self.assertEqual(rb_cmd["component"], comp)
+
+    def test_console_github_release_auto_sync_and_skip(self) -> None:
+        self._configure_console()
+        st_cfg, cfg_view = self._req(
+            "POST",
+            "/api/config",
+            body={"androidGithubRepo": "Kitjesen/doso-app"},
+        )
+        self.assertEqual(st_cfg, 200)
+        self.assertEqual(cfg_view["androidGithubRepo"], "Kitjesen/doso-app")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            apk = tmp_dir / "app-qa.apk"
+            apk.write_bytes(b"PK\x03\x04qa-0.0.15-payload")
+
+            # 1. Android dryRun previews GitHub Release without calling sync_github_release in live mode.
+            st_dry, dry_res = self._req(
+                "POST",
+                "/api/android/publish",
+                body={
+                    "sourceMode": "local_file",
+                    "localPath": str(apk),
+                    "channel": "qa",
+                    "versionName": "0.0.15-qa",
+                    "versionCode": 15,
+                    "dryRun": True,
+                },
+            )
+            self.assertEqual(st_dry, 200)
+            self.assertEqual(dry_res["githubRelease"]["repo"], "Kitjesen/doso-app")
+            self.assertEqual(dry_res["githubRelease"]["tagName"], "v0.0.15-qa-code15")
+            self.assertTrue(dry_res["githubRelease"]["prerelease"])
+            self.assertTrue(any(s["step"] == "github" and s["status"] == "dry_run" for s in dry_res["steps"]))
+
+            # 2. Android live publish with syncGithubRelease=False skips sync.
+            with mock.patch.object(
+                console.ops,
+                "sync_github_release",
+                side_effect=AssertionError("syncGithubRelease=False should skip GitHub sync"),
+            ):
+                st_skip, skip_res = self._req(
+                    "POST",
+                    "/api/android/publish",
+                    body={
+                        "sourceMode": "local_file",
+                        "localPath": str(apk),
+                        "channel": "qa",
+                        "versionName": "0.0.15-qa",
+                        "versionCode": 15,
+                        "skipUpload": True,
+                        "syncGithubRelease": False,
+                    },
+                )
+            self.assertEqual(st_skip, 200)
+            self.assertTrue(skip_res["githubRelease"]["skipped"])
+            self.assertTrue(any(s["step"] == "github" and s["status"] == "skipped" for s in skip_res["steps"]))
+
+            # 3. Component release (`ota`) defaults to Kitjesen/robot-cloud and supports custom repo override.
+            ota_dir = tmp_dir / "ota_dir"
+            ota_dir.mkdir()
+            (ota_dir / "doso-ota").write_bytes(b"\x7fELF-ota-015")
+            recorded: list[dict[str, Any]] = []
+
+            def fake_sync(**kwargs: Any) -> dict[str, Any]:
+                recorded.append(kwargs)
+                return {
+                    "repo": kwargs["repo"],
+                    "tagName": kwargs["tag_name"],
+                    "action": "created",
+                    "assetAction": "uploaded",
+                }
+
+            with mock.patch.object(console.ops, "sync_github_release", side_effect=fake_sync):
+                st_ota, ota_res = self._req(
+                    "POST",
+                    "/api/releases/publish",
+                    body={
+                        "artifactType": "component_release",
+                        "component": "ota",
+                        "channel": "qa",
+                        "version": "0.1.5",
+                        "sequence": 219,
+                        "releaseId": "ota-v0.1.5",
+                        "sourceMode": "local_dir",
+                        "localPath": str(ota_dir),
+                        "skipUpload": True,
+                    },
+                )
+            self.assertEqual(st_ota, 200)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["repo"], "Kitjesen/robot-cloud")
+            self.assertEqual(recorded[0]["tag_name"], "ota-v0.1.5")
+            self.assertEqual(ota_res["githubRelease"]["repo"], "Kitjesen/robot-cloud")
 
 
 if __name__ == "__main__":

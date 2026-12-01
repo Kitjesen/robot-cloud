@@ -1408,6 +1408,9 @@
     if ($("pub-gh-repo") && !$("pub-gh-repo").value) {
       $("pub-gh-repo").value = cfg.githubRepo || "Kitjesen/brainstem";
     }
+    if ($("apk-github-repo") && !$("apk-github-repo").value) {
+      $("apk-github-repo").value = cfg.androidGithubRepo || "Kitjesen/doso-app";
+    }
   }
 
   function renderLocalArtifactChips() {
@@ -1848,6 +1851,9 @@
     $("pane-upload").classList.toggle("hidden", mode !== "upload");
     $("pane-local-file").classList.toggle("hidden", mode !== "local_file");
     $("pane-github").classList.toggle("hidden", mode !== "github");
+    if ($("pub-sync-github")) {
+      $("pub-sync-github").checked = mode !== "github";
+    }
     if (mode === "github" && !STATE.ghReleases.length) {
       loadGithubReleases(true);
     }
@@ -1992,6 +1998,8 @@
       requires: $("pub-requires")?.value.trim() || "",
       objectKey: $("pub-object-key").value.trim(),
       changelog: $("pub-changelog")?.value.trim() || "",
+      syncGithubRelease: $("pub-sync-github") ? $("pub-sync-github").checked : STATE.pubSourceMode !== "github",
+      githubReleaseRepo: $("pub-sync-github-repo")?.value.trim() || "",
       overwrite: $("pub-overwrite").checked,
       dryRun,
     };
@@ -2177,6 +2185,8 @@
       mandatory: $("apk-mandatory").checked,
       changelog: $("apk-changelog").value.trim(),
       objectKey: $("apk-object-key").value.trim(),
+      githubRepo: $("apk-github-repo")?.value.trim() || "",
+      syncGithubRelease: $("apk-sync-github") ? $("apk-sync-github").checked : true,
       overwrite: $("apk-overwrite").checked,
       dryRun,
     };

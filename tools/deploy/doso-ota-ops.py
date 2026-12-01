@@ -39,6 +39,12 @@ ALLOWED_PACKAGE_TYPES = (
 )
 ALLOWED_ARTIFACT_TYPES = ALLOWED_PACKAGE_TYPES + ("release_bundle",)
 
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+DEFAULT_ANDROID_GITHUB_REPO = "Kitjesen/doso-app"
+DEFAULT_BRAINSTEM_GITHUB_REPO = "Kitjesen/brainstem"
+DEFAULT_VOICE_GITHUB_REPO = "Kitjesen/doso-voice"
+DEFAULT_ROBOT_CLOUD_GITHUB_REPO = "Kitjesen/robot-cloud"
+
 
 class OpsError(ValueError):
     """Actionable operator/validation error."""
@@ -869,6 +875,473 @@ def upload_to_oss(
     }
 
 
+def validate_github_repo(repo: str) -> str:
+    cleaned = str(repo or "").strip().strip("/")
+    if not cleaned or ".." in cleaned or not GITHUB_REPO_RE.fullmatch(cleaned):
+        raise OpsError(f"GitHub repository must be owner/repo: {repo!r}")
+    return cleaned
+
+
+def default_github_repo_for_android() -> str:
+    env_repo = os.environ.get("DOSO_ANDROID_GITHUB_REPO", "").strip()
+    return validate_github_repo(env_repo or DEFAULT_ANDROID_GITHUB_REPO)
+
+
+def default_github_repo_for_robot(artifact_type: str, component: str | None = None) -> str:
+    if artifact_type == "brainstem_release" or (
+        artifact_type == "component_release" and component == "brainstem"
+    ):
+        return DEFAULT_BRAINSTEM_GITHUB_REPO
+    if artifact_type == "component_release" and component == "voice":
+        return DEFAULT_VOICE_GITHUB_REPO
+    if artifact_type == "component_release" and component in ("ota", "cloud-link"):
+        return DEFAULT_ROBOT_CLOUD_GITHUB_REPO
+    env_repo = os.environ.get("DOSO_GITHUB_REPO", "").strip()
+    return validate_github_repo(env_repo or DEFAULT_ROBOT_CLOUD_GITHUB_REPO)
+
+
+def resolve_github_token(explicit_token: str = "") -> tuple[str, str]:
+    """Resolve GitHub token from explicit arg, environment, or local `gh` CLI."""
+    direct = str(explicit_token or "").strip()
+    if direct:
+        return "explicit", direct
+    for env_name in ("DOSO_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return f"env:{env_name}", env_val
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        cli_tok = proc.stdout.strip() if proc.returncode == 0 else ""
+        if cli_tok:
+            return "gh_cli", cli_tok
+    except Exception:
+        pass
+    return "none", ""
+
+
+def build_android_github_release_spec(
+    *,
+    channel: str,
+    version_name: str,
+    version_code: int,
+    apk_sha256: str,
+    apk_size_bytes: int,
+    object_key: str,
+    changelog: str = "",
+    mandatory: bool = False,
+    min_supported_code: int = 0,
+    repo: str = "",
+    tag: str = "",
+    title: str = "",
+) -> dict[str, Any]:
+    norm_ver = normalize_version(validate_semver(version_name, "versionName"))
+    ch = channel.strip().lower()
+    if not ch:
+        raise OpsError("channel must be non-empty")
+    ver_with_ch = norm_ver if (ch == "prod" or f"-{ch}" in norm_ver.lower()) else f"{norm_ver}-{ch}"
+    sha_low = apk_sha256.strip().lower()
+    tag_name = tag.strip() or f"v{ver_with_ch}-code{version_code}"
+    release_title = title.strip() or f"DOSO {ver_with_ch} code{version_code}"
+    asset_name = f"DOSO-{ver_with_ch}-code{version_code}-{sha_low[:8]}.apk"
+    prerelease = ch != "prod"
+    pkg_name = "com.doso.robot" if ch == "prod" else f"com.doso.robot.{ch}"
+    notes = changelog.strip() or "Android App OTA release."
+    verif_lines = [
+        f"- Channel: `{ch}`",
+        f"- Package: `{pkg_name}`",
+        f"- File: `{asset_name}`",
+        f"- Size: `{apk_size_bytes}` bytes",
+        f"- SHA-256: `{sha_low}`",
+        f"- OSS Key: `{object_key}`",
+    ]
+    if min_supported_code > 0:
+        verif_lines.append(f"- MinSupportedCode: `{min_supported_code}`")
+    if mandatory:
+        verif_lines.append("- Mandatory: `true`")
+    body = "\n".join(
+        [
+            f"DOSO Android {ch.upper()} ({ver_with_ch} / versionCode={version_code} / arm64-v8a)",
+            "",
+            "### Updates",
+            f"- {notes}",
+            "",
+            "### Verification",
+            *verif_lines,
+            "",
+        ]
+    )
+    return {
+        "repo": validate_github_repo(repo or default_github_repo_for_android()),
+        "tagName": tag_name,
+        "title": release_title,
+        "assetName": asset_name,
+        "contentType": "application/vnd.android.package-archive",
+        "prerelease": prerelease,
+        "body": body,
+    }
+
+
+def build_robot_github_release_spec(
+    *,
+    artifact_type: str,
+    release_id: str,
+    version: str,
+    sequence: int,
+    channel: str,
+    artifact_sha256: str,
+    artifact_size_bytes: int,
+    object_key: str,
+    model: str,
+    hardware_revision: str,
+    component: str | None = None,
+    policy_slot: str | None = None,
+    changelog: str = "",
+    repo: str = "",
+    tag: str = "",
+    title: str = "",
+) -> dict[str, Any]:
+    norm_ver = normalize_version(validate_semver(version))
+    ch = channel.strip().lower()
+    comp_clean = validate_component_name(component) if component else None
+    if artifact_type == "brainstem_release" or (
+        artifact_type == "component_release" and comp_clean == "brainstem"
+    ):
+        default_tag = f"v{norm_ver}"
+        default_title = f"DOSO Brainstem v{norm_ver}"
+        asset_name = f"doso-brainstem-v{norm_ver}-linux-arm64.tar.gz"
+    elif artifact_type == "component_release":
+        if not comp_clean:
+            raise OpsError("component is required for component_release")
+        default_tag = release_id if release_id.startswith(f"{comp_clean}-") else f"{comp_clean}-v{norm_ver}"
+        default_title = f"DOSO {comp_clean} v{norm_ver} ({release_id})"
+        asset_name = f"{release_id}.tar.gz"
+    else:
+        default_tag = release_id if release_id.startswith("policy-") else f"policy-{release_id}"
+        default_title = f"DOSO Policy {release_id} (v{norm_ver})"
+        asset_name = f"{release_id}.tar.gz"
+
+    tag_name = tag.strip() or default_tag
+    release_title = title.strip() or default_title
+    prerelease = ch != "stable"
+    sha_low = artifact_sha256.strip().lower()
+    meta_lines = [
+        f"- Artifact Type: `{artifact_type}`",
+        f"- Release ID: `{release_id}`",
+        f"- Version: `{norm_ver}` (sequence `{sequence}`)",
+        f"- Channel: `{ch}`",
+        f"- Model: `{model}` / `{hardware_revision}`",
+    ]
+    if comp_clean:
+        meta_lines.append(f"- Component: `{comp_clean}`")
+    if policy_slot:
+        meta_lines.append(f"- Policy Slot: `{policy_slot}`")
+    sections = [
+        f"## {release_title}",
+        "",
+        *meta_lines,
+    ]
+    if changelog and changelog.strip():
+        sections.extend(["", "### Release Notes", changelog.strip()])
+    sections.extend(
+        [
+            "",
+            "### Verification",
+            f"- Asset: `{asset_name}`",
+            f"- Size: `{artifact_size_bytes}` bytes",
+            f"- SHA-256: `{sha_low}`",
+            f"- OSS Key: `{object_key}`",
+            "",
+        ]
+    )
+    return {
+        "repo": validate_github_repo(repo or default_github_repo_for_robot(artifact_type, comp_clean)),
+        "tagName": tag_name,
+        "title": release_title,
+        "assetName": asset_name,
+        "contentType": "application/gzip",
+        "prerelease": prerelease,
+        "body": "\n".join(sections),
+    }
+
+
+def _github_api_json(
+    url: str,
+    method: str,
+    token: str,
+    body: dict[str, Any] | None = None,
+    timeout_s: int = 30,
+) -> tuple[int, Any]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "doso-ota-ops/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    data: bytes | None = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read()
+            return resp.status, json.loads(raw.decode("utf-8")) if raw else None
+    except urllib.error.HTTPError as err:
+        raw = err.read()
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else {"status": err.code}
+        except ValueError:
+            parsed = {"status": err.code, "message": raw.decode("utf-8", errors="replace")}
+        return err.code, parsed
+    except Exception as exc:
+        raise OpsError(f"GitHub API {method} {urllib.parse.urlparse(url).path} failed: {exc}") from exc
+
+
+def _github_format_error(parsed: Any) -> str:
+    if isinstance(parsed, dict):
+        msg = str(parsed.get("message") or "").strip()
+        if msg:
+            return msg
+    return str(parsed)
+
+
+def _github_stream_asset_upload(
+    upload_url: str,
+    token: str,
+    asset_path: Path,
+    asset_size: int,
+    content_type: str,
+    timeout_s: int = 300,
+) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(upload_url)
+    host = parsed.hostname
+    if not host:
+        raise OpsError(f"invalid GitHub upload URL: {upload_url!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn: http.client.HTTPConnection
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout_s)
+    elif parsed.scheme == "http":
+        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    else:
+        raise OpsError(f"unsupported GitHub upload URL scheme: {parsed.scheme!r}")
+
+    req_path = parsed.path or "/"
+    if parsed.query:
+        req_path = f"{req_path}?{parsed.query}"
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "Content-Type": content_type,
+        "Content-Length": str(asset_size),
+        "User-Agent": "doso-ota-ops/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        conn.putrequest("POST", req_path)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        with asset_path.open("rb") as fh:
+            while chunk := fh.read(65536):
+                conn.send(chunk)
+        resp = conn.getresponse()
+        raw = resp.read()
+    except Exception as exc:
+        raise OpsError(f"GitHub Release asset upload failed: {exc}") from exc
+    finally:
+        conn.close()
+
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        body = {"message": raw.decode("utf-8", errors="replace")}
+    if resp.status not in (200, 201) or not isinstance(body, dict):
+        raise OpsError(
+            f"GitHub Release asset upload failed HTTP {resp.status}: {_github_format_error(body)}"
+        )
+    return body
+
+
+def sync_github_release(
+    *,
+    repo: str,
+    tag_name: str,
+    title: str,
+    body: str,
+    asset_path: Path,
+    asset_name: str,
+    content_type: str,
+    prerelease: bool = False,
+    target_commitish: str = "",
+    overwrite: bool = False,
+    dry_run: bool = False,
+    token: str = "",
+    api_base: str | None = None,
+    upload_base: str | None = None,
+    timeout_s: int = 300,
+) -> dict[str, Any]:
+    repo_clean = validate_github_repo(repo)
+    tag_clean = str(tag_name or "").strip()
+    title_clean = str(title or "").strip() or tag_clean
+    asset_clean = Path(str(asset_name or "").strip()).name
+    if not tag_clean:
+        raise OpsError("GitHub Release tagName must be non-empty")
+    if not asset_clean:
+        raise OpsError("GitHub Release assetName must be non-empty")
+    if not asset_path.is_file():
+        raise OpsError(f"GitHub Release asset file not found: {asset_path}")
+
+    file_sha, file_size = sha256_file(asset_path)
+    if dry_run:
+        return {
+            "dryRun": True,
+            "repo": repo_clean,
+            "tagName": tag_clean,
+            "title": title_clean,
+            "prerelease": bool(prerelease),
+            "assetName": asset_clean,
+            "assetSizeBytes": file_size,
+            "assetSha256": file_sha,
+        }
+
+    auth_source, resolved_token = resolve_github_token(token)
+    if not resolved_token:
+        raise OpsError(
+            "GitHub Release sync requires DOSO_GITHUB_TOKEN, GITHUB_TOKEN, or authenticated gh CLI (or pass --skip-github-release)"
+        )
+
+    resolved_api = (
+        (api_base if api_base is not None else os.environ.get("DOSO_GITHUB_API_BASE", "")) or "https://api.github.com"
+    ).rstrip("/")
+    resolved_upload_base = (
+        upload_base if upload_base is not None else os.environ.get("DOSO_GITHUB_UPLOAD_BASE", "")
+    ).strip().rstrip("/")
+
+    encoded_tag = urllib.parse.quote(tag_clean, safe="")
+    tag_url = f"{resolved_api}/repos/{repo_clean}/releases/tags/{encoded_tag}"
+    st_get, existing = _github_api_json(tag_url, "GET", resolved_token, timeout_s=min(timeout_s, 30))
+
+    if st_get == 200 and isinstance(existing, dict) and existing.get("id"):
+        action = "updated"
+        rel_id = int(existing["id"])
+        patch_payload: dict[str, Any] = {
+            "name": title_clean,
+            "body": body,
+            "prerelease": bool(prerelease),
+        }
+        st_patch, release_obj = _github_api_json(
+            f"{resolved_api}/repos/{repo_clean}/releases/{rel_id}",
+            "PATCH",
+            resolved_token,
+            body=patch_payload,
+            timeout_s=min(timeout_s, 30),
+        )
+        if st_patch not in (200, 201) or not isinstance(release_obj, dict):
+            raise OpsError(
+                f"GitHub Release update failed HTTP {st_patch} ({repo_clean}@{tag_clean}): {_github_format_error(release_obj)}"
+            )
+    elif st_get == 404:
+        action = "created"
+        create_payload: dict[str, Any] = {
+            "tag_name": tag_clean,
+            "name": title_clean,
+            "body": body,
+            "draft": False,
+            "prerelease": bool(prerelease),
+            "generate_release_notes": False,
+        }
+        if target_commitish.strip():
+            create_payload["target_commitish"] = target_commitish.strip()
+        st_create, release_obj = _github_api_json(
+            f"{resolved_api}/repos/{repo_clean}/releases",
+            "POST",
+            resolved_token,
+            body=create_payload,
+            timeout_s=min(timeout_s, 30),
+        )
+        if st_create not in (200, 201) or not isinstance(release_obj, dict) or not release_obj.get("id"):
+            raise OpsError(
+                f"GitHub Release create failed HTTP {st_create} ({repo_clean}@{tag_clean}): {_github_format_error(release_obj)}"
+            )
+        rel_id = int(release_obj["id"])
+    else:
+        raise OpsError(
+            f"GitHub Release lookup failed HTTP {st_get} ({repo_clean}@{tag_clean}): {_github_format_error(existing)}"
+        )
+
+    existing_asset: dict[str, Any] | None = None
+    for item in release_obj.get("assets") or []:
+        if isinstance(item, dict) and str(item.get("name") or "") == asset_clean:
+            existing_asset = item
+            break
+
+    expected_digest = f"sha256:{file_sha.lower()}"
+    asset_action = "uploaded"
+    asset_url = ""
+    if existing_asset is not None:
+        existing_digest = str(existing_asset.get("digest") or "").strip().lower()
+        if existing_digest == expected_digest:
+            asset_action = "reused"
+            asset_url = str(existing_asset.get("browser_download_url") or "")
+        elif overwrite and existing_asset.get("id"):
+            asset_id = int(existing_asset["id"])
+            st_del, del_body = _github_api_json(
+                f"{resolved_api}/repos/{repo_clean}/releases/assets/{asset_id}",
+                "DELETE",
+                resolved_token,
+                timeout_s=min(timeout_s, 30),
+            )
+            if st_del not in (200, 204):
+                raise OpsError(
+                    f"GitHub Release asset delete failed HTTP {st_del} ({asset_clean}): {_github_format_error(del_body)}"
+                )
+            asset_action = "replaced"
+        else:
+            raise OpsError(
+                f"GitHub Release asset already exists on {repo_clean}@{tag_clean} ({asset_clean}); pass --overwrite to replace it"
+            )
+
+    if asset_action != "reused":
+        if resolved_upload_base:
+            upload_endpoint = f"{resolved_upload_base}/repos/{repo_clean}/releases/{rel_id}/assets"
+        else:
+            raw_upload = str(release_obj.get("upload_url") or "").split("{", 1)[0].rstrip("/")
+            upload_endpoint = raw_upload or f"https://uploads.github.com/repos/{repo_clean}/releases/{rel_id}/assets"
+        upload_with_name = f"{upload_endpoint}?name={urllib.parse.quote(asset_clean, safe='')}"
+        uploaded_asset = _github_stream_asset_upload(
+            upload_with_name,
+            resolved_token,
+            asset_path,
+            file_size,
+            content_type,
+            timeout_s=timeout_s,
+        )
+        asset_url = str(uploaded_asset.get("browser_download_url") or "")
+
+    return {
+        "repo": repo_clean,
+        "tagName": tag_clean,
+        "title": title_clean,
+        "prerelease": bool(prerelease),
+        "releaseId": rel_id,
+        "htmlUrl": str(release_obj.get("html_url") or ""),
+        "assetName": asset_clean,
+        "assetSizeBytes": file_size,
+        "assetSha256": file_sha,
+        "assetUrl": asset_url,
+        "action": action,
+        "assetAction": asset_action,
+        "authSource": auth_source,
+    }
+
+
 def watch_device_job(
     base_url: str,
     token: str | None,
@@ -1130,12 +1603,36 @@ def cmd_publish(args: argparse.Namespace) -> int:
             systemd_unit=args.systemd_unit,
             health_url=args.health_url,
             requires=args.requires,
+            changelog=(getattr(args, "changelog", "") or "").strip() or None,
         )
         template = render_template(tpl_args)
         if args.save_template:
             atomic_write_bytes(
                 args.save_template,
                 (json.dumps(template, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            )
+
+        skip_gh = bool(getattr(args, "skip_github_release", False))
+        gh_spec: dict[str, Any] | None = None
+        if not skip_gh:
+            manifest_obj = template["manifest"]
+            gh_spec = build_robot_github_release_spec(
+                artifact_type=args.artifact_type,
+                release_id=release_id,
+                version=args.version,
+                sequence=args.sequence,
+                channel=args.channel,
+                artifact_sha256=manifest_obj["artifactSha256"],
+                artifact_size_bytes=int(manifest_obj["artifactSizeBytes"]),
+                object_key=object_key,
+                model=args.model,
+                hardware_revision=args.hardware_revision,
+                component=args.component,
+                policy_slot=args.policy_slot,
+                changelog=getattr(args, "changelog", "") or "",
+                repo=getattr(args, "github_repo", "") or "",
+                tag=getattr(args, "github_tag", "") or "",
+                title=getattr(args, "github_title", "") or "",
             )
 
         upload_result: dict[str, Any] | None = None
@@ -1151,6 +1648,23 @@ def cmd_publish(args: argparse.Namespace) -> int:
             )
 
         if args.dry_run:
+            gh_preview: dict[str, Any]
+            if gh_spec is None:
+                gh_preview = {"skipped": True}
+            else:
+                gh_preview = sync_github_release(
+                    repo=gh_spec["repo"],
+                    tag_name=gh_spec["tagName"],
+                    title=gh_spec["title"],
+                    body=gh_spec["body"],
+                    asset_path=artifact_path,
+                    asset_name=gh_spec["assetName"],
+                    content_type=gh_spec["contentType"],
+                    prerelease=gh_spec["prerelease"],
+                    target_commitish=getattr(args, "github_target", "") or "",
+                    overwrite=args.overwrite,
+                    dry_run=True,
+                )
             summary: dict[str, Any] = {
                 "dryRun": True,
                 "releaseId": release_id,
@@ -1158,6 +1672,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 "package": package_meta,
                 "upload": upload_result,
                 "template": template,
+                "githubRelease": gh_preview,
             }
             if args.device_id:
                 summary["plannedJob"] = {
@@ -1177,6 +1692,24 @@ def cmd_publish(args: argparse.Namespace) -> int:
         token = resolve_token(args)
         reg_status, registered = api_call(args.base_url, "POST", "/v1/releases", token, body=template)
 
+        gh_result: dict[str, Any]
+        if gh_spec is None:
+            gh_result = {"skipped": True}
+        else:
+            gh_result = sync_github_release(
+                repo=gh_spec["repo"],
+                tag_name=gh_spec["tagName"],
+                title=gh_spec["title"],
+                body=gh_spec["body"],
+                asset_path=artifact_path,
+                asset_name=gh_spec["assetName"],
+                content_type=gh_spec["contentType"],
+                prerelease=gh_spec["prerelease"],
+                target_commitish=getattr(args, "github_target", "") or "",
+                overwrite=args.overwrite,
+                dry_run=False,
+            )
+
         result: dict[str, Any] = {
             "releaseId": release_id,
             "objectKey": object_key,
@@ -1184,6 +1717,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             "upload": upload_result,
             "registerStatus": reg_status,
             "release": registered,
+            "githubRelease": gh_result,
         }
 
         if args.device_id:
@@ -1268,6 +1802,24 @@ def cmd_publish_android(args: argparse.Namespace) -> int:
         else default_android_object_key(args.channel, args.version_name, args.version_code)
     )
 
+    skip_gh = bool(getattr(args, "skip_github_release", False))
+    gh_spec: dict[str, Any] | None = None
+    if not skip_gh:
+        gh_spec = build_android_github_release_spec(
+            channel=args.channel,
+            version_name=args.version_name,
+            version_code=args.version_code,
+            apk_sha256=apk_sha,
+            apk_size_bytes=apk_size,
+            object_key=object_key,
+            changelog=args.changelog,
+            mandatory=bool(args.mandatory),
+            min_supported_code=int(args.min_supported_code or 0),
+            repo=getattr(args, "github_repo", "") or "",
+            tag=getattr(args, "github_tag", "") or "",
+            title=getattr(args, "github_title", "") or "",
+        )
+
     upload_result: dict[str, Any] | None = None
     if not args.skip_upload:
         upload_result = upload_to_oss(
@@ -1292,9 +1844,31 @@ def cmd_publish_android(args: argparse.Namespace) -> int:
         "objectKey": object_key,
     }
     if args.dry_run:
+        gh_preview: dict[str, Any]
+        if gh_spec is None:
+            gh_preview = {"skipped": True}
+        else:
+            gh_preview = sync_github_release(
+                repo=gh_spec["repo"],
+                tag_name=gh_spec["tagName"],
+                title=gh_spec["title"],
+                body=gh_spec["body"],
+                asset_path=args.apk,
+                asset_name=gh_spec["assetName"],
+                content_type=gh_spec["contentType"],
+                prerelease=gh_spec["prerelease"],
+                target_commitish=getattr(args, "github_target", "") or "",
+                overwrite=args.overwrite,
+                dry_run=True,
+            )
         print(
             json.dumps(
-                {"dryRun": True, "upload": upload_result, "publishPayload": payload},
+                {
+                    "dryRun": True,
+                    "upload": upload_result,
+                    "publishPayload": payload,
+                    "githubRelease": gh_preview,
+                },
                 indent=2,
                 ensure_ascii=False,
             )
@@ -1327,9 +1901,32 @@ def cmd_publish_android(args: argparse.Namespace) -> int:
             "apkSha256": latest.get("apkSha256"),
         }
 
+    gh_result: dict[str, Any]
+    if gh_spec is None:
+        gh_result = {"skipped": True}
+    else:
+        gh_result = sync_github_release(
+            repo=gh_spec["repo"],
+            tag_name=gh_spec["tagName"],
+            title=gh_spec["title"],
+            body=gh_spec["body"],
+            asset_path=args.apk,
+            asset_name=gh_spec["assetName"],
+            content_type=gh_spec["contentType"],
+            prerelease=gh_spec["prerelease"],
+            target_commitish=getattr(args, "github_target", "") or "",
+            overwrite=args.overwrite,
+            dry_run=False,
+        )
+
     print(
         json.dumps(
-            {"upload": upload_result, "release": published, "verifiedLatest": verified},
+            {
+                "upload": upload_result,
+                "release": published,
+                "verifiedLatest": verified,
+                "githubRelease": gh_result,
+            },
             indent=2,
             ensure_ascii=False,
         )
@@ -1508,7 +2105,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_pub = sub.add_parser(
         "publish",
-        help="One-click robot OTA: package -> OSS upload -> HTTPS register -> optional device job / rollout",
+        help="One-click robot OTA: package -> OSS upload -> HTTPS register -> GitHub Release sync -> optional device job / rollout",
     )
     sp_pub.add_argument("--type", dest="artifact_type", required=True, choices=ALLOWED_PACKAGE_TYPES)
     sp_pub.add_argument("--source-dir", type=Path, help="Source directory to package into .tar.gz")
@@ -1542,6 +2139,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pub.add_argument("--systemd-unit")
     sp_pub.add_argument("--health-url")
     sp_pub.add_argument("--requires", action="append")
+    sp_pub.add_argument("--changelog", default="", help="Release notes for manifest and GitHub Release")
+    sp_pub.add_argument("--skip-github-release", action="store_true", help="Skip creating/updating GitHub Release")
+    sp_pub.add_argument("--github-repo", default="", help="Target owner/repo for GitHub Release (auto-detected if omitted)")
+    sp_pub.add_argument("--github-tag", default="", help="Override GitHub Release tag name")
+    sp_pub.add_argument("--github-title", default="", help="Override GitHub Release title")
+    sp_pub.add_argument("--github-target", default="", help="Optional commit/branch target_commitish for new GitHub Release tag")
     sp_pub.add_argument("--device-id", help="Immediately dispatch a single-device OTA job after registration")
     sp_pub.add_argument("--idempotency-key", help="Optional idempotency key for --device-id job")
     sp_pub.add_argument("--watch", action="store_true", help="Poll job status until terminal phase (requires --device-id)")
@@ -1558,7 +2161,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_pub_apk = sub.add_parser(
         "publish-android",
-        help="One-click Android App OTA: OSS upload APK -> publish metadata -> verify public /latest",
+        help="One-click Android App OTA: OSS upload APK -> publish metadata -> verify public /latest -> GitHub Release sync",
     )
     sp_pub_apk.add_argument("--apk", required=True, type=Path)
     sp_pub_apk.add_argument("--channel", default="prod")
@@ -1573,6 +2176,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pub_apk.add_argument("--overwrite", action="store_true")
     sp_pub_apk.add_argument("--skip-upload", action="store_true")
     sp_pub_apk.add_argument("--skip-verify", action="store_true")
+    sp_pub_apk.add_argument("--skip-github-release", action="store_true", help="Skip creating/updating GitHub Release")
+    sp_pub_apk.add_argument("--github-repo", default="", help="Target owner/repo for GitHub Release (default: Kitjesen/doso-app)")
+    sp_pub_apk.add_argument("--github-tag", default="", help="Override GitHub Release tag name")
+    sp_pub_apk.add_argument("--github-title", default="", help="Override GitHub Release title")
+    sp_pub_apk.add_argument("--github-target", default="", help="Optional commit/branch target_commitish for new GitHub Release tag")
     sp_pub_apk.add_argument("--dry-run", action="store_true")
     sp_pub_apk.set_defaults(func=cmd_publish_android)
 

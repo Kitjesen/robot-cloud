@@ -1,12 +1,15 @@
 import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import tarfile
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -101,6 +104,159 @@ class MockReleaseHandler(BaseHTTPRequestHandler):
             self._send_json(202, {"jobId": "job-1", "releaseId": body["releaseId"], "phase": "scheduled"})
         else:
             self._send_json(404, {"error": {"code": "not_found"}})
+
+
+class MockGithubHandler(BaseHTTPRequestHandler):
+    releases: dict[tuple[str, str], dict] = {}
+    asset_bytes: dict[tuple[str, str, str], bytes] = {}
+    requests_log: list[tuple[str, str, dict | None]] = []
+    next_release_id: int = 100
+    next_asset_id: int = 500
+    base_url: str = ""
+
+    @classmethod
+    def reset(cls, base_url: str = "") -> None:
+        cls.releases = {}
+        cls.asset_bytes = {}
+        cls.requests_log = []
+        cls.next_release_id = 100
+        cls.next_asset_id = 500
+        cls.base_url = base_url.rstrip("/")
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _read_body(self) -> bytes:
+        length = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _send_json(self, status: int, body: dict | list | None) -> None:
+        payload = b"" if body is None else json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+
+    def _find_by_id(self, owner: str, repo: str, rel_id: int) -> tuple[tuple[str, str], dict] | None:
+        repo_full = f"{owner}/{repo}"
+        for key, rel in self.releases.items():
+            if key[0] == repo_full and int(rel["id"]) == rel_id:
+                return key, rel
+        return None
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        self.requests_log.append(("GET", self.path, None))
+        if len(parts) == 6 and parts[0] == "repos" and parts[3] == "releases" and parts[4] == "tags":
+            repo_full = f"{parts[1]}/{parts[2]}"
+            tag = urllib.parse.unquote(parts[5])
+            rel = self.releases.get((repo_full, tag))
+            if rel is None:
+                self._send_json(404, {"message": "Not Found"})
+            else:
+                self._send_json(200, rel)
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        raw = self._read_body()
+        if len(parts) == 5 and parts[0] == "repos" and parts[3] == "releases" and parts[4] == "assets":
+            self._send_json(404, {"message": "Unexpected upload path"})
+            return
+        if len(parts) == 6 and parts[0] == "uploads" and parts[1] == "repos" and parts[4] == "releases" and parts[5].isdigit():
+            # Not used here; assets path is 7 segments.
+            self._send_json(404, {"message": "Not Found"})
+            return
+        if len(parts) == 7 and parts[0] == "uploads" and parts[1] == "repos" and parts[4] == "releases" and parts[6] == "assets":
+            owner, repo, rel_id = parts[2], parts[3], int(parts[5])
+            qs = urllib.parse.parse_qs(parsed.query)
+            asset_name = (qs.get("name") or [""])[0]
+            self.requests_log.append(("POST", self.path, {"name": asset_name, "size": len(raw)}))
+            found = self._find_by_id(owner, repo, rel_id)
+            if not found:
+                self._send_json(404, {"message": "Release Not Found"})
+                return
+            _, rel = found
+            MockGithubHandler.next_asset_id += 1
+            aid = MockGithubHandler.next_asset_id
+            sha = hashlib.sha256(raw).hexdigest()
+            asset = {
+                "id": aid,
+                "name": asset_name,
+                "size": len(raw),
+                "digest": f"sha256:{sha}",
+                "content_type": self.headers.get("Content-Type", "application/octet-stream"),
+                "browser_download_url": f"https://github.com/{owner}/{repo}/releases/download/{rel['tag_name']}/{asset_name}",
+            }
+            rel["assets"].append(asset)
+            MockGithubHandler.asset_bytes[(f"{owner}/{repo}", rel["tag_name"], asset_name)] = raw
+            self._send_json(201, asset)
+            return
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+        self.requests_log.append(("POST", self.path, body))
+        if len(parts) == 4 and parts[0] == "repos" and parts[3] == "releases":
+            owner, repo = parts[1], parts[2]
+            repo_full = f"{owner}/{repo}"
+            tag = body["tag_name"]
+            MockGithubHandler.next_release_id += 1
+            rel_id = MockGithubHandler.next_release_id
+            rel_obj = {
+                "id": rel_id,
+                "tag_name": tag,
+                "name": body.get("name", tag),
+                "body": body.get("body", ""),
+                "draft": bool(body.get("draft", False)),
+                "prerelease": bool(body.get("prerelease", False)),
+                "target_commitish": body.get("target_commitish", ""),
+                "html_url": f"https://github.com/{repo_full}/releases/tag/{tag}",
+                "upload_url": f"{self.base_url}/uploads/repos/{repo_full}/releases/{rel_id}/assets{{?name,label}}",
+                "assets": [],
+            }
+            self.releases[(repo_full, tag)] = rel_obj
+            self._send_json(201, {k: v for k, v in rel_obj.items() if not k.startswith("_")})
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        body = json.loads(self._read_body().decode("utf-8"))
+        self.requests_log.append(("PATCH", self.path, body))
+        if len(parts) == 5 and parts[0] == "repos" and parts[3] == "releases" and parts[4].isdigit():
+            owner, repo, rel_id = parts[1], parts[2], int(parts[4])
+            found = self._find_by_id(owner, repo, rel_id)
+            if not found:
+                self._send_json(404, {"message": "Not Found"})
+                return
+            _, rel = found
+            for k in ("name", "body", "prerelease"):
+                if k in body:
+                    rel[k] = body[k]
+            self._send_json(200, {k: v for k, v in rel.items() if not k.startswith("_")})
+            return
+        self._send_json(404, {"message": "Not Found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        self.requests_log.append(("DELETE", self.path, None))
+        if len(parts) == 6 and parts[0] == "repos" and parts[3] == "releases" and parts[4] == "assets" and parts[5].isdigit():
+            repo_full = f"{parts[1]}/{parts[2]}"
+            aid = int(parts[5])
+            for (rf, _), rel in self.releases.items():
+                if rf == repo_full:
+                    before = len(rel["assets"])
+                    rel["assets"] = [a for a in rel["assets"] if int(a["id"]) != aid]
+                    if len(rel["assets"]) != before:
+                        self._send_json(204, None)
+                        return
+        self._send_json(404, {"message": "Not Found"})
 
 
 class DosoOtaOpsTests(unittest.TestCase):
@@ -400,22 +556,40 @@ class DosoOtaOpsTests(unittest.TestCase):
                 return 200, {"etag": '"fake-etag"'}, b""
             raise AssertionError(f"unexpected OSS method {method}")
 
-        old_env = {k: os.environ.get(k) for k in ("DOSO_OSS_ACCESS_KEY_ID", "DOSO_OSS_ACCESS_KEY_SECRET", "DOSO_RELEASE_API_TOKEN")}
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "DOSO_OSS_ACCESS_KEY_ID",
+                "DOSO_OSS_ACCESS_KEY_SECRET",
+                "DOSO_RELEASE_API_TOKEN",
+                "DOSO_GITHUB_TOKEN",
+                "DOSO_GITHUB_API_BASE",
+                "DOSO_GITHUB_UPLOAD_BASE",
+            )
+        }
         os.environ["DOSO_OSS_ACCESS_KEY_ID"] = "ak-test"
         os.environ["DOSO_OSS_ACCESS_KEY_SECRET"] = "sk-test"
         os.environ["DOSO_RELEASE_API_TOKEN"] = "tok-publish-123"
+        os.environ["DOSO_GITHUB_TOKEN"] = "gh-tok-test"
         ops.oss_request = fake_oss_request
 
         MockReleaseHandler.requests_log = []
         MockReleaseHandler.job_phases = ["downloading", "waiting_safe_window", "succeeded"]
         MockReleaseHandler.android_latest = None
         server = ThreadingHTTPServer(("127.0.0.1", 0), MockReleaseHandler)
+        gh_server = ThreadingHTTPServer(("127.0.0.1", 0), MockGithubHandler)
+        gh_base = f"http://127.0.0.1:{gh_server.server_address[1]}"
+        MockGithubHandler.reset(gh_base)
+        os.environ["DOSO_GITHUB_API_BASE"] = gh_base
+        os.environ["DOSO_GITHUB_UPLOAD_BASE"] = f"{gh_base}/uploads"
         t = threading.Thread(target=server.serve_forever, daemon=True)
+        gh_t = threading.Thread(target=gh_server.serve_forever, daemon=True)
         t.start()
+        gh_t.start()
         try:
             base = f"http://127.0.0.1:{server.server_address[1]}/ota"
 
-            # 1. Dry-run robot publish writes template and touches neither OSS nor API.
+            # 1. Dry-run robot publish writes template and touches neither OSS, SWAS API, nor GitHub.
             rc_dry = ops.main(
                 [
                     "--base-url",
@@ -442,8 +616,9 @@ class DosoOtaOpsTests(unittest.TestCase):
             self.assertTrue(saved_tpl.is_file())
             self.assertEqual(oss_calls, [])
             self.assertEqual(MockReleaseHandler.requests_log, [])
+            self.assertEqual(MockGithubHandler.requests_log, [])
 
-            # 2. Live one-click robot publish + single-device dispatch + --watch until succeeded.
+            # 2. Live one-click robot publish + GitHub Release sync + single-device dispatch + --watch until succeeded.
             rc_pub = ops.main(
                 [
                     "--base-url",
@@ -471,12 +646,16 @@ class DosoOtaOpsTests(unittest.TestCase):
             self.assertEqual(rc_pub, 0)
             self.assertIn(("HEAD", "firmware/qa/bs-v0.0.4/brainstem.tar.gz"), oss_calls)
             self.assertIn(("PUT", "firmware/qa/bs-v0.0.4/brainstem.tar.gz"), oss_calls)
+            bs_gh = MockGithubHandler.releases.get(("Kitjesen/brainstem", "v0.0.4"))
+            self.assertIsNotNone(bs_gh)
+            self.assertTrue(bs_gh["prerelease"])
+            self.assertEqual(bs_gh["assets"][0]["name"], "doso-brainstem-v0.0.4-linux-arm64.tar.gz")
 
             # 3. Standalone register-release & list all releases.
             self.assertEqual(ops.main(["--base-url", base, "register-release", "--template", str(saved_tpl)]), 0)
             self.assertEqual(ops.main(["--base-url", base, "releases"]), 0)
 
-            # 4. One-click Android publish (OSS upload + POST /v1/apps/android/releases + public /latest verify).
+            # 4. One-click Android publish (OSS upload + POST /v1/apps/android/releases + public /latest verify + GitHub Release).
             rc_apk = ops.main(
                 [
                     "--base-url",
@@ -498,6 +677,11 @@ class DosoOtaOpsTests(unittest.TestCase):
             )
             self.assertEqual(rc_apk, 0)
             self.assertIn(("PUT", "apps/android/prod/0.0.2/doso-0.0.2-vc57.apk"), oss_calls)
+            app_gh = MockGithubHandler.releases.get(("Kitjesen/doso-app", "v0.0.2-code57"))
+            self.assertIsNotNone(app_gh)
+            self.assertFalse(app_gh["prerelease"])
+            apk_sha = hashlib.sha256(apk_file.read_bytes()).hexdigest()[:8]
+            self.assertEqual(app_gh["assets"][0]["name"], f"DOSO-0.0.2-code57-{apk_sha}.apk")
 
             paths = [(m, p) for m, p, _, _ in MockReleaseHandler.requests_log]
             self.assertIn(("POST", "/ota/v1/releases"), paths)
@@ -509,6 +693,269 @@ class DosoOtaOpsTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+            gh_server.shutdown()
+            gh_server.server_close()
+            ops.oss_request = orig_oss_request
+            for k, old in old_env.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+
+    def test_github_release_sync_conventions_idempotency_overwrite_and_skip(self) -> None:
+        apk_v1 = self.root / "app-qa-v1.apk"
+        apk_v1.write_bytes(b"PK\x03\x04qa-apk-bytes-v1")
+        apk_v2 = self.root / "app-qa-v2.apk"
+        apk_v2.write_bytes(b"PK\x03\x04qa-apk-bytes-v2-modified")
+        ota_src = self.root / "ota_src"
+        ota_src.mkdir()
+        (ota_src / "doso-ota").write_bytes(b"\x7fELFota-bin")
+        voice_src = self.root / "voice_src"
+        voice_src.mkdir()
+        (voice_src / "voice.bin").write_bytes(b"voice-bin")
+
+        orig_oss_request = ops.oss_request
+        ops.oss_request = lambda *args, **kwargs: (404, {}, b"") if args[0] == "HEAD" else (200, {"etag": '"e"'}, b"")
+
+        env_keys = (
+            "DOSO_OSS_ACCESS_KEY_ID",
+            "DOSO_OSS_ACCESS_KEY_SECRET",
+            "DOSO_RELEASE_API_TOKEN",
+            "DOSO_GITHUB_TOKEN",
+            "DOSO_GITHUB_API_BASE",
+            "DOSO_GITHUB_UPLOAD_BASE",
+        )
+        old_env = {k: os.environ.get(k) for k in env_keys}
+        MockReleaseHandler.requests_log = []
+        MockReleaseHandler.android_latest = None
+        api_server = ThreadingHTTPServer(("127.0.0.1", 0), MockReleaseHandler)
+        gh_server = ThreadingHTTPServer(("127.0.0.1", 0), MockGithubHandler)
+        gh_base = f"http://127.0.0.1:{gh_server.server_address[1]}"
+        MockGithubHandler.reset(gh_base)
+        os.environ["DOSO_OSS_ACCESS_KEY_ID"] = "ak-test"
+        os.environ["DOSO_OSS_ACCESS_KEY_SECRET"] = "sk-test"
+        os.environ["DOSO_RELEASE_API_TOKEN"] = "tok-test"
+        os.environ["DOSO_GITHUB_TOKEN"] = "gh-tok-test"
+        os.environ["DOSO_GITHUB_API_BASE"] = gh_base
+        os.environ["DOSO_GITHUB_UPLOAD_BASE"] = f"{gh_base}/uploads"
+
+        t1 = threading.Thread(target=api_server.serve_forever, daemon=True)
+        t2 = threading.Thread(target=gh_server.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            base = f"http://127.0.0.1:{api_server.server_address[1]}/ota"
+
+            # 1. QA Android dry-run previews expected GitHub Release without network calls.
+            buf_dry = io.StringIO()
+            with contextlib.redirect_stdout(buf_dry):
+                rc_dry = ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "publish-android",
+                        "--apk",
+                        str(apk_v1),
+                        "--channel",
+                        "qa",
+                        "--version-name",
+                        "0.0.15-qa",
+                        "--version-code",
+                        "15",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_dry, 0)
+            dry_json = json.loads(buf_dry.getvalue())
+            sha1_prefix = hashlib.sha256(apk_v1.read_bytes()).hexdigest()[:8]
+            self.assertEqual(dry_json["githubRelease"]["repo"], "Kitjesen/doso-app")
+            self.assertEqual(dry_json["githubRelease"]["tagName"], "v0.0.15-qa-code15")
+            self.assertEqual(dry_json["githubRelease"]["title"], "DOSO 0.0.15-qa code15")
+            self.assertEqual(dry_json["githubRelease"]["assetName"], f"DOSO-0.0.15-qa-code15-{sha1_prefix}.apk")
+            self.assertTrue(dry_json["githubRelease"]["prerelease"])
+            self.assertEqual(MockGithubHandler.requests_log, [])
+
+            # 2. Live QA Android publish creates prerelease + streams APK asset.
+            buf_live = io.StringIO()
+            with contextlib.redirect_stdout(buf_live):
+                rc_live = ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "publish-android",
+                        "--apk",
+                        str(apk_v1),
+                        "--channel",
+                        "qa",
+                        "--version-name",
+                        "0.0.15-qa",
+                        "--version-code",
+                        "15",
+                        "--changelog",
+                        "电池与配网更新",
+                    ]
+                )
+            self.assertEqual(rc_live, 0)
+            live_json = json.loads(buf_live.getvalue())
+            self.assertEqual(live_json["githubRelease"]["action"], "created")
+            self.assertEqual(live_json["githubRelease"]["assetAction"], "uploaded")
+            rel = MockGithubHandler.releases[("Kitjesen/doso-app", "v0.0.15-qa-code15")]
+            self.assertEqual(
+                MockGithubHandler.asset_bytes[
+                    ("Kitjesen/doso-app", "v0.0.15-qa-code15", f"DOSO-0.0.15-qa-code15-{sha1_prefix}.apk")
+                ],
+                apk_v1.read_bytes(),
+            )
+
+            # 3. Re-publishing identical APK patches metadata & reuses existing asset without duplicate upload.
+            uploads_before = sum(1 for m, p, _ in MockGithubHandler.requests_log if m == "POST" and "/uploads/" in p)
+            buf_idem = io.StringIO()
+            with contextlib.redirect_stdout(buf_idem):
+                rc_idem = ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "publish-android",
+                        "--apk",
+                        str(apk_v1),
+                        "--channel",
+                        "qa",
+                        "--version-name",
+                        "0.0.15-qa",
+                        "--version-code",
+                        "15",
+                        "--skip-upload",
+                        "--changelog",
+                        "补充说明",
+                    ]
+                )
+            self.assertEqual(rc_idem, 0)
+            idem_json = json.loads(buf_idem.getvalue())
+            self.assertEqual(idem_json["githubRelease"]["action"], "updated")
+            self.assertEqual(idem_json["githubRelease"]["assetAction"], "reused")
+            uploads_after = sum(1 for m, p, _ in MockGithubHandler.requests_log if m == "POST" and "/uploads/" in p)
+            self.assertEqual(uploads_after, uploads_before)
+
+            # 4. Conflicting asset bytes on same filename & tag fail without --overwrite, and replace cleanly with --overwrite.
+            old_asset_id = rel["assets"][0]["id"]
+            with self.assertRaises(ops.OpsError):
+                ops.sync_github_release(
+                    repo="Kitjesen/doso-app",
+                    tag_name="v0.0.15-qa-code15",
+                    title="DOSO 0.0.15-qa code15",
+                    body="conflict",
+                    asset_path=apk_v2,
+                    asset_name=f"DOSO-0.0.15-qa-code15-{sha1_prefix}.apk",
+                    content_type="application/vnd.android.package-archive",
+                    prerelease=True,
+                    overwrite=False,
+                )
+
+            replaced = ops.sync_github_release(
+                repo="Kitjesen/doso-app",
+                tag_name="v0.0.15-qa-code15",
+                title="DOSO 0.0.15-qa code15",
+                body="replaced",
+                asset_path=apk_v2,
+                asset_name=f"DOSO-0.0.15-qa-code15-{sha1_prefix}.apk",
+                content_type="application/vnd.android.package-archive",
+                prerelease=True,
+                overwrite=True,
+            )
+            self.assertEqual(replaced["assetAction"], "replaced")
+            self.assertIn(
+                ("DELETE", f"/repos/Kitjesen/doso-app/releases/assets/{old_asset_id}"),
+                [(m, p) for m, p, _ in MockGithubHandler.requests_log],
+            )
+            self.assertEqual(
+                MockGithubHandler.asset_bytes[
+                    ("Kitjesen/doso-app", "v0.0.15-qa-code15", f"DOSO-0.0.15-qa-code15-{sha1_prefix}.apk")
+                ],
+                apk_v2.read_bytes(),
+            )
+
+            # 5. --skip-github-release suppresses GitHub requests completely.
+            reqs_before_skip = len(MockGithubHandler.requests_log)
+            buf_skip = io.StringIO()
+            with contextlib.redirect_stdout(buf_skip):
+                rc_skip = ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "publish-android",
+                        "--apk",
+                        str(apk_v1),
+                        "--channel",
+                        "qa",
+                        "--version-name",
+                        "0.0.16-qa",
+                        "--version-code",
+                        "16",
+                        "--skip-github-release",
+                    ]
+                )
+            self.assertEqual(rc_skip, 0)
+            self.assertTrue(json.loads(buf_skip.getvalue())["githubRelease"]["skipped"])
+            self.assertEqual(len(MockGithubHandler.requests_log), reqs_before_skip)
+
+            # 6. Robot component default repo routing: ota -> Kitjesen/robot-cloud, voice -> Kitjesen/doso-voice.
+            self.assertEqual(
+                ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "publish",
+                        "--type",
+                        "component_release",
+                        "--component",
+                        "ota",
+                        "--source-dir",
+                        str(ota_src),
+                        "--release-id",
+                        "ota-v0.1.5",
+                        "--version",
+                        "0.1.5",
+                        "--sequence",
+                        "219",
+                        "--channel",
+                        "qa",
+                    ]
+                ),
+                0,
+            )
+            self.assertIn(("Kitjesen/robot-cloud", "ota-v0.1.5"), MockGithubHandler.releases)
+
+            self.assertEqual(
+                ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "publish",
+                        "--type",
+                        "component_release",
+                        "--component",
+                        "voice",
+                        "--source-dir",
+                        str(voice_src),
+                        "--release-id",
+                        "voice-v0.1.3",
+                        "--version",
+                        "0.1.3",
+                        "--sequence",
+                        "220",
+                        "--channel",
+                        "stable",
+                    ]
+                ),
+                0,
+            )
+            voice_rel = MockGithubHandler.releases[("Kitjesen/doso-voice", "voice-v0.1.3")]
+            self.assertFalse(voice_rel["prerelease"])
+        finally:
+            api_server.shutdown()
+            api_server.server_close()
+            gh_server.shutdown()
+            gh_server.server_close()
             ops.oss_request = orig_oss_request
             for k, old in old_env.items():
                 if old is None:
