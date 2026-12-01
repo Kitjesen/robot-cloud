@@ -1321,7 +1321,7 @@ async fn public_firmware_latest(
         };
     let hardware_revision = match validate_public_selector(
         query.hardware_revision.as_deref(),
-        "rdk-s100p",
+        "arm64-universal",
         "hardware_revision_invalid",
     ) {
         Ok(v) => v,
