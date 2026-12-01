@@ -1,7 +1,8 @@
 use crate::{
     ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HardwareProbeConfig,
     HardwareStatusCache, HealthCheck, JobOrigin, JobPhase, LiveSafetySummary, ManifestEnvelope,
-    SystemHealthCheck, Updater, cloud, summarize_live_safety,
+    NmcliRunner, SystemHealthCheck, SystemNmcliRunner, Updater, WifiConnectRequest,
+    WifiForgetRequest, cloud, summarize_live_safety, wifi,
 };
 use axum::{
     Json, Router,
@@ -63,6 +64,8 @@ enum CallerRole {
 struct ApiState {
     updater: Arc<Mutex<Updater>>,
     upload_lock: Arc<Mutex<()>>,
+    wifi_lock: Arc<Mutex<()>>,
+    wifi_runner: Arc<dyn NmcliRunner>,
     safe_waiter_job: Arc<Mutex<Option<String>>>,
     hardware_cache: Arc<HardwareStatusCache>,
     token: Option<String>,
@@ -198,9 +201,21 @@ pub fn build_router_with_options(
     health: Option<Arc<SystemHealthCheck>>,
     options: ServerOptions,
 ) -> Router {
+    build_router_with_wifi_runner(updater, token, health, options, Arc::new(SystemNmcliRunner))
+}
+
+fn build_router_with_wifi_runner(
+    updater: Arc<Mutex<Updater>>,
+    token: Option<String>,
+    health: Option<Arc<SystemHealthCheck>>,
+    options: ServerOptions,
+    wifi_runner: Arc<dyn NmcliRunner>,
+) -> Router {
     let state = ApiState {
         updater,
         upload_lock: Arc::new(Mutex::new(())),
+        wifi_lock: Arc::new(Mutex::new(())),
+        wifi_runner,
         safe_waiter_job: Arc::new(Mutex::new(None)),
         hardware_cache: Arc::new(HardwareStatusCache::new(HardwareProbeConfig::default())),
         token,
@@ -216,6 +231,10 @@ pub fn build_router_with_options(
         .route("/health", get(process_health))
         .route("/v1/ota/status", get(status))
         .route("/v1/hardware/status", get(hardware_status))
+        .route("/v1/wifi/status", get(wifi_status))
+        .route("/v1/wifi/scan", get(wifi_scan))
+        .route("/v1/wifi/connect", post(wifi_connect))
+        .route("/v1/wifi/forget", post(wifi_forget))
         .route("/v1/ota/jobs", post(start))
         .route("/v1/ota/jobs/{job_id}/download", post(download))
         .route("/v1/ota/jobs/{job_id}/install", post(install))
@@ -368,6 +387,108 @@ async fn status(State(state): State<ApiState>) -> Response {
 async fn hardware_status(State(state): State<ApiState>) -> Response {
     let report = state.hardware_cache.get_or_refresh().await;
     (StatusCode::OK, Json(report)).into_response()
+}
+
+async fn wifi_status(State(state): State<ApiState>) -> Response {
+    let runner = state.wifi_runner.clone();
+    match tokio::task::spawn_blocking(move || wifi::get_wifi_status(runner.as_ref())).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("wifi_status_join_error: {error}"),
+        ),
+    }
+}
+
+async fn wifi_scan(State(state): State<ApiState>) -> Response {
+    let _guard = state.wifi_lock.lock().await;
+    let runner = state.wifi_runner.clone();
+    match tokio::task::spawn_blocking(move || wifi::scan_wifi_networks(runner.as_ref())).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("wifi_scan_join_error: {error}"),
+        ),
+    }
+}
+
+async fn wifi_connect(
+    State(state): State<ApiState>,
+    Json(request): Json<WifiConnectRequest>,
+) -> Response {
+    let Ok(_guard) = state.wifi_lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "wifi_operation_in_progress",
+                "errorCode": "wifi_operation_in_progress",
+                "message": "正在配置网络"
+            })),
+        )
+            .into_response();
+    };
+    let runner = state.wifi_runner.clone();
+    match tokio::task::spawn_blocking(move || wifi::connect_wifi(runner.as_ref(), &request)).await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err((code, msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": code,
+                "errorCode": code,
+                "message": msg
+            })),
+        )
+            .into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("wifi_connect_join_error: {error}"),
+        ),
+    }
+}
+
+async fn wifi_forget(
+    State(state): State<ApiState>,
+    Json(request): Json<WifiForgetRequest>,
+) -> Response {
+    let Ok(_guard) = state.wifi_lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "wifi_operation_in_progress",
+                "errorCode": "wifi_operation_in_progress",
+                "message": "正在配置网络"
+            })),
+        )
+            .into_response();
+    };
+    let runner = state.wifi_runner.clone();
+    match tokio::task::spawn_blocking(move || wifi::forget_wifi(runner.as_ref(), &request)).await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err((code, msg))) => {
+            let status = if code == "cannot_forget_hotspot" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(json!({
+                    "ok": false,
+                    "error": code,
+                    "errorCode": code,
+                    "message": msg
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("wifi_forget_join_error: {error}"),
+        ),
+    }
 }
 
 async fn start(
@@ -1824,6 +1945,148 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_auth.status(), StatusCode::OK);
+        srv_tok.abort();
+    }
+
+    struct StaticDualNicNmcli;
+
+    impl NmcliRunner for StaticDualNicNmcli {
+        fn run(&self, args: &[&str]) -> std::io::Result<crate::CmdOutput> {
+            let ok = |stdout: &str| {
+                Ok(crate::CmdOutput {
+                    success: true,
+                    stdout: stdout.to_string(),
+                    stderr: String::new(),
+                })
+            };
+            if args.starts_with(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"]) {
+                return ok("wlan0:wifi:connected:Office-5G\nwlan1:wifi:connected:DOSO-Hotspot\n");
+            }
+            if args.starts_with(&["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"]) {
+                return ok("Office-5G:802-11-wireless:wlan0\nDOSO-Hotspot:802-11-wireless:wlan1\n");
+            }
+            if args.starts_with(&[
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "--",
+                "Office-5G",
+            ]) {
+                return ok("Office-5G\ninfrastructure\nauto\n\n");
+            }
+            if args.starts_with(&[
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "--",
+                "DOSO-Hotspot",
+            ]) {
+                return ok("DOSO-Dog3\nap\nshared\n192.168.50.1/24\n");
+            }
+            if args.starts_with(&["-g", "IP4.ADDRESS", "dev", "show", "wlan0"]) {
+                return ok("192.168.66.13/24\n");
+            }
+            if args.contains(&"wifi") && args.contains(&"list") {
+                return ok("*:Office-5G:86:WPA2:5180 MHz\n :Guest-2G:54:WPA2:2412 MHz\n");
+            }
+            if args.contains(&"connect") || args.contains(&"rescan") {
+                return ok("Device 'wlan0' successfully activated.\n");
+            }
+            ok("")
+        }
+    }
+
+    #[tokio::test]
+    async fn wifi_routes_respect_lan_and_token_auth_and_protect_hotspot() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[98; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let app_lan = build_router_with_wifi_runner(
+            updater.clone(),
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                ..ServerOptions::default()
+            },
+            Arc::new(StaticDualNicNmcli),
+        );
+        let listener_lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_lan = listener_lan.local_addr().unwrap();
+        let srv_lan = tokio::spawn(async move {
+            let _ = axum::serve(listener_lan, app_lan).await;
+        });
+
+        let st: serde_json::Value = client
+            .get(format!("http://{addr_lan}/v1/wifi/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["mode"], "dual");
+        assert_eq!(st["hotspotInterface"], "wlan1");
+        assert_eq!(st["clientInterface"], "wlan0");
+        assert_eq!(st["ssid"], "Office-5G");
+
+        let scan: serde_json::Value = client
+            .get(format!("http://{addr_lan}/v1/wifi/scan"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scan["mode"], "dual");
+        assert_eq!(scan["networks"].as_array().unwrap().len(), 2);
+
+        let conn_res = client
+            .post(format!("http://{addr_lan}/v1/wifi/connect"))
+            .json(&json!({ "ssid": "Guest-2G", "password": "secret-pass" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conn_res.status(), StatusCode::OK);
+        let conn_body: serde_json::Value = conn_res.json().await.unwrap();
+        assert_eq!(conn_body["ok"], true);
+
+        // Attempting to forget the robot's own hotspot must be forbidden (403).
+        let forget_hs = client
+            .post(format!("http://{addr_lan}/v1/wifi/forget"))
+            .json(&json!({ "ssid": "DOSO-Dog3" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forget_hs.status(), StatusCode::FORBIDDEN);
+        srv_lan.abort();
+
+        // When lan_signed_only=false with token set, unauthenticated Wi-Fi calls get 401.
+        let app_tok = build_router_with_wifi_runner(
+            updater,
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: false,
+                ..ServerOptions::default()
+            },
+            Arc::new(StaticDualNicNmcli),
+        );
+        let listener_tok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_tok = listener_tok.local_addr().unwrap();
+        let srv_tok = tokio::spawn(async move {
+            let _ = axum::serve(listener_tok, app_tok).await;
+        });
+        let r_unauth = client
+            .get(format!("http://{addr_tok}/v1/wifi/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
         srv_tok.abort();
     }
 }

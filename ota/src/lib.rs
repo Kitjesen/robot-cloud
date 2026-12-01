@@ -7,6 +7,7 @@ mod manifest;
 pub mod policy;
 mod server;
 mod store;
+pub mod wifi;
 
 pub use cloud::{
     CloudClient, CloudJobReport, CloudJobStatus, CloudNextJob, CloudPollConfig,
@@ -41,4 +42,8 @@ pub use store::{
     SafetyGateInputs, ServiceActiveCheckFn, ServiceRestarter, Slot, SystemdRestarter, Updater,
     UpdaterConfig, atomic_swap_link, gc_old_releases, is_systemd_unit_active, read_link_target,
     read_release_identity, read_release_version, resolve_link_target, summarize_live_safety,
+};
+pub use wifi::{
+    CmdOutput, NmcliRunner, SystemNmcliRunner, WifiConnectRequest, WifiConnectResponse,
+    WifiForgetRequest, WifiForgetResponse, WifiNetworkEntry, WifiScanResponse, WifiStatusResponse,
 };
