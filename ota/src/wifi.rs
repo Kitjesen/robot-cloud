@@ -699,6 +699,74 @@ fn classify_nmcli_error(stderr: &str, stdout: &str) -> (&'static str, &'static s
     }
 }
 
+fn connect_via_staged_profile(
+    runner: &dyn NmcliRunner,
+    client_iface: &str,
+    ssid: &str,
+    password: Option<&str>,
+    hidden: bool,
+    stale_profiles: &[SavedWifiProfile],
+) -> std::io::Result<CmdOutput> {
+    let tmp_name = format!(
+        "doso-sta-try-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let mut add_args: Vec<&str> = vec![
+        "con",
+        "add",
+        "type",
+        "wifi",
+        "ifname",
+        client_iface,
+        "con-name",
+        &tmp_name,
+        "ssid",
+        ssid,
+    ];
+    if hidden {
+        add_args.extend(["802-11-wireless.hidden", "yes"]);
+    }
+    if let Some(pw) = password {
+        add_args.extend([
+            "wifi-sec.key-mgmt",
+            "wpa-psk",
+            "wifi-sec.psk",
+            pw,
+        ]);
+    }
+    let add_out = runner.run(&add_args)?;
+    if !add_out.success {
+        return Ok(add_out);
+    }
+
+    let up_out = runner.run(&[
+        "--wait",
+        CONNECT_WAIT_SECS,
+        "con",
+        "up",
+        "id",
+        &tmp_name,
+        "ifname",
+        client_iface,
+    ]);
+    match up_out {
+        Ok(out) if out.success => {
+            for prof in stale_profiles {
+                let _ = runner.run(&["con", "delete", "id", &prof.name]);
+            }
+            let _ = runner.run(&["con", "modify", "id", &tmp_name, "connection.id", ssid]);
+            Ok(out)
+        }
+        other => {
+            let _ = runner.run(&["con", "delete", "id", &tmp_name]);
+            other
+        }
+    }
+}
+
 pub fn connect_wifi(
     runner: &dyn NmcliRunner,
     req: &WifiConnectRequest,
@@ -715,36 +783,68 @@ pub fn connect_wifi(
 
     let was_single_hotspot = plan.mode == "single" && plan.hotspot_iface.is_some();
     let prev_hotspot_conn = plan.hotspot_conn_name.clone();
-
-    // Refresh scan cache before connecting so newly appearing SSIDs are discoverable.
-    let _ = runner.run(&["dev", "wifi", "rescan", "ifname", client_iface]);
-
-    let result = if let Some(ref pw) = password {
-        // Delete any stale profile with the exact same non-hotspot SSID before writing fresh credentials.
-        for prof in plan
-            .saved_profiles
-            .iter()
-            .filter(|p| !p.is_hotspot && p.ssid == ssid)
-        {
-            let _ = runner.run(&["con", "delete", "id", &prof.name]);
-        }
-        runner.run(&[
-            "--wait",
-            CONNECT_WAIT_SECS,
-            "dev",
-            "wifi",
-            "connect",
-            &ssid,
-            "password",
-            pw,
-            "ifname",
-            client_iface,
-        ])
-    } else if let Some(saved) = plan
+    let existing_same_ssid: Vec<SavedWifiProfile> = plan
         .saved_profiles
         .iter()
-        .find(|p| !p.is_hotspot && p.ssid == ssid)
-    {
+        .filter(|p| !p.is_hotspot && p.ssid == ssid)
+        .cloned()
+        .collect();
+
+    // Refresh scan cache before connecting on STA-capable interfaces so newly appearing SSIDs are discoverable.
+    if !was_single_hotspot {
+        let _ = runner.run(&["dev", "wifi", "rescan", "ifname", client_iface]);
+    }
+
+    let result = if was_single_hotspot {
+        // Single-NIC in AP mode has an empty/stale STA scan cache; use a staged profile directly so NM switches AP -> STA cleanly.
+        connect_via_staged_profile(
+            runner,
+            client_iface,
+            &ssid,
+            password.as_deref(),
+            true,
+            &existing_same_ssid,
+        )
+    } else if let Some(ref pw) = password {
+        if !existing_same_ssid.is_empty() {
+            // Never delete a previously working profile before verifying the new credentials.
+            connect_via_staged_profile(
+                runner,
+                client_iface,
+                &ssid,
+                Some(pw.as_str()),
+                false,
+                &existing_same_ssid,
+            )
+        } else {
+            let direct = runner.run(&[
+                "--wait",
+                CONNECT_WAIT_SECS,
+                "dev",
+                "wifi",
+                "connect",
+                &ssid,
+                "password",
+                pw,
+                "ifname",
+                client_iface,
+            ]);
+            match direct {
+                Ok(out) if !out.success && classify_nmcli_error(&out.stderr, &out.stdout).0 == "not_found" => {
+                    // Support hidden SSIDs or scan-cache misses via explicit staged profile.
+                    connect_via_staged_profile(
+                        runner,
+                        client_iface,
+                        &ssid,
+                        Some(pw.as_str()),
+                        true,
+                        &existing_same_ssid,
+                    )
+                }
+                other => other,
+            }
+        }
+    } else if let Some(saved) = existing_same_ssid.first() {
         runner.run(&[
             "--wait",
             CONNECT_WAIT_SECS,
@@ -756,7 +856,7 @@ pub fn connect_wifi(
             client_iface,
         ])
     } else {
-        runner.run(&[
+        let direct = runner.run(&[
             "--wait",
             CONNECT_WAIT_SECS,
             "dev",
@@ -765,7 +865,13 @@ pub fn connect_wifi(
             &ssid,
             "ifname",
             client_iface,
-        ])
+        ]);
+        match direct {
+            Ok(out) if !out.success && classify_nmcli_error(&out.stderr, &out.stdout).0 == "not_found" => {
+                connect_via_staged_profile(runner, client_iface, &ssid, None, true, &existing_same_ssid)
+            }
+            other => other,
+        }
     };
 
     match result {
@@ -969,22 +1075,28 @@ mod tests {
                 " :DOSO-THUNDER03:99:WPA2:2412 MHz\n :Office-5G:82:WPA2:5180 MHz\n :Office-5G:64:WPA2:2437 MHz\n :Guest\\:Cafe:55:--:2462 MHz\n",
             ),
             ["dev", "wifi", "rescan", "ifname", "wlan0"] => ok(""),
-            ["con", "delete", "id", "Office-5G"] => ok(""),
             [
-                "--wait",
-                "20",
-                "dev",
+                "con",
+                "add",
+                "type",
                 "wifi",
-                "connect",
-                "Office-5G",
-                "password",
-                "secret123",
                 "ifname",
                 "wlan0",
-            ] => {
+                "con-name",
+                _,
+                "ssid",
+                "Office-5G",
+                "wifi-sec.key-mgmt",
+                "wpa-psk",
+                "wifi-sec.psk",
+                "secret123",
+            ] => ok("Connection added."),
+            ["--wait", "20", "con", "up", "id", _, "ifname", "wlan0"] => {
                 connected_ref.store(true, std::sync::atomic::Ordering::SeqCst);
                 ok("Device 'wlan0' successfully activated.")
             }
+            ["con", "delete", "id", "Office-5G"] => ok(""),
+            ["con", "modify", "id", _, "connection.id", "Office-5G"] => ok(""),
             ["-g", "IP4.ADDRESS", "dev", "show", "wlan0"] => ok("192.168.66.13/24\n"),
             [
                 "-t",
@@ -1083,23 +1195,31 @@ mod tests {
                 "dog-hotspot",
             ] => ok("DOSO-001\nap\nshared\n192.168.50.1/24\n"),
             [
-                "--wait",
-                "20",
-                "dev",
+                "con",
+                "add",
+                "type",
                 "wifi",
-                "connect",
-                "BadWifi",
-                "password",
-                "wrongpw",
                 "ifname",
                 "wlan0",
-            ] => Ok(CmdOutput {
+                "con-name",
+                _,
+                "ssid",
+                "BadWifi",
+                "802-11-wireless.hidden",
+                "yes",
+                "wifi-sec.key-mgmt",
+                "wpa-psk",
+                "wifi-sec.psk",
+                "wrongpw",
+            ] => ok("Connection added."),
+            ["--wait", "20", "con", "up", "id", _, "ifname", "wlan0"] => Ok(CmdOutput {
                 success: false,
                 stdout: String::new(),
                 stderr:
                     "Error: Connection activation failed: Secrets were required, but not provided."
                         .into(),
             }),
+            ["con", "delete", "id", _] => ok(""),
             ["con", "up", "id", "dog-hotspot"] => ok("Connection successfully activated."),
             _ => ok(""),
         });
@@ -1115,11 +1235,104 @@ mod tests {
         assert!(!res.ok);
         assert_eq!(res.error_code.as_deref(), Some("auth_failed"));
         assert!(res.rolled_back_to_hotspot);
+        let calls = nmcli.recorded();
         assert!(
-            nmcli
-                .recorded()
-                .iter()
-                .any(|c| c == &["con", "up", "id", "dog-hotspot"])
+            calls.iter().any(|c| c == &["con", "up", "id", "dog-hotspot"])
         );
+        assert!(
+            calls.iter().any(|c| c.len() >= 4 && c[0] == "con" && c[1] == "delete" && c[3].starts_with("doso-sta-try-")),
+            "failed staged profile must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn wrong_password_preserves_existing_saved_wifi_profile() {
+        let nmcli = FakeNmcli::new(|args| match args {
+            ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"] => {
+                ok("wlan0:wifi:connected:Office-5G\nwlan1:wifi:connected:dog-hotspot\n")
+            }
+            ["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"] => {
+                ok("dog-hotspot:802-11-wireless:wlan1\nOffice-5G:802-11-wireless:wlan0\n")
+            }
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "dog-hotspot",
+            ] => ok("DOSO-03\nap\nshared\n192.168.50.1/24\n"),
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "Office-5G",
+            ] => ok("Office-5G\ninfrastructure\nauto\n\n"),
+            ["--wait", "20", "con", "up", "id", _, "ifname", "wlan0"] => Ok(CmdOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "Error: Secrets were required, but not provided.".into(),
+            }),
+            _ => ok(""),
+        });
+
+        let res = connect_wifi(
+            &nmcli,
+            &WifiConnectRequest {
+                ssid: "Office-5G".into(),
+                password: Some("badpass123".into()),
+            },
+        )
+        .unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.error_code.as_deref(), Some("auth_failed"));
+        let calls = nmcli.recorded();
+        assert!(
+            calls.iter().all(|c| c != &["con", "delete", "id", "Office-5G"]),
+            "existing working Office-5G profile must NOT be deleted when new password fails"
+        );
+    }
+
+    #[test]
+    fn hidden_ssid_falls_back_to_staged_profile_on_not_found() {
+        let nmcli = FakeNmcli::new(|args| match args {
+            ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"] => {
+                ok("wlan0:wifi:disconnected:--\nwlan1:wifi:connected:dog-hotspot\n")
+            }
+            ["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"] => {
+                ok("dog-hotspot:802-11-wireless:wlan1\n")
+            }
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "dog-hotspot",
+            ] => ok("DOSO-03\nap\nshared\n192.168.50.1/24\n"),
+            ["--wait", "20", "dev", "wifi", "connect", "HiddenLab", "password", "labpass88", "ifname", "wlan0"] => Ok(CmdOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: "Error: No network with SSID 'HiddenLab' found.".into(),
+            }),
+            ["--wait", "20", "con", "up", "id", _, "ifname", "wlan0"] => {
+                ok("Device 'wlan0' successfully activated.")
+            }
+            _ => ok(""),
+        });
+
+        let res = connect_wifi(
+            &nmcli,
+            &WifiConnectRequest {
+                ssid: "HiddenLab".into(),
+                password: Some("labpass88".into()),
+            },
+        )
+        .unwrap();
+        assert!(res.ok);
+        let calls = nmcli.recorded();
+        assert!(calls.iter().any(|c| c.contains(&"802-11-wireless.hidden".to_string())));
     }
 }
