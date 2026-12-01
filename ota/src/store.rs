@@ -25,6 +25,35 @@ use uuid::Uuid;
 pub const DEFAULT_KEEP_HISTORY: usize = 2;
 pub const DEFAULT_MIN_VBUS_V: f32 = 44.0;
 pub const DEFAULT_OTA_UNIT: &str = "doso-ota.service";
+pub const DEFAULT_BRAINSTEM_UNIT: &str = "doso-brainstem.service";
+pub const ALLOWED_REMOTE_UNITS: &[&str] = &[
+    "doso-brainstem.service",
+    "doso-ota.service",
+    "doso-cloud-link.service",
+    "doso-ops-tunnel.service",
+    "doso-voice.service",
+    "doso-voice-api.service",
+    "doso-voice-audio.service",
+    "doso-voice-memory.service",
+    "lt-stack.target",
+    "lt-host.service",
+    "lt-driver.service",
+    "lt-lidar.service",
+    "lt-slam.service",
+    "lt-maps.service",
+    "lt-nav.service",
+    "lt-terrain.service",
+    "lt-explore.service",
+];
+pub const ALLOWED_ROLLBACK_COMPONENTS: &[&str] =
+    &["brainstem", "ota", "cloud-link", "voice", "lingtu"];
+
+fn is_motion_guarded_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "doso-brainstem.service" | "lt-stack.target" | "lt-driver.service" | "lt-nav.service"
+    )
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -163,6 +192,50 @@ pub struct ComponentLayout {
     pub systemd_unit: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct DownloadItemPlan {
+    pub url: String,
+    pub dest: PathBuf,
+    pub expected_size: u64,
+    pub expected_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadPlan {
+    pub job_id: String,
+    pub items: Vec<DownloadItemPlan>,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedReleaseInstall {
+    pub job_id: String,
+    pub artifact: PathBuf,
+    pub expected_size: u64,
+    pub expected_sha256: String,
+    pub component: String,
+    pub version: String,
+    pub release_id: String,
+    pub artifact_type: ArtifactType,
+    pub layout: ComponentLayout,
+    pub target_release: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct SafetyGateInputs {
+    pub manifest: Manifest,
+    pub profile: DeviceProfile,
+    pub safety_check: Option<Arc<dyn SafetyPreCheck>>,
+    pub min_vbus_v: f32,
+}
+
+#[derive(Clone)]
+pub struct BootIdSnapshotInputs {
+    pub safety_check: Option<Arc<dyn SafetyPreCheck>>,
+    pub health_check: Option<Arc<dyn HealthCheck>>,
+    pub boot_id_path: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSelfUpgrade {
@@ -256,25 +329,38 @@ const SIGTERM_SIGNAL: i32 = 15;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemdRestarter {
     ota_unit: String,
+    brainstem_unit: String,
 }
 
 impl Default for SystemdRestarter {
     fn default() -> Self {
         Self {
             ota_unit: DEFAULT_OTA_UNIT.to_owned(),
+            brainstem_unit: DEFAULT_BRAINSTEM_UNIT.to_owned(),
         }
     }
 }
 
 impl SystemdRestarter {
     pub fn new(ota_unit: impl Into<String>) -> Self {
+        Self::with_units(ota_unit, DEFAULT_BRAINSTEM_UNIT)
+    }
+
+    pub fn with_units(ota_unit: impl Into<String>, brainstem_unit: impl Into<String>) -> Self {
         let unit = ota_unit.into();
         let trimmed = unit.trim();
+        let bs = brainstem_unit.into();
+        let bs_trimmed = bs.trim();
         Self {
             ota_unit: if trimmed.is_empty() {
                 DEFAULT_OTA_UNIT.to_owned()
             } else {
                 trimmed.to_owned()
+            },
+            brainstem_unit: if bs_trimmed.is_empty() {
+                DEFAULT_BRAINSTEM_UNIT.to_owned()
+            } else {
+                bs_trimmed.to_owned()
             },
         }
     }
@@ -283,7 +369,20 @@ impl SystemdRestarter {
         &self.ota_unit
     }
 
-    /// Evaluates the outcome of `systemctl restart --no-block -- <unit>`.
+    pub fn brainstem_unit(&self) -> &str {
+        &self.brainstem_unit
+    }
+
+    pub(crate) fn restart_args<'a>(&self, unit: &'a str) -> Vec<&'a str> {
+        let trimmed = unit.trim();
+        if trimmed == self.ota_unit || trimmed == self.brainstem_unit {
+            vec!["restart", "--no-block", "--", unit]
+        } else {
+            vec!["restart", "--", unit]
+        }
+    }
+
+    /// Evaluates the outcome of `systemctl restart`.
     ///
     /// Under systemd's default `KillMode=control-group`, restarting our own unit (`unit == self.ota_unit`)
     /// sends `SIGTERM` (signal 15) to the entire cgroup, which can terminate the short-lived `systemctl`
@@ -333,8 +432,9 @@ impl ServiceRestarter for SystemdRestarter {
         let _ = Command::new("systemctl")
             .args(["reset-failed", "--", unit])
             .status();
+        let args = self.restart_args(unit);
         let status = Command::new("systemctl")
-            .args(["restart", "--no-block", "--", unit])
+            .args(&args)
             .status()
             .context("systemctl_restart")?;
         self.evaluate_restart_status(unit, status)
@@ -389,7 +489,10 @@ pub struct Updater {
 
 impl Updater {
     pub fn new(config: UpdaterConfig) -> Result<Self> {
-        let restarter = Arc::new(SystemdRestarter::new(config.ota_unit.clone()));
+        let restarter = Arc::new(SystemdRestarter::with_units(
+            config.ota_unit.clone(),
+            config.brainstem_unit.clone(),
+        ));
         Self::with_restarter(config, restarter)
     }
 
@@ -446,6 +549,7 @@ impl Updater {
             rollback_health_timeout: Duration::from_secs(10),
         };
         let _ = updater.reconcile_brainstem_version_if_idle(None);
+        let _ = updater.reconcile_component_versions_if_idle();
         Ok(updater)
     }
 
@@ -497,6 +601,17 @@ impl Updater {
 
     pub fn safety_checker(&self) -> Option<Arc<dyn SafetyPreCheck>> {
         self.safety_check.clone()
+    }
+
+    pub fn restarter_handle(&self) -> Arc<dyn ServiceRestarter> {
+        self.restarter.clone()
+    }
+
+    /// Returns the installed `ota` release version when known, falling back to compile-time
+    /// package version when release links are absent.
+    pub fn effective_agent_version(&self) -> String {
+        self.component_version("ota")
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
     }
 
     fn is_service_active(&self, unit: &str) -> Result<bool> {
@@ -637,6 +752,83 @@ impl Updater {
         self.reconcile_brainstem_version(live_version)
     }
 
+    fn has_inflight_component_switch(&self, component: &str) -> bool {
+        if component == "ota" && self.pending_self_upgrade_path().exists() {
+            return true;
+        }
+        self.job().ok().flatten().is_some_and(|j| {
+            matches!(
+                j.phase,
+                JobPhase::Installing
+                    | JobPhase::Rebooting
+                    | JobPhase::HealthChecking
+                    | JobPhase::RollbackPending
+                    | JobPhase::RollingBack
+            ) && (j.manifest.effective_component() == Some(component)
+                || j.manifest.artifact_type == ArtifactType::ReleaseBundle)
+        })
+    }
+
+    /// Reconciles `components/<comp>/current-version` and `profile.component_versions` for
+    /// non-brainstem components from their active `current` symlink targets when no upgrade or
+    /// rollback is in flight for that component.
+    pub fn reconcile_component_versions_if_idle(&self) -> Result<Vec<(String, String)>> {
+        if !self.is_release_link_mode() {
+            return Ok(Vec::new());
+        }
+        let mut candidates: Vec<String> = ["ota", "cloud-link", "voice", "lingtu"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let comp_root = self.effective_components_root();
+        if let Ok(entries) = fs::read_dir(&comp_root) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name != "brainstem"
+                    && validate_component_name(name).is_ok()
+                    && !candidates.iter().any(|c| c == name)
+                {
+                    candidates.push(name.to_owned());
+                }
+            }
+        }
+        let mut updated = Vec::new();
+        for comp in candidates {
+            if self.has_inflight_component_switch(&comp) {
+                continue;
+            }
+            let Ok(layout) = self.component_layout(&comp, None) else {
+                continue;
+            };
+            let Some(target) = resolve_link_target(&layout.current_link) else {
+                continue;
+            };
+            let Some(actual) = read_release_version(&target) else {
+                continue;
+            };
+            let ver_path = self
+                .config
+                .root
+                .join("components")
+                .join(&comp)
+                .join("current-version");
+            let disk_stale = read_trimmed(&ver_path)
+                .map(|v| normalize_version(&v) != actual)
+                .unwrap_or(true);
+            let profile_stale = self
+                .profile()
+                .component_versions
+                .get(&comp)
+                .map(|v| normalize_version(v) != actual)
+                .unwrap_or(true);
+            if disk_stale || profile_stale {
+                self.record_component_commit(&comp, &actual, None)?;
+                updated.push((comp, actual));
+            }
+        }
+        Ok(updated)
+    }
+
     /// Fail-closed safety gate for disruptive operations (`restart_allowed_service` and
     /// `rollback_to_last_known_good`) targeting `doso-brainstem.service`.
     /// Blocks if safety query fails or reports `motor_output_enabled == true` or non-grounded
@@ -680,20 +872,14 @@ impl Updater {
     }
 
     /// Restarts an allowlisted robot systemd unit with a fail-closed safety lock
-    /// before interrupting `doso-brainstem.service`.
+    /// before interrupting motion-capable services.
     pub fn restart_allowed_service(&self, unit: &str) -> Result<()> {
         let clean = unit.trim();
         ensure!(
-            matches!(
-                clean,
-                "doso-brainstem.service"
-                    | "doso-ota.service"
-                    | "doso-cloud-link.service"
-                    | "doso-ops-tunnel.service"
-            ),
+            ALLOWED_REMOTE_UNITS.contains(&clean),
             "remote_unit_not_allowed"
         );
-        if clean == "doso-brainstem.service" {
+        if is_motion_guarded_unit(clean) {
             self.ensure_brainstem_safe_for_disruptive_op("restart")?;
         }
         self.restarter.restart(clean)
@@ -781,17 +967,17 @@ impl Updater {
         }
     }
 
-    /// Atomically rolls back an installed component (`brainstem` / `ota` / `cloud-link`)
+    /// Atomically rolls back an installed component (`brainstem` / `ota` / `cloud-link` / `voice` / `lingtu`)
     /// to its `last-known-good` release link (or previous release directory) after confirming
     /// fail-closed safety, restarts the component service, verifies health when a checker is
     /// available, syncs `current-version` + `profile`, and clears any `RecoveryRequired` job.
     pub fn rollback_to_last_known_good(&self, component: &str) -> Result<String> {
         let comp = component.trim();
         ensure!(
-            matches!(comp, "brainstem" | "ota" | "cloud-link"),
+            ALLOWED_ROLLBACK_COMPONENTS.contains(&comp),
             "rollback_component_not_allowed"
         );
-        if comp == "brainstem" {
+        if matches!(comp, "brainstem" | "lingtu") {
             self.ensure_brainstem_safe_for_disruptive_op("rollback")?;
         }
         ensure!(
@@ -955,6 +1141,7 @@ impl Updater {
             None => match component {
                 "brainstem" => self.config.brainstem_unit.clone(),
                 "ota" => self.config.ota_unit.clone(),
+                "lingtu" => "lt-stack.target".to_owned(),
                 other => format!("doso-{other}.service"),
             },
         };
@@ -1497,6 +1684,7 @@ impl Updater {
             .filter(|v| !v.is_empty() && validate_semver(v).is_ok())
             .map(str::to_owned);
         let _ = self.reconcile_brainstem_version(live_version.as_deref());
+        let _ = self.reconcile_component_versions_if_idle();
 
         let last_sequence = self.last_sequence_for(&manifest)?;
         let allow_http = self.config.allow_insecure_http_loopback
@@ -1592,72 +1780,120 @@ impl Updater {
         Ok(job)
     }
 
-    /// Executes a single download pass for the active job (without internal retries).
-    pub async fn download_once(&self) -> Result<Job> {
-        let mut job = self.required_job()?;
-        ensure!(
-            matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading),
-            "ota_download_phase_invalid"
-        );
+    /// Prepares a lock-free download plan for the active job matching `job_id`, transitioning
+    /// `Scheduled` -> `Downloading` on disk if needed.
+    pub fn prepare_download_plan(&self, job_id: &str) -> Result<Option<(Job, DownloadPlan)>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id || !matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading)
+        {
+            return Ok(None);
+        }
         let manifest = job.manifest.clone();
         ensure!(manifest.expires_at_ms > now_ms(), "artifact_url_expired");
         if job.phase != JobPhase::Downloading {
             job.phase = JobPhase::Downloading;
+            job.progress_sequence += 1;
             write_json(&self.config.root.join("job.json"), &job)?;
         }
 
+        let mut items = Vec::new();
+        let mut total_bytes = 0u64;
         if manifest.artifact_type == ArtifactType::ReleaseBundle {
             let bundle_dir = self.staging_job_dir(&job.job_id);
             fs::create_dir_all(&bundle_dir)?;
-            let mut total_downloaded = 0u64;
             for item in &manifest.bundle_items {
-                let dest = bundle_dir.join(format!("{}.artifact", item.component));
-                if !fs::metadata(&dest)
-                    .is_ok_and(|m| m.is_file() && m.len() == item.artifact_size_bytes)
-                {
-                    download::download_resumable(
-                        &item.artifact_url,
-                        &dest,
-                        item.artifact_size_bytes,
-                    )
-                    .await?;
-                }
-                download::verify_hash(
-                    &dest,
-                    item.artifact_size_bytes,
-                    Some(&item.artifact_sha256),
-                )?;
-                total_downloaded += item.artifact_size_bytes;
+                items.push(DownloadItemPlan {
+                    url: item.artifact_url.clone(),
+                    dest: bundle_dir.join(format!("{}.artifact", item.component)),
+                    expected_size: item.artifact_size_bytes,
+                    expected_sha256: item.artifact_sha256.clone(),
+                });
+                total_bytes = total_bytes.saturating_add(item.artifact_size_bytes);
             }
-            job.downloaded_bytes = total_downloaded;
-            job.total_bytes = total_downloaded;
-            job.phase = JobPhase::Verifying;
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+        } else {
+            let staging = self.staging_dir();
+            fs::create_dir_all(&staging)?;
+            items.push(DownloadItemPlan {
+                url: manifest.artifact_url.clone(),
+                dest: self.staging_artifact_path(&job.job_id),
+                expected_size: manifest.artifact_size_bytes,
+                expected_sha256: manifest.artifact_sha256.clone(),
+            });
+            total_bytes = manifest.artifact_size_bytes;
         }
 
-        let destination = self.staging_artifact_path(&job.job_id);
-        if !fs::metadata(&destination)
-            .is_ok_and(|m| m.is_file() && m.len() == manifest.artifact_size_bytes)
-        {
-            download::download_resumable(
-                &manifest.artifact_url,
-                &destination,
-                manifest.artifact_size_bytes,
-            )
-            .await?;
+        let plan = DownloadPlan {
+            job_id: job.job_id.clone(),
+            items,
+            total_bytes,
+        };
+        Ok(Some((job, plan)))
+    }
+
+    /// Persists monotonic download progress on disk while the active job is in `Downloading`.
+    pub fn update_download_progress(
+        &self,
+        job_id: &str,
+        downloaded_bytes: u64,
+    ) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id || job.phase != JobPhase::Downloading {
+            return Ok(None);
         }
-        download::verify_hash(
-            &destination,
-            manifest.artifact_size_bytes,
-            Some(&manifest.artifact_sha256),
-        )?;
-        job.downloaded_bytes = manifest.artifact_size_bytes;
+        let clamped = if job.total_bytes > 0 {
+            downloaded_bytes.min(job.total_bytes)
+        } else {
+            downloaded_bytes
+        };
+        if clamped <= job.downloaded_bytes {
+            return Ok(Some(job));
+        }
+        job.downloaded_bytes = clamped;
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some(job))
+    }
+
+    /// Commits a verified download, transitioning `job_id` to `JobPhase::Verifying`.
+    pub fn commit_downloaded_job(
+        &self,
+        job_id: &str,
+        total_downloaded: u64,
+    ) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id || !matches!(job.phase, JobPhase::Scheduled | JobPhase::Downloading)
+        {
+            return Ok(None);
+        }
+        job.downloaded_bytes = total_downloaded;
+        job.total_bytes = total_downloaded;
         job.phase = JobPhase::Verifying;
         job.progress_sequence += 1;
         write_json(&self.config.root.join("job.json"), &job)?;
-        Ok(job)
+        Ok(Some(job))
+    }
+
+    /// Executes a single download pass for the active job (without internal retries).
+    pub async fn download_once(&self) -> Result<Job> {
+        let job = self.required_job()?;
+        let (_, plan) = self
+            .prepare_download_plan(&job.job_id)?
+            .context("ota_download_phase_invalid")?;
+        for item in &plan.items {
+            if !fs::metadata(&item.dest).is_ok_and(|m| m.is_file() && m.len() == item.expected_size)
+            {
+                download::download_resumable(&item.url, &item.dest, item.expected_size).await?;
+            }
+            download::verify_hash(&item.dest, item.expected_size, Some(&item.expected_sha256))?;
+        }
+        self.commit_downloaded_job(&job.job_id, plan.total_bytes)?
+            .context("ota_job_missing")
     }
 
     /// Downloads the active job's artifact(s) with bounded transient retry (up to 2 retries
@@ -1703,6 +1939,109 @@ impl Updater {
         Ok(job)
     }
 
+    /// Returns cloned inputs needed to evaluate live install safety without holding an outer mutex.
+    pub fn safety_gate_inputs(&self, job_id: &str) -> Result<Option<SafetyGateInputs>> {
+        let Some(job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(
+                job.phase,
+                JobPhase::Verifying | JobPhase::WaitingSafeWindow | JobPhase::Installing
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(SafetyGateInputs {
+            manifest: job.manifest,
+            profile: self.profile(),
+            safety_check: self.safety_check.clone(),
+            min_vbus_v: self.config.min_vbus_v,
+        }))
+    }
+
+    /// Evaluates install safety gate asynchronously using cloned inputs (no lock held).
+    pub async fn evaluate_safety_inputs_unlocked(inputs: SafetyGateInputs) -> SafetyDecision {
+        if !requires_safety_gate(&inputs.manifest) {
+            return SafetyDecision::Safe;
+        }
+        if inputs.profile.task_running {
+            return SafetyDecision::Unsafe("task_running".into());
+        }
+        if let Some(checker) = inputs.safety_check {
+            let query_res = tokio::task::spawn_blocking(move || checker.query_safety())
+                .await
+                .map_err(|e| anyhow::anyhow!("safety_check_join: {e}"))
+                .and_then(|r| r);
+            evaluate_safety_result(
+                query_res,
+                &inputs.profile,
+                &inputs.manifest,
+                inputs.min_vbus_v,
+            )
+        } else if inputs.profile.battery_percent < inputs.manifest.minimum_battery_percent {
+            SafetyDecision::Unsafe(format!(
+                "battery_too_low: {}% < {}%",
+                inputs.profile.battery_percent, inputs.manifest.minimum_battery_percent
+            ))
+        } else {
+            SafetyDecision::Safe
+        }
+    }
+
+    /// Parks `job_id` in `JobPhase::WaitingSafeWindow` when unsafe.
+    pub fn park_waiting_safe_window_by_id(
+        &self,
+        job_id: &str,
+        reason: &str,
+    ) -> Result<Option<Job>> {
+        let Some(job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(
+                job.phase,
+                JobPhase::Verifying | JobPhase::WaitingSafeWindow | JobPhase::Installing
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.park_waiting_safe_window(job, reason.to_owned())?))
+    }
+
+    /// Returns cloned inputs needed to snapshot `brainstem` `boot_id` outside an outer mutex.
+    pub fn snapshot_boot_id_inputs(&self) -> BootIdSnapshotInputs {
+        BootIdSnapshotInputs {
+            safety_check: self.safety_check.clone(),
+            health_check: self.health_check.clone(),
+            boot_id_path: self.config.boot_id_path.clone(),
+        }
+    }
+
+    /// Captures live `brainstem` `boot_id` asynchronously without holding an outer mutex.
+    pub async fn snapshot_brainstem_boot_id_unlocked(
+        inputs: BootIdSnapshotInputs,
+    ) -> Option<String> {
+        if let Some(safety) = inputs.safety_check {
+            if let Ok(Ok(Some(report))) =
+                tokio::task::spawn_blocking(move || safety.query_health_report()).await
+            {
+                let trimmed = report.boot_id.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        } else if let Some(health) = inputs.health_check
+            && let Ok(Ok(report)) = tokio::task::spawn_blocking(move || health.check()).await
+        {
+            let trimmed = report.boot_id.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        read_boot_id(&inputs.boot_id_path)
+    }
+
     pub async fn install_async(&self) -> Result<Job> {
         let job = self.required_job()?;
         ensure!(
@@ -1720,6 +2059,191 @@ impl Updater {
             None
         };
         self.install_inner(true, pre_captured_boot_id)
+    }
+
+    fn build_prepared_release_install(&self, job: &Job) -> Result<Option<PreparedReleaseInstall>> {
+        let manifest = &job.manifest;
+        let component = match manifest.artifact_type {
+            ArtifactType::ComponentRelease => manifest
+                .component
+                .as_deref()
+                .context("component_required")?
+                .to_owned(),
+            ArtifactType::BrainstemRelease if self.is_release_link_mode() => "brainstem".to_owned(),
+            _ => return Ok(None),
+        };
+        validate_release_dir_segment(&manifest.version)?;
+        let layout = self.component_layout(&component, manifest.systemd_unit.as_deref())?;
+        let target_release = layout.releases_dir.join(&manifest.version);
+        Ok(Some(PreparedReleaseInstall {
+            job_id: job.job_id.clone(),
+            artifact: self.staging_artifact_path(&job.job_id),
+            expected_size: manifest.artifact_size_bytes,
+            expected_sha256: manifest.artifact_sha256.clone(),
+            component,
+            version: manifest.version.clone(),
+            release_id: manifest.release_id.clone(),
+            artifact_type: manifest.artifact_type,
+            layout,
+            target_release,
+        }))
+    }
+
+    /// Transitions a release-link job into `JobPhase::Installing` and returns extraction plan so
+    /// hash verification & archive extraction can run outside `Updater` locking.
+    /// Returns `Ok(None)` when the job is not active, not in `Verifying`/`WaitingSafeWindow`, or
+    /// uses non-release-link modes (legacy A/B slot, `PolicyPackage`, `ReleaseBundle`).
+    pub fn begin_release_install(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<(Job, PreparedReleaseInstall)>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::Verifying | JobPhase::WaitingSafeWindow)
+        {
+            return Ok(None);
+        }
+        let prepared = match self.build_prepared_release_install(&job) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(self.fail_job_pre_switch(job, err)),
+        };
+        job.error = None;
+        job.phase = JobPhase::Installing;
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some((job, prepared)))
+    }
+
+    /// Verifies artifact SHA-256 and extracts a release-link tarball without touching `Updater`
+    /// state (safe to run inside `spawn_blocking` with no mutex held).
+    pub fn extract_prepared_release(prepared: &PreparedReleaseInstall) -> Result<()> {
+        download::verify_hash(
+            &prepared.artifact,
+            prepared.expected_size,
+            Some(&prepared.expected_sha256),
+        )?;
+        fs::create_dir_all(&prepared.layout.releases_dir)?;
+        match prepared.artifact_type {
+            ArtifactType::ComponentRelease => {
+                archive::extract_component_tar_gz(
+                    &prepared.artifact,
+                    &prepared.target_release,
+                    &prepared.component,
+                )?;
+            }
+            ArtifactType::BrainstemRelease => {
+                archive::extract_release_tar_gz(&prepared.artifact, &prepared.target_release)?;
+            }
+            _ => anyhow::bail!("unexpected_artifact_type_for_release_extract"),
+        }
+        if prepared.component == "ota"
+            && let Err(err) = prepare_ota_release_dir(&prepared.target_release)
+        {
+            let _ = fs::remove_dir_all(&prepared.target_release);
+            return Err(err);
+        }
+        if prepared.component == "brainstem" {
+            ensure_brainstem_release_manifest(
+                &prepared.target_release,
+                &prepared.version,
+                &prepared.release_id,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Atomically flips `last-known-good` and `current` symlinks, records `pending-self-upgrade`
+    /// when updating `ota`, and advances `job_id` to `JobPhase::Rebooting` before restarting.
+    pub fn commit_extracted_release_switch(
+        &self,
+        prepared: &PreparedReleaseInstall,
+        pre_captured_boot_id: Option<Option<String>>,
+    ) -> Result<Option<(Job, String)>> {
+        let Some(mut job) = self.job()? else {
+            if read_link_target(&prepared.layout.current_link).as_ref()
+                != Some(&prepared.target_release)
+            {
+                let _ = fs::remove_dir_all(&prepared.target_release);
+            }
+            return Ok(None);
+        };
+        if job.job_id != prepared.job_id || job.phase != JobPhase::Installing {
+            if read_link_target(&prepared.layout.current_link).as_ref()
+                != Some(&prepared.target_release)
+            {
+                let _ = fs::remove_dir_all(&prepared.target_release);
+            }
+            return Ok(None);
+        }
+
+        let prev_target = read_link_target(&prepared.layout.current_link);
+        if let Some(prev) = &prev_target
+            && prev != &prepared.target_release
+        {
+            atomic_swap_link(&prepared.layout.last_good_link, prev)?;
+            job.previous_release_path = Some(prev.to_string_lossy().into_owned());
+        }
+        if prepared.component == "brainstem" {
+            let live_boot_id = match pre_captured_boot_id {
+                Some(captured) => captured,
+                None => self.snapshot_brainstem_boot_id(),
+            };
+            if let Some(live_boot_id) = live_boot_id {
+                job.boot_id_before = Some(live_boot_id);
+            }
+        }
+        atomic_swap_link(&prepared.layout.current_link, &prepared.target_release)?;
+        job.installed_release_path = Some(prepared.target_release.to_string_lossy().into_owned());
+        job.phase = JobPhase::Rebooting;
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+
+        if prepared.component == "ota" {
+            let pending = PendingSelfUpgrade {
+                job_id: job.job_id.clone(),
+                release_id: job.release_id.clone(),
+                version: job.version.clone(),
+                component: "ota".into(),
+                previous_release_path: job.previous_release_path.clone(),
+                installed_release_path: prepared.target_release.to_string_lossy().into_owned(),
+                previous_version: self.component_version("ota"),
+                created_at_ms: now_ms(),
+            };
+            write_json(&self.pending_self_upgrade_path(), &pending)?;
+        }
+
+        Ok(Some((job, prepared.layout.systemd_unit.clone())))
+    }
+
+    /// Reverts the `current` symlink (and removes `pending-self-upgrade.json` for `ota`) after
+    /// `restarter.restart(&unit)` fails, marking the job `Failed`.
+    pub fn rollback_failed_restart(
+        &self,
+        job_id: &str,
+        layout: &ComponentLayout,
+        component: &str,
+        error_msg: &str,
+    ) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id {
+            return Ok(None);
+        }
+        if let Some(prev) = &job.previous_release_path {
+            let _ = atomic_swap_link(&layout.current_link, Path::new(prev));
+        }
+        if component == "ota" {
+            let _ = fs::remove_file(self.pending_self_upgrade_path());
+        }
+        job.phase = JobPhase::Failed;
+        job.error = Some(error_msg.to_owned());
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some(job))
     }
 
     fn install_inner(
@@ -1748,6 +2272,50 @@ impl Updater {
         }
         job.error = None;
 
+        if matches!(
+            manifest.artifact_type,
+            ArtifactType::ComponentRelease | ArtifactType::BrainstemRelease
+        ) && (manifest.artifact_type == ArtifactType::ComponentRelease
+            || self.is_release_link_mode())
+        {
+            let artifact = self.staging_artifact_path(&job.job_id);
+            if let Err(err) = download::verify_hash(
+                &artifact,
+                manifest.artifact_size_bytes,
+                Some(&manifest.artifact_sha256),
+            ) {
+                return Err(self.fail_job_pre_switch(job, err));
+            }
+            let prepared = match self.build_prepared_release_install(&job) {
+                Ok(Some(p)) => p,
+                Ok(None) => anyhow::bail!("ota_release_link_mode_expected"),
+                Err(err) => return Err(self.fail_job_pre_switch(job, err)),
+            };
+            if let Err(err) = fs::create_dir_all(&prepared.layout.releases_dir) {
+                return Err(self.fail_job_pre_switch(job, err.into()));
+            }
+            job.phase = JobPhase::Installing;
+            job.progress_sequence += 1;
+            write_json(&self.config.root.join("job.json"), &job)?;
+
+            if let Err(err) = Self::extract_prepared_release(&prepared) {
+                return Err(self.fail_job_pre_switch(job, err));
+            }
+            let (switched, unit) = self
+                .commit_extracted_release_switch(&prepared, pre_captured_boot_id)?
+                .context("ota_job_missing_during_switch")?;
+            if let Err(error) = self.restarter.restart(&unit) {
+                let _ = self.rollback_failed_restart(
+                    &switched.job_id,
+                    &prepared.layout,
+                    &prepared.component,
+                    &error.to_string(),
+                );
+                return Err(error);
+            }
+            return Ok(switched);
+        }
+
         let artifact = self.staging_artifact_path(&job.job_id);
         if let Err(err) = download::verify_hash(
             &artifact,
@@ -1755,161 +2323,6 @@ impl Updater {
             Some(&manifest.artifact_sha256),
         ) {
             return Err(self.fail_job_pre_switch(job, err));
-        }
-
-        if manifest.artifact_type == ArtifactType::ComponentRelease {
-            let component = match manifest.component.as_deref().context("component_required") {
-                Ok(c) => c,
-                Err(err) => return Err(self.fail_job_pre_switch(job, err)),
-            };
-            if let Err(err) = validate_release_dir_segment(&manifest.version) {
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-            let layout = match self.component_layout(component, manifest.systemd_unit.as_deref()) {
-                Ok(l) => l,
-                Err(err) => return Err(self.fail_job_pre_switch(job, err)),
-            };
-            if let Err(err) = fs::create_dir_all(&layout.releases_dir) {
-                return Err(self.fail_job_pre_switch(job, err.into()));
-            }
-            let target_release = layout.releases_dir.join(&manifest.version);
-            job.phase = JobPhase::Installing;
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-
-            if let Err(err) =
-                archive::extract_component_tar_gz(&artifact, &target_release, component)
-            {
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-            if component == "ota"
-                && let Err(err) = prepare_ota_release_dir(&target_release)
-            {
-                let _ = fs::remove_dir_all(&target_release);
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-            if component == "brainstem"
-                && let Err(err) = ensure_brainstem_release_manifest(
-                    &target_release,
-                    &manifest.version,
-                    &manifest.release_id,
-                )
-            {
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-
-            let prev_target = read_link_target(&layout.current_link);
-            if let Some(prev) = &prev_target
-                && prev != &target_release
-            {
-                atomic_swap_link(&layout.last_good_link, prev)?;
-                job.previous_release_path = Some(prev.to_string_lossy().into_owned());
-            }
-            if component == "brainstem" {
-                let live_boot_id = match pre_captured_boot_id {
-                    Some(captured) => captured,
-                    None => self.snapshot_brainstem_boot_id(),
-                };
-                if let Some(live_boot_id) = live_boot_id {
-                    job.boot_id_before = Some(live_boot_id);
-                }
-            }
-            atomic_swap_link(&layout.current_link, &target_release)?;
-            job.installed_release_path = Some(target_release.to_string_lossy().into_owned());
-            job.phase = JobPhase::Rebooting;
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-
-            if component == "ota" {
-                let pending = PendingSelfUpgrade {
-                    job_id: job.job_id.clone(),
-                    release_id: job.release_id.clone(),
-                    version: job.version.clone(),
-                    component: "ota".into(),
-                    previous_release_path: job.previous_release_path.clone(),
-                    installed_release_path: target_release.to_string_lossy().into_owned(),
-                    previous_version: self.component_version("ota"),
-                    created_at_ms: now_ms(),
-                };
-                write_json(&self.pending_self_upgrade_path(), &pending)?;
-            }
-
-            if let Err(error) = self.restarter.restart(&layout.systemd_unit) {
-                if let Some(prev) = &job.previous_release_path {
-                    let _ = atomic_swap_link(&layout.current_link, Path::new(prev));
-                }
-                if component == "ota" {
-                    let _ = fs::remove_file(self.pending_self_upgrade_path());
-                }
-                job.phase = JobPhase::Failed;
-                job.error = Some(error.to_string());
-                job.progress_sequence += 1;
-                write_json(&self.config.root.join("job.json"), &job)?;
-                return Err(error);
-            }
-            return Ok(job);
-        }
-
-        // BrainstemRelease: release-link mode (legacy `/opt/doso` or `components/brainstem`).
-        if self.is_release_link_mode() {
-            if let Err(err) = validate_release_dir_segment(&manifest.version) {
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-            let layout = match self.component_layout("brainstem", manifest.systemd_unit.as_deref())
-            {
-                Ok(l) => l,
-                Err(err) => return Err(self.fail_job_pre_switch(job, err)),
-            };
-            if let Err(err) = fs::create_dir_all(&layout.releases_dir) {
-                return Err(self.fail_job_pre_switch(job, err.into()));
-            }
-            let target_release = layout.releases_dir.join(&manifest.version);
-            job.phase = JobPhase::Installing;
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-
-            if let Err(err) = archive::extract_release_tar_gz(&artifact, &target_release) {
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-            if let Err(err) = ensure_brainstem_release_manifest(
-                &target_release,
-                &manifest.version,
-                &manifest.release_id,
-            ) {
-                return Err(self.fail_job_pre_switch(job, err));
-            }
-
-            let prev_target = read_link_target(&layout.current_link);
-            if let Some(prev) = &prev_target
-                && prev != &target_release
-            {
-                atomic_swap_link(&layout.last_good_link, prev)?;
-                job.previous_release_path = Some(prev.to_string_lossy().into_owned());
-            }
-            let live_boot_id = match pre_captured_boot_id {
-                Some(captured) => captured,
-                None => self.snapshot_brainstem_boot_id(),
-            };
-            if let Some(live_boot_id) = live_boot_id {
-                job.boot_id_before = Some(live_boot_id);
-            }
-            atomic_swap_link(&layout.current_link, &target_release)?;
-            job.installed_release_path = Some(target_release.to_string_lossy().into_owned());
-            job.phase = JobPhase::Rebooting;
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-
-            if let Err(error) = self.restarter.restart(&layout.systemd_unit) {
-                if let Some(prev) = &job.previous_release_path {
-                    let _ = atomic_swap_link(&layout.current_link, Path::new(prev));
-                }
-                job.phase = JobPhase::Failed;
-                job.error = Some(error.to_string());
-                job.progress_sequence += 1;
-                write_json(&self.config.root.join("job.json"), &job)?;
-                return Err(error);
-            }
-            return Ok(job);
         }
 
         // Legacy A/B slot bundle installation path.
@@ -2500,6 +2913,58 @@ impl Updater {
         }
     }
 
+    /// Transitions `job_id` into `JobPhase::HealthChecking` before lock-free polling starts.
+    pub fn begin_health_check(&self, job_id: &str) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::Rebooting | JobPhase::HealthChecking)
+        {
+            return Ok(None);
+        }
+        job.phase = JobPhase::HealthChecking;
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some(job))
+    }
+
+    /// Evaluates a single polled health report for `job_id`, committing `Succeeded` + `last-known-good`
+    /// only when healthy and leaving non-terminal phase intact otherwise.
+    pub fn try_commit_health_report(
+        &self,
+        job_id: &str,
+        report: HealthReport,
+    ) -> Result<Option<std::result::Result<Job, String>>> {
+        let Some(job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::Rebooting | JobPhase::HealthChecking)
+        {
+            return Ok(None);
+        }
+        match self.finish_health(job, report, true) {
+            Ok(succeeded) => Ok(Some(Ok(succeeded))),
+            Err(error) => Ok(Some(Err(error.to_string()))),
+        }
+    }
+
+    /// Transitions `job_id` into `JobPhase::RollbackPending` after post-upgrade health timeout.
+    pub fn mark_rollback_pending(&self, job_id: &str, reason: &str) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id || job.phase.is_terminal() {
+            return Ok(None);
+        }
+        job.phase = JobPhase::RollbackPending;
+        job.error = Some(reason.to_owned());
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some(job))
+    }
+
     /// Polls `checker` until `rollback_policy.health_timeout_ms` expires, then either commits
     /// `Succeeded` or automatically performs rollback to `last-known-good`.
     pub async fn wait_and_verify_health<C: HealthCheck + ?Sized + 'static>(
@@ -2507,14 +2972,10 @@ impl Updater {
         checker: Arc<C>,
         poll_interval: Duration,
     ) -> Result<Job> {
-        let mut job = self.required_job()?;
-        ensure!(
-            matches!(job.phase, JobPhase::Rebooting | JobPhase::HealthChecking),
-            "ota_health_phase_invalid"
-        );
-        job.phase = JobPhase::HealthChecking;
-        job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        let current = self.required_job()?;
+        let job = self
+            .begin_health_check(&current.job_id)?
+            .context("ota_health_phase_invalid")?;
 
         let timeout = Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms);
         let deadline = Instant::now() + timeout;
@@ -2538,35 +2999,83 @@ impl Updater {
             tokio::time::sleep(poll_interval).await;
         };
 
-        job.phase = JobPhase::RollbackPending;
-        job.error = Some(last_error);
-        job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.mark_rollback_pending(&job.job_id, &last_error)?
+            .context("ota_job_missing")?;
         self.rollback_with_poll(checker, poll_interval).await
     }
 
-    pub fn rollback<C: HealthCheck + ?Sized>(&self, checker: &C) -> Result<Job> {
-        let mut job = self.required_job()?;
-        ensure!(
-            matches!(job.phase, JobPhase::RollbackPending | JobPhase::RollingBack),
-            "ota_rollback_phase_invalid"
-        );
+    /// Transitions `job_id` to `RollingBack` and restores `last-known-good` target.
+    /// Returns `Ok(Some((job, Some(unit))))` when ready for service restart outside lock,
+    /// or `Ok(Some((recovery_job, None)))` if target restoration failed.
+    pub fn begin_rollback_restore(&self, job_id: &str) -> Result<Option<(Job, Option<String>)>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::RollbackPending | JobPhase::RollingBack)
+        {
+            return Ok(None);
+        }
         job.phase = JobPhase::RollingBack;
+        job.progress_sequence += 1;
         write_json(&self.config.root.join("job.json"), &job)?;
         if let Err(error) = self.restore_previous_target(&job) {
             job.phase = JobPhase::RecoveryRequired;
             job.error = Some(error.to_string());
             job.progress_sequence += 1;
             write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+            return Ok(Some((job, None)));
         }
         let unit = self.target_unit_for_job(&job)?;
-        if let Err(error) = self.restarter.restart(&unit) {
-            job.phase = JobPhase::RecoveryRequired;
-            job.error = Some(error.to_string());
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some((job, Some(unit))))
+    }
+
+    pub fn mark_recovery_required(&self, job_id: &str, reason: &str) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id {
+            return Ok(None);
+        }
+        job.phase = JobPhase::RecoveryRequired;
+        job.error = Some(reason.to_owned());
+        job.progress_sequence += 1;
+        write_json(&self.config.root.join("job.json"), &job)?;
+        Ok(Some(job))
+    }
+
+    pub fn is_rollback_health_ready(&self, job: &Job, health: &HealthReport) -> bool {
+        self.rollback_health_ok(job, health)
+    }
+
+    pub fn finish_rollback_health(
+        &self,
+        job_id: &str,
+        result: Result<HealthReport>,
+    ) -> Result<Option<Job>> {
+        let Some(job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::RollbackPending | JobPhase::RollingBack)
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.evaluate_rollback_health(job, result)?))
+    }
+
+    pub fn rollback<C: HealthCheck + ?Sized>(&self, checker: &C) -> Result<Job> {
+        let current = self.required_job()?;
+        let (job, unit_opt) = self
+            .begin_rollback_restore(&current.job_id)?
+            .context("ota_rollback_phase_invalid")?;
+        let Some(unit) = unit_opt else {
             return Ok(job);
+        };
+        if let Err(error) = self.restarter.restart(&unit) {
+            return Ok(self
+                .mark_recovery_required(&job.job_id, &error.to_string())?
+                .unwrap_or(job));
         }
         self.evaluate_rollback_health(job, checker.check())
     }
@@ -2576,28 +3085,17 @@ impl Updater {
         checker: Arc<C>,
         poll_interval: Duration,
     ) -> Result<Job> {
-        let mut job = self.required_job()?;
-        ensure!(
-            matches!(job.phase, JobPhase::RollbackPending | JobPhase::RollingBack),
-            "ota_rollback_phase_invalid"
-        );
-        job.phase = JobPhase::RollingBack;
-        job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
-        if let Err(error) = self.restore_previous_target(&job) {
-            job.phase = JobPhase::RecoveryRequired;
-            job.error = Some(error.to_string());
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+        let current = self.required_job()?;
+        let (job, unit_opt) = self
+            .begin_rollback_restore(&current.job_id)?
+            .context("ota_rollback_phase_invalid")?;
+        let Some(unit) = unit_opt else {
             return Ok(job);
-        }
-        let unit = self.target_unit_for_job(&job)?;
+        };
         if let Err(error) = self.restarter.restart(&unit) {
-            job.phase = JobPhase::RecoveryRequired;
-            job.error = Some(error.to_string());
-            job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
-            return Ok(job);
+            return Ok(self
+                .mark_recovery_required(&job.job_id, &error.to_string())?
+                .unwrap_or(job));
         }
         let timeout = Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms)
             .max(Duration::from_millis(1000));
@@ -2619,6 +3117,90 @@ impl Updater {
             tokio::time::sleep(poll_interval).await;
         };
         self.evaluate_rollback_health(job, last_check)
+    }
+
+    /// Reconciles an interrupted `JobPhase::Installing` job on startup/poll before resuming
+    /// health checking or rollback.
+    pub fn recover_interrupted_installing(&self, job_id: &str) -> Result<Option<Job>> {
+        let Some(mut job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id || job.phase != JobPhase::Installing {
+            return Ok(None);
+        }
+        match job.manifest.artifact_type {
+            ArtifactType::PolicyPackage => {
+                let artifact = self.staging_artifact_path(&job.job_id);
+                if artifact.is_file() {
+                    Ok(Some(job))
+                } else {
+                    job.phase = JobPhase::Failed;
+                    job.error = Some("interrupted_policy_install_missing_artifact".into());
+                    job.progress_sequence += 1;
+                    write_json(&self.config.root.join("job.json"), &job)?;
+                    Ok(Some(job))
+                }
+            }
+            ArtifactType::ReleaseBundle => {
+                job.phase = JobPhase::Failed;
+                job.error = Some("interrupted_during_bundle_install".into());
+                job.progress_sequence += 1;
+                write_json(&self.config.root.join("job.json"), &job)?;
+                Ok(Some(job))
+            }
+            ArtifactType::BrainstemRelease | ArtifactType::ComponentRelease => {
+                let comp = job.manifest.effective_component().unwrap_or("brainstem");
+                let layout = self
+                    .component_layout(comp, job.manifest.systemd_unit.as_deref())
+                    .ok();
+                let already_switched = layout
+                    .as_ref()
+                    .and_then(|l| read_link_target(&l.current_link))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    == job.installed_release_path
+                    && job.installed_release_path.is_some();
+                if already_switched {
+                    job.phase = JobPhase::HealthChecking;
+                } else {
+                    job.phase = JobPhase::RollbackPending;
+                    job.error = Some("interrupted_during_install".into());
+                }
+                job.progress_sequence += 1;
+                write_json(&self.config.root.join("job.json"), &job)?;
+                Ok(Some(job))
+            }
+        }
+    }
+
+    /// Commits a non-brainstem component release that declares no `health_url` after service
+    /// restart completes.
+    pub fn complete_component_without_health_url(&self, job_id: &str) -> Result<Option<Job>> {
+        let Some(job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::Rebooting | JobPhase::HealthChecking)
+        {
+            return Ok(None);
+        }
+        let synthetic = synthetic_component_health(job.version.clone(), job.release_id.clone());
+        Ok(Some(self.finish_health(job, synthetic, true)?))
+    }
+
+    /// Commits rollback of a non-brainstem component without `health_url` after `restore` and
+    /// `restart` complete.
+    pub fn complete_rollback_without_health_url(&self, job_id: &str) -> Result<Option<Job>> {
+        let Some(job) = self.job()? else {
+            return Ok(None);
+        };
+        if job.job_id != job_id
+            || !matches!(job.phase, JobPhase::RollbackPending | JobPhase::RollingBack)
+        {
+            return Ok(None);
+        }
+        let synthetic =
+            synthetic_component_health(job.last_known_good_version.clone(), String::new());
+        Ok(Some(self.evaluate_rollback_health(job, Ok(synthetic))?))
     }
 
     /// Runs an active or interrupted persisted job all the way to a terminal phase
@@ -2709,50 +3291,19 @@ impl Updater {
         }
 
         if matches!(job.phase, JobPhase::Installing) {
-            match job.manifest.artifact_type {
-                ArtifactType::PolicyPackage => {
-                    let artifact = self.staging_artifact_path(&job.job_id);
-                    if artifact.is_file() {
-                        job = self.install_policy().await?;
-                    } else {
-                        job.phase = JobPhase::Failed;
-                        job.error = Some("interrupted_policy_install_missing_artifact".into());
-                        job.progress_sequence += 1;
-                        write_json(&self.config.root.join("job.json"), &job)?;
-                    }
-                    on_progress(&job);
-                    return Ok(Some(job));
-                }
-                ArtifactType::ReleaseBundle => {
-                    job.phase = JobPhase::Failed;
-                    job.error = Some("interrupted_during_bundle_install".into());
-                    job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
-                    on_progress(&job);
-                    return Ok(Some(job));
-                }
-                ArtifactType::BrainstemRelease | ArtifactType::ComponentRelease => {
-                    let comp = job.manifest.effective_component().unwrap_or("brainstem");
-                    let layout = self
-                        .component_layout(comp, job.manifest.systemd_unit.as_deref())
-                        .ok();
-                    let already_switched = layout
-                        .as_ref()
-                        .and_then(|l| read_link_target(&l.current_link))
-                        .map(|p| p.to_string_lossy().into_owned())
-                        == job.installed_release_path
-                        && job.installed_release_path.is_some();
-                    if already_switched {
-                        job.phase = JobPhase::HealthChecking;
-                        job.progress_sequence += 1;
-                        write_json(&self.config.root.join("job.json"), &job)?;
-                    } else {
-                        job.phase = JobPhase::RollbackPending;
-                        job.error = Some("interrupted_during_install".into());
-                        job.progress_sequence += 1;
-                        write_json(&self.config.root.join("job.json"), &job)?;
-                    }
-                }
+            job = self
+                .recover_interrupted_installing(&job.job_id)?
+                .context("ota_job_missing")?;
+            if job.phase == JobPhase::Installing
+                && job.manifest.artifact_type == ArtifactType::PolicyPackage
+            {
+                job = self.install_policy().await?;
+                on_progress(&job);
+                return Ok(Some(job));
+            }
+            if job.phase.is_terminal() {
+                on_progress(&job);
+                return Ok(Some(job));
             }
         }
 
@@ -2771,22 +3322,9 @@ impl Updater {
                         return Ok(Some(job));
                     } else {
                         // Non-brainstem component with no HTTP health URL: commit after systemd restart.
-                        let synthetic = HealthReport {
-                            boot_id: String::new(),
-                            version: job.version.clone(),
-                            release_id: job.release_id.clone(),
-                            brainstem_ready: true,
-                            strategy_ready: true,
-                            can_read_only: true,
-                            ok: true,
-                            motor_output_enabled: Some(false),
-                            cms_state: None,
-                            online_mask: None,
-                            imu_fresh: None,
-                            vbus_min_v: None,
-                            battery_percent: None,
-                        };
-                        job = self.finish_health(job, synthetic, true)?;
+                        job = self
+                            .complete_component_without_health_url(&job.job_id)?
+                            .context("ota_job_missing")?;
                         on_progress(&job);
                         return Ok(Some(job));
                     }
@@ -3192,27 +3730,34 @@ impl Updater {
     }
 }
 
+fn synthetic_component_health(version: String, release_id: String) -> HealthReport {
+    HealthReport {
+        boot_id: String::new(),
+        version,
+        release_id,
+        brainstem_ready: true,
+        strategy_ready: true,
+        can_read_only: true,
+        ok: true,
+        motor_output_enabled: Some(false),
+        cms_state: None,
+        online_mask: None,
+        imu_fresh: None,
+        vbus_min_v: None,
+        battery_percent: None,
+    }
+}
+
 struct SyntheticRollbackHealth {
     version: String,
 }
 
 impl HealthCheck for SyntheticRollbackHealth {
     fn check(&self) -> Result<HealthReport> {
-        Ok(HealthReport {
-            boot_id: String::new(),
-            version: self.version.clone(),
-            release_id: String::new(),
-            brainstem_ready: true,
-            strategy_ready: true,
-            can_read_only: true,
-            ok: true,
-            motor_output_enabled: Some(false),
-            cms_state: None,
-            online_mask: None,
-            imu_fresh: None,
-            vbus_min_v: None,
-            battery_percent: None,
-        })
+        Ok(synthetic_component_health(
+            self.version.clone(),
+            String::new(),
+        ))
     }
 }
 
@@ -5057,6 +5602,27 @@ mod tests {
             .restart_allowed_service("doso-brainstem.service")
             .unwrap();
         assert_eq!(restarter.restarted_units().len(), 2);
+
+        // 6) LingTu motion units obey the same safety lock; gateway unit can restart anytime.
+        dyn_health.set(Ok(make_health_report(
+            "b2", "1.1.0", true, true, "standing",
+        )));
+        assert!(
+            updater
+                .restart_allowed_service("lt-stack.target")
+                .unwrap_err()
+                .to_string()
+                .contains("motor_output_enabled")
+        );
+        updater.restart_allowed_service("lt-host.service").unwrap();
+        dyn_health.set(Ok(make_health_report(
+            "b2", "1.1.0", true, false, "grounded",
+        )));
+        updater.restart_allowed_service("lt-stack.target").unwrap();
+        assert_eq!(
+            restarter.restarted_units()[2..],
+            ["lt-host.service", "lt-stack.target"]
+        );
     }
 
     #[test]
@@ -5552,6 +6118,219 @@ mod tests {
                 custom_ota_unit.to_owned(),
                 "doso-brainstem.service".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn systemd_restarter_uses_no_block_only_for_ota_and_brainstem() {
+        let def = SystemdRestarter::default();
+        assert_eq!(
+            def.restart_args("doso-ota.service"),
+            vec!["restart", "--no-block", "--", "doso-ota.service"]
+        );
+        assert_eq!(
+            def.restart_args("doso-brainstem.service"),
+            vec!["restart", "--no-block", "--", "doso-brainstem.service"]
+        );
+        assert_eq!(
+            def.restart_args("lt-stack.target"),
+            vec!["restart", "--", "lt-stack.target"]
+        );
+        assert_eq!(
+            def.restart_args("doso-voice.service"),
+            vec!["restart", "--", "doso-voice.service"]
+        );
+
+        let custom = SystemdRestarter::with_units("ota-custom.service", "bs-custom.service");
+        assert_eq!(
+            custom.restart_args("ota-custom.service"),
+            vec!["restart", "--no-block", "--", "ota-custom.service"]
+        );
+        assert_eq!(
+            custom.restart_args("bs-custom.service"),
+            vec!["restart", "--no-block", "--", "bs-custom.service"]
+        );
+        assert_eq!(
+            custom.restart_args("doso-brainstem.service"),
+            vec!["restart", "--", "doso-brainstem.service"]
+        );
+    }
+
+    #[test]
+    fn component_layout_defaults_lingtu_to_lt_stack_target_and_reconciles_idle_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[37; 32]);
+        let key_path = dir.path().join("key.pem");
+        fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let components_root = dir.path().join("opt/doso/components");
+        for (comp, ver) in [("ota", "0.1.4"), ("voice", "0.7.2"), ("lingtu", "0.0.1")] {
+            let rel_dir = components_root.join(comp).join("releases").join(ver);
+            fs::create_dir_all(&rel_dir).unwrap();
+            fs::write(
+                rel_dir.join("release.json"),
+                serde_json::json!({ "version": ver }).to_string(),
+            )
+            .unwrap();
+            atomic_swap_link(&components_root.join(comp).join("current"), &rel_dir).unwrap();
+        }
+        // Seed stale root `components/ota/current-version` like Dog 3 before reconciliation.
+        atomic_write(
+            &dir.path().join("state/components/ota/current-version"),
+            b"0.1.2\n",
+        )
+        .unwrap();
+
+        let cfg = UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "d-rec-comp".into(),
+            model: "m1".into(),
+            hardware_revision: "h1".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "0.0.8".into(),
+            current_version: "0.0.8".into(),
+            battery_percent: 90,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path.clone(),
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root.clone()),
+            keep_history: 2,
+            require_can_read_only: false,
+            min_vbus_v: DEFAULT_MIN_VBUS_V,
+            ota_unit: DEFAULT_OTA_UNIT.into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+
+        let updater =
+            Updater::with_restarter(cfg.clone(), Arc::new(RecordingRestarter::new())).unwrap();
+        assert_eq!(updater.component_version("ota").as_deref(), Some("0.1.4"));
+        assert_eq!(updater.effective_agent_version(), "0.1.4");
+        assert_eq!(updater.component_version("voice").as_deref(), Some("0.7.2"));
+        assert_eq!(
+            updater.component_version("lingtu").as_deref(),
+            Some("0.0.1")
+        );
+        assert_eq!(
+            updater
+                .component_layout("lingtu", None)
+                .unwrap()
+                .systemd_unit,
+            "lt-stack.target"
+        );
+        assert_eq!(
+            updater
+                .component_layout("lingtu", Some("lt-host.service"))
+                .unwrap()
+                .systemd_unit,
+            "lt-host.service"
+        );
+
+        // When `pending-self-upgrade.json` exists, startup reconciliation MUST skip `ota`.
+        let candidate_ota = components_root.join("ota/releases/0.1.5");
+        fs::create_dir_all(&candidate_ota).unwrap();
+        atomic_swap_link(&components_root.join("ota/current"), &candidate_ota).unwrap();
+        write_json(
+            &cfg.root.join("pending-self-upgrade.json"),
+            &PendingSelfUpgrade {
+                job_id: "j-pending".into(),
+                release_id: "ota-0.1.5".into(),
+                version: "0.1.5".into(),
+                component: "ota".into(),
+                previous_release_path: Some(
+                    components_root
+                        .join("ota/releases/0.1.4")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                installed_release_path: candidate_ota.to_string_lossy().into_owned(),
+                previous_version: Some("0.1.4".into()),
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let booted_pending =
+            Updater::with_restarter(cfg, Arc::new(RecordingRestarter::new())).unwrap();
+        assert_eq!(
+            booted_pending.component_version("ota").as_deref(),
+            Some("0.1.4")
+        );
+    }
+
+    #[test]
+    fn rollback_to_last_known_good_supports_lingtu_and_voice_with_motion_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[38; 32]);
+        let (mut cfg, _releases_dir, _cur, _last_good) =
+            setup_link_updater(dir.path(), &key, "1.0.0", "1.0.0", Some("1.0.0"));
+        let components_root = dir.path().join("components");
+        cfg.releases_dir = None;
+        cfg.current_link = None;
+        cfg.last_good_link = None;
+        cfg.components_root = Some(components_root.clone());
+
+        for (comp, prev_ver, cur_ver) in [("lingtu", "0.0.1", "0.0.2"), ("voice", "0.6.0", "0.7.0")]
+        {
+            let p1 = components_root.join(comp).join("releases").join(prev_ver);
+            let p2 = components_root.join(comp).join("releases").join(cur_ver);
+            fs::create_dir_all(&p1).unwrap();
+            fs::create_dir_all(&p2).unwrap();
+            atomic_swap_link(&components_root.join(comp).join("last-known-good"), &p1).unwrap();
+            atomic_swap_link(&components_root.join(comp).join("current"), &p2).unwrap();
+        }
+
+        let restarter = Arc::new(RecordingRestarter::new());
+        let dyn_health = Arc::new(DynamicHealth::ok(make_health_report(
+            "b1", "1.0.0", true, true, "walking",
+        )));
+        let updater = Updater::with_restarter(cfg, restarter.clone())
+            .unwrap()
+            .with_safety_check(dyn_health.clone());
+
+        // `lingtu` rollback is motion-guarded: blocked while motors are enabled.
+        assert!(
+            updater
+                .rollback_to_last_known_good("lingtu")
+                .unwrap_err()
+                .to_string()
+                .contains("motor_output_enabled")
+        );
+
+        // `voice` does not control actuators and can roll back cleanly even without grounded safety.
+        let restored_voice = updater.rollback_to_last_known_good("voice").unwrap();
+        assert_eq!(restored_voice, "0.6.0");
+        assert_eq!(updater.component_version("voice").as_deref(), Some("0.6.0"));
+
+        // Once grounded + motors off, `lingtu` rolls back and restarts `lt-stack.target`.
+        dyn_health.set(Ok(make_health_report(
+            "b1", "1.0.0", true, false, "grounded",
+        )));
+        let restored_lt = updater.rollback_to_last_known_good("lingtu").unwrap();
+        assert_eq!(restored_lt, "0.0.1");
+        assert_eq!(
+            updater.component_version("lingtu").as_deref(),
+            Some("0.0.1")
+        );
+        assert_eq!(
+            read_link_target(&components_root.join("lingtu/current")).unwrap(),
+            components_root.join("lingtu/releases/0.0.1")
+        );
+        assert_eq!(
+            restarter.restarted_units(),
+            vec!["doso-voice.service", "lt-stack.target"]
         );
     }
 }

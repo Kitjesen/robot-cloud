@@ -1,4 +1,7 @@
-use crate::{HealthCheck, HealthReport, Job, JobOrigin, JobPhase, ManifestEnvelope, Updater};
+use crate::{
+    ArtifactType, ComponentHttpHealthCheck, HealthCheck, HealthReport, Job, JobOrigin, JobPhase,
+    ManifestEnvelope, SafetyDecision, Updater,
+};
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -330,10 +333,11 @@ pub async fn collect_device_status_report(
         Ok(mut status) => {
             let guard = updater.lock().await;
             let _ = guard.reconcile_brainstem_version_if_idle(status.firmware_version.as_deref());
+            let _ = guard.reconcile_component_versions_if_idle();
             if status.firmware_version.is_none() {
                 status.firmware_version = Some(guard.profile().current_version);
             }
-            status.agent_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+            status.agent_version = Some(guard.effective_agent_version());
             status.agent_git_sha = agent_git_sha();
             status.local_job = guard
                 .job()
@@ -346,6 +350,7 @@ pub async fn collect_device_status_report(
         Err(_) => {
             let guard = updater.lock().await;
             let _ = guard.reconcile_brainstem_version_if_idle(None);
+            let _ = guard.reconcile_component_versions_if_idle();
             let profile = guard.profile();
             DeviceStatusReport {
                 boot_id: None,
@@ -358,7 +363,7 @@ pub async fn collect_device_status_report(
                 slots: BTreeMap::new(),
                 policies: Vec::new(),
                 rt_loop: None,
-                agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                agent_version: Some(guard.effective_agent_version()),
                 agent_git_sha: agent_git_sha(),
                 safety: None,
                 local_job: guard
@@ -606,13 +611,7 @@ impl CloudClient {
 }
 
 fn collect_unit_journal_tail(unit: &str, lines: u16) -> Result<String> {
-    if !matches!(
-        unit,
-        "doso-brainstem.service"
-            | "doso-ota.service"
-            | "doso-cloud-link.service"
-            | "doso-ops-tunnel.service"
-    ) {
+    if !crate::store::ALLOWED_REMOTE_UNITS.contains(&unit) {
         bail!("remote_unit_not_allowed");
     }
     let n = lines.clamp(10, 300).to_string();
@@ -782,12 +781,26 @@ async fn sync_pre_switch_cloud_job(
     }
 }
 
+async fn report_live_job(
+    updater: &Arc<Mutex<Updater>>,
+    cloud: Option<&CloudClient>,
+    device_id: &str,
+    job: &Job,
+) -> Option<Job> {
+    let cloud = cloud?;
+    let ver = {
+        let guard = updater.lock().await;
+        report_version_for_job(&guard, job)
+    };
+    let report = job_to_report(job, &ver);
+    report_job_and_reconcile(updater, cloud, device_id, &job.job_id, &report).await
+}
+
 async fn download_cloud_job_with_retry_and_refresh(
     updater: &Arc<Mutex<Updater>>,
     cloud: &CloudClient,
     device_id: &str,
     job_id: &str,
-    progress_log: &mut Vec<(String, CloudJobReport)>,
 ) -> Result<CloudDownloadOutcome> {
     const MAX_RETRIES: usize = 2;
     let mut retries_done: usize = 0;
@@ -795,7 +808,7 @@ async fn download_cloud_job_with_retry_and_refresh(
     let mut reported_downloading = false;
 
     loop {
-        let download_res = {
+        let plan_res = {
             let guard = updater.lock().await;
             let Some(current) = guard.job()? else {
                 return Ok(CloudDownloadOutcome::Ready);
@@ -805,27 +818,125 @@ async fn download_cloud_job_with_retry_and_refresh(
             {
                 return Ok(CloudDownloadOutcome::Ready);
             }
-            if !reported_downloading {
-                let mut dl_snapshot = current.clone();
-                dl_snapshot.phase = JobPhase::Downloading;
-                let ver = report_version_for_job(&guard, &dl_snapshot);
-                progress_log.push((
-                    dl_snapshot.job_id.clone(),
-                    job_to_report(&dl_snapshot, &ver),
-                ));
-                reported_downloading = true;
-            }
-            guard.download_once().await
+            guard.prepare_download_plan(job_id)
         };
 
-        match download_res {
-            Ok(verifying_job) => {
-                let guard = updater.lock().await;
-                let ver = report_version_for_job(&guard, &verifying_job);
-                progress_log.push((
-                    verifying_job.job_id.clone(),
-                    job_to_report(&verifying_job, &ver),
-                ));
+        let download_step_res: Result<std::result::Result<u64, Job>> = match plan_res {
+            Ok(None) => return Ok(CloudDownloadOutcome::Ready),
+            Ok(Some((dl_job, plan))) => {
+                if !reported_downloading {
+                    if let Some(cancelled) =
+                        report_live_job(updater, Some(cloud), device_id, &dl_job).await
+                    {
+                        return Ok(CloudDownloadOutcome::Cancelled(Box::new(cancelled)));
+                    }
+                    reported_downloading = true;
+                }
+
+                let (progress_tx, mut progress_rx) = watch::channel::<u64>(dl_job.downloaded_bytes);
+                let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<Job>();
+                let updater_bg = updater.clone();
+                let cloud_bg = cloud.clone();
+                let dev_id_bg = device_id.to_owned();
+                let job_id_bg = job_id.to_owned();
+                let reporter_handle: tokio::task::JoinHandle<Option<Job>> =
+                    tokio::spawn(async move {
+                        let mut cancel_tx = Some(cancel_tx);
+                        let mut cancelled_job = None;
+                        while progress_rx.changed().await.is_ok() {
+                            let bytes = *progress_rx.borrow_and_update();
+                            let updated_job = {
+                                let guard = updater_bg.lock().await;
+                                guard
+                                    .update_download_progress(&job_id_bg, bytes)
+                                    .ok()
+                                    .flatten()
+                            };
+                            if let Some(j) = updated_job
+                                && let Some(cancelled) =
+                                    report_live_job(&updater_bg, Some(&cloud_bg), &dev_id_bg, &j)
+                                        .await
+                            {
+                                cancelled_job = Some(cancelled.clone());
+                                if let Some(tx) = cancel_tx.take() {
+                                    let _ = tx.send(cancelled);
+                                }
+                                break;
+                            }
+                        }
+                        cancelled_job
+                    });
+
+                let download_future = async {
+                    let mut completed_prefix = 0u64;
+                    for item in &plan.items {
+                        if !std::fs::metadata(&item.dest)
+                            .is_ok_and(|m| m.is_file() && m.len() == item.expected_size)
+                        {
+                            crate::download::download_resumable_with_progress(
+                                &item.url,
+                                &item.dest,
+                                item.expected_size,
+                                |item_bytes| {
+                                    let _ = progress_tx
+                                        .send(completed_prefix.saturating_add(item_bytes));
+                                },
+                            )
+                            .await?;
+                        }
+                        let dest = item.dest.clone();
+                        let expected_size = item.expected_size;
+                        let expected_sha = item.expected_sha256.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::download::verify_hash(&dest, expected_size, Some(&expected_sha))
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("verify_hash_join: {e}"))??;
+                        completed_prefix = completed_prefix.saturating_add(item.expected_size);
+                        let _ = progress_tx.send(completed_prefix);
+                    }
+                    Ok::<u64, anyhow::Error>(plan.total_bytes)
+                };
+
+                let select_res = tokio::select! {
+                    res = download_future => match res {
+                        Ok(total) => Ok(Ok(total)),
+                        Err(err) => Err(err),
+                    },
+                    Ok(cancelled) = &mut cancel_rx => Ok(Err(cancelled)),
+                };
+                drop(progress_tx);
+                let late_cancel = reporter_handle.await.ok().flatten();
+                match select_res {
+                    Ok(Err(cancelled)) => Ok(Err(cancelled)),
+                    Ok(Ok(total)) => match late_cancel {
+                        Some(cancelled) => Ok(Err(cancelled)),
+                        None => Ok(Ok(total)),
+                    },
+                    Err(err) => match late_cancel {
+                        Some(cancelled) => Ok(Err(cancelled)),
+                        None => Err(err),
+                    },
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        match download_step_res {
+            Ok(Err(cancelled)) => {
+                return Ok(CloudDownloadOutcome::Cancelled(Box::new(cancelled)));
+            }
+            Ok(Ok(total_downloaded)) => {
+                let verifying_opt = {
+                    let guard = updater.lock().await;
+                    guard.commit_downloaded_job(job_id, total_downloaded)?
+                };
+                if let Some(verifying_job) = verifying_opt
+                    && let Some(cancelled) =
+                        report_live_job(updater, Some(cloud), device_id, &verifying_job).await
+                {
+                    return Ok(CloudDownloadOutcome::Cancelled(Box::new(cancelled)));
+                }
                 return Ok(CloudDownloadOutcome::Ready);
             }
             Err(err) => {
@@ -873,16 +984,516 @@ async fn download_cloud_job_with_retry_and_refresh(
                     continue;
                 }
 
-                let guard = updater.lock().await;
-                let failed = guard
-                    .mark_job_failed_by_id(job_id, &format!("{err:#}"))?
-                    .context("ota_job_missing")?;
-                let ver = report_version_for_job(&guard, &failed);
-                progress_log.push((failed.job_id.clone(), job_to_report(&failed, &ver)));
+                let failed = {
+                    let guard = updater.lock().await;
+                    guard
+                        .mark_job_failed_by_id(job_id, &format!("{err:#}"))?
+                        .context("ota_job_missing")?
+                };
+                if let Some(cancelled) =
+                    report_live_job(updater, Some(cloud), device_id, &failed).await
+                {
+                    return Ok(CloudDownloadOutcome::Cancelled(Box::new(cancelled)));
+                }
                 return Ok(CloudDownloadOutcome::Failed(Box::new(failed)));
             }
         }
     }
+}
+
+async fn run_unlocked_rollback<C: HealthCheck + ?Sized + 'static>(
+    updater: &Arc<Mutex<Updater>>,
+    checker: Option<Arc<C>>,
+    cloud: Option<&CloudClient>,
+    device_id: &str,
+    job_id: &str,
+    poll_interval: Duration,
+) -> Result<Option<Job>> {
+    let (begin_opt, restarter) = {
+        let guard = updater.lock().await;
+        (
+            guard.begin_rollback_restore(job_id)?,
+            guard.restarter_handle(),
+        )
+    };
+    let Some((rolling_job, unit_opt)) = begin_opt else {
+        return updater.lock().await.job();
+    };
+    let Some(unit) = unit_opt else {
+        let _ = report_live_job(updater, cloud, device_id, &rolling_job).await;
+        return Ok(Some(rolling_job));
+    };
+    let _ = report_live_job(updater, cloud, device_id, &rolling_job).await;
+
+    let unit_bg = unit.clone();
+    let restart_res = tokio::task::spawn_blocking(move || restarter.restart(&unit_bg))
+        .await
+        .map_err(|e| anyhow::anyhow!("rollback_restart_join: {e}"))
+        .and_then(|r| r);
+    if let Err(error) = restart_res {
+        let rec_opt = {
+            let guard = updater.lock().await;
+            guard.mark_recovery_required(job_id, &error.to_string())?
+        };
+        if let Some(ref rec) = rec_opt {
+            let _ = report_live_job(updater, cloud, device_id, rec).await;
+        }
+        return Ok(rec_opt);
+    }
+
+    let Some(checker) = checker else {
+        let done_opt = {
+            let guard = updater.lock().await;
+            guard.complete_rollback_without_health_url(job_id)?
+        };
+        if let Some(ref done) = done_opt {
+            let _ = report_live_job(updater, cloud, device_id, done).await;
+        }
+        return Ok(done_opt);
+    };
+
+    let timeout = Duration::from_millis(rolling_job.manifest.rollback_policy.health_timeout_ms)
+        .max(Duration::from_millis(1000));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let last_check = loop {
+        let checker_clone = checker.clone();
+        let check_res = tokio::task::spawn_blocking(move || checker_clone.check())
+            .await
+            .map_err(|e| anyhow::anyhow!("health_check_join: {e}"))
+            .and_then(|r| r);
+        if let Ok(ref health) = check_res {
+            let ready = {
+                let guard = updater.lock().await;
+                guard.is_rollback_health_ready(&rolling_job, health)
+            };
+            if ready {
+                break check_res;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break check_res;
+        }
+        tokio::time::sleep(poll_interval).await;
+    };
+
+    let done_opt = {
+        let guard = updater.lock().await;
+        guard.finish_rollback_health(job_id, last_check)?
+    };
+    if let Some(ref done) = done_opt {
+        let _ = report_live_job(updater, cloud, device_id, done).await;
+    }
+    Ok(done_opt)
+}
+
+async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + 'static>(
+    updater: &Arc<Mutex<Updater>>,
+    checker: Arc<C>,
+    cloud: Option<&CloudClient>,
+    device_id: &str,
+    job_id: &str,
+    health_timeout_ms: u64,
+    poll_interval: Duration,
+) -> Result<Option<Job>> {
+    let checking_opt = {
+        let guard = updater.lock().await;
+        guard.begin_health_check(job_id)?
+    };
+    let Some(checking_job) = checking_opt else {
+        return updater.lock().await.job();
+    };
+    let _ = report_live_job(updater, cloud, device_id, &checking_job).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(health_timeout_ms);
+    let last_error = loop {
+        let checker_clone = checker.clone();
+        let check_res = tokio::task::spawn_blocking(move || checker_clone.check())
+            .await
+            .map_err(|e| anyhow::anyhow!("health_check_join: {e}"))
+            .and_then(|r| r);
+        let err = match check_res {
+            Ok(report) => {
+                let commit_res = {
+                    let guard = updater.lock().await;
+                    guard.try_commit_health_report(job_id, report)?
+                };
+                match commit_res {
+                    None => return updater.lock().await.job(),
+                    Some(Ok(succeeded)) => {
+                        let _ = report_live_job(updater, cloud, device_id, &succeeded).await;
+                        return Ok(Some(succeeded));
+                    }
+                    Some(Err(err_str)) => err_str,
+                }
+            }
+            Err(error) => error.to_string(),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            break err;
+        }
+        tokio::time::sleep(poll_interval).await;
+    };
+
+    let rb_pending = {
+        let guard = updater.lock().await;
+        guard.mark_rollback_pending(job_id, &last_error)?
+    };
+    if let Some(ref rb) = rb_pending {
+        let _ = report_live_job(updater, cloud, device_id, rb).await;
+    }
+    run_unlocked_rollback(
+        updater,
+        Some(checker),
+        cloud,
+        device_id,
+        job_id,
+        poll_interval,
+    )
+    .await
+}
+
+async fn execute_cloud_job_streaming<C: HealthCheck + ?Sized + 'static>(
+    updater: &Arc<Mutex<Updater>>,
+    checker: Option<Arc<C>>,
+    cloud: Option<&CloudClient>,
+    device_id: &str,
+    health_poll_interval: Duration,
+) -> Result<Option<Job>> {
+    let Some(mut job) = ({
+        let guard = updater.lock().await;
+        guard.job()?
+    }) else {
+        return Ok(None);
+    };
+    if job.phase.is_terminal() {
+        return Ok(Some(job));
+    }
+
+    if matches!(job.phase, JobPhase::Verifying | JobPhase::WaitingSafeWindow) {
+        match job.manifest.artifact_type {
+            ArtifactType::PolicyPackage => {
+                job = updater.lock().await.install_policy().await?;
+                if let Some(cancelled) = report_live_job(updater, cloud, device_id, &job).await {
+                    return Ok(Some(cancelled));
+                }
+                return Ok(Some(job));
+            }
+            ArtifactType::ReleaseBundle => {
+                job = updater
+                    .lock()
+                    .await
+                    .install_bundle(checker, health_poll_interval)
+                    .await?;
+                if let Some(cancelled) = report_live_job(updater, cloud, device_id, &job).await {
+                    return Ok(Some(cancelled));
+                }
+                return Ok(Some(job));
+            }
+            ArtifactType::BrainstemRelease | ArtifactType::ComponentRelease => {
+                let safety_inputs = {
+                    let guard = updater.lock().await;
+                    guard.safety_gate_inputs(&job.job_id)?
+                };
+                if let Some(safety_inputs) = safety_inputs
+                    && let SafetyDecision::Unsafe(reason) =
+                        Updater::evaluate_safety_inputs_unlocked(safety_inputs).await
+                {
+                    let parked = {
+                        let guard = updater.lock().await;
+                        guard.park_waiting_safe_window_by_id(&job.job_id, &reason)?
+                    };
+                    if let Some(p) = parked {
+                        if let Some(cancelled) =
+                            report_live_job(updater, cloud, device_id, &p).await
+                        {
+                            return Ok(Some(cancelled));
+                        }
+                        return Ok(Some(p));
+                    }
+                    return updater.lock().await.job();
+                }
+
+                let begin_res = {
+                    let guard = updater.lock().await;
+                    guard.begin_release_install(&job.job_id)
+                };
+                match begin_res {
+                    Ok(None) => {
+                        // Legacy A/B slot fallback or phase changed externally.
+                        let legacy_res = {
+                            let guard = updater.lock().await;
+                            let still_pre = guard.job()?.is_some_and(|j| {
+                                j.job_id == job.job_id
+                                    && matches!(
+                                        j.phase,
+                                        JobPhase::Verifying | JobPhase::WaitingSafeWindow
+                                    )
+                            });
+                            if still_pre {
+                                Some(guard.install_async().await)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(res) = legacy_res {
+                            match res {
+                                Ok(next) => {
+                                    job = next;
+                                    if let Some(cancelled) =
+                                        report_live_job(updater, cloud, device_id, &job).await
+                                    {
+                                        return Ok(Some(cancelled));
+                                    }
+                                    if job.phase == JobPhase::WaitingSafeWindow {
+                                        return Ok(Some(job));
+                                    }
+                                }
+                                Err(error) => {
+                                    let failed = {
+                                        let guard = updater.lock().await;
+                                        let mut latest = guard.job()?.unwrap_or_else(|| {
+                                            job.phase = JobPhase::Failed;
+                                            job.error = Some(error.to_string());
+                                            job.clone()
+                                        });
+                                        if !latest.phase.is_terminal()
+                                            && !matches!(
+                                                latest.phase,
+                                                JobPhase::Rebooting | JobPhase::WaitingSafeWindow
+                                            )
+                                        {
+                                            latest = guard
+                                                .mark_job_failed_by_id(
+                                                    &latest.job_id,
+                                                    &error.to_string(),
+                                                )?
+                                                .unwrap_or(latest);
+                                        }
+                                        latest
+                                    };
+                                    let _ =
+                                        report_live_job(updater, cloud, device_id, &failed).await;
+                                    return Ok(Some(failed));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some((installing_job, prepared))) => {
+                        let _ = report_live_job(updater, cloud, device_id, &installing_job).await;
+
+                        let prep_bg = prepared.clone();
+                        let extract_res = tokio::task::spawn_blocking(move || {
+                            Updater::extract_prepared_release(&prep_bg)
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("extract_release_join: {e}"))
+                        .and_then(|r| r);
+                        if let Err(err) = extract_res {
+                            let failed_opt = {
+                                let guard = updater.lock().await;
+                                guard.mark_job_failed_by_id(&prepared.job_id, &err.to_string())?
+                            };
+                            if let Some(failed) = failed_opt {
+                                let _ = report_live_job(updater, cloud, device_id, &failed).await;
+                                return Ok(Some(failed));
+                            }
+                            return Ok(None);
+                        }
+
+                        let pre_boot_id = if prepared.component == "brainstem" {
+                            let boot_inputs = { updater.lock().await.snapshot_boot_id_inputs() };
+                            Some(Updater::snapshot_brainstem_boot_id_unlocked(boot_inputs).await)
+                        } else {
+                            None
+                        };
+
+                        let (switched, restarter) = {
+                            let guard = updater.lock().await;
+                            (
+                                guard.commit_extracted_release_switch(&prepared, pre_boot_id)?,
+                                guard.restarter_handle(),
+                            )
+                        };
+                        let Some((rebooting_job, unit)) = switched else {
+                            return updater.lock().await.job();
+                        };
+                        // Report `rebooting` live before restarting (critical for `ota` self-upgrade
+                        // where systemd restart delivers SIGTERM immediately).
+                        let _ = report_live_job(updater, cloud, device_id, &rebooting_job).await;
+
+                        let unit_bg = unit.clone();
+                        let restart_res =
+                            tokio::task::spawn_blocking(move || restarter.restart(&unit_bg))
+                                .await
+                                .map_err(|e| anyhow::anyhow!("restart_join: {e}"))
+                                .and_then(|r| r);
+                        if let Err(error) = restart_res {
+                            let failed_opt = {
+                                let guard = updater.lock().await;
+                                guard.rollback_failed_restart(
+                                    &rebooting_job.job_id,
+                                    &prepared.layout,
+                                    &prepared.component,
+                                    &error.to_string(),
+                                )?
+                            };
+                            if let Some(failed) = failed_opt {
+                                let _ = report_live_job(updater, cloud, device_id, &failed).await;
+                            }
+                            return Err(error);
+                        }
+                        if prepared.component == "ota" {
+                            return Ok(Some(rebooting_job));
+                        }
+                        job = rebooting_job;
+                    }
+                    Err(err) => {
+                        let failed = updater.lock().await.job()?.unwrap_or(job);
+                        if failed.phase == JobPhase::Failed {
+                            let _ = report_live_job(updater, cloud, device_id, &failed).await;
+                            return Ok(Some(failed));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    if job.phase == JobPhase::Installing {
+        let recovered_opt = {
+            let guard = updater.lock().await;
+            guard.recover_interrupted_installing(&job.job_id)?
+        };
+        let Some(recovered) = recovered_opt else {
+            return Ok(None);
+        };
+        job = recovered;
+        if job.phase == JobPhase::Installing
+            && job.manifest.artifact_type == ArtifactType::PolicyPackage
+        {
+            job = updater.lock().await.install_policy().await?;
+            let _ = report_live_job(updater, cloud, device_id, &job).await;
+            return Ok(Some(job));
+        }
+        if job.phase.is_terminal() {
+            let _ = report_live_job(updater, cloud, device_id, &job).await;
+            return Ok(Some(job));
+        }
+    }
+
+    if matches!(job.phase, JobPhase::Rebooting | JobPhase::HealthChecking) {
+        if job.manifest.artifact_type == ArtifactType::ComponentRelease
+            && job.manifest.component.as_deref() != Some("brainstem")
+        {
+            if let Some(ref url) = job.manifest.health_url {
+                let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                return run_unlocked_health_and_rollback(
+                    updater,
+                    comp_checker,
+                    cloud,
+                    device_id,
+                    &job.job_id,
+                    job.manifest.rollback_policy.health_timeout_ms,
+                    health_poll_interval,
+                )
+                .await;
+            }
+            let done_opt = {
+                let guard = updater.lock().await;
+                guard.complete_component_without_health_url(&job.job_id)?
+            };
+            if let Some(ref done) = done_opt {
+                let _ = report_live_job(updater, cloud, device_id, done).await;
+            }
+            return Ok(done_opt);
+        }
+        let Some(checker) = checker else {
+            anyhow::bail!("health_check_not_configured");
+        };
+        return run_unlocked_health_and_rollback(
+            updater,
+            checker,
+            cloud,
+            device_id,
+            &job.job_id,
+            job.manifest.rollback_policy.health_timeout_ms,
+            health_poll_interval,
+        )
+        .await;
+    }
+
+    if matches!(job.phase, JobPhase::RollbackPending | JobPhase::RollingBack) {
+        if job.manifest.artifact_type == ArtifactType::ComponentRelease
+            && job.manifest.component.as_deref() != Some("brainstem")
+        {
+            let comp_checker = job
+                .manifest
+                .health_url
+                .as_ref()
+                .map(|url| Arc::new(ComponentHttpHealthCheck::new(url.clone())));
+            return run_unlocked_rollback(
+                updater,
+                comp_checker,
+                cloud,
+                device_id,
+                &job.job_id,
+                health_poll_interval,
+            )
+            .await;
+        }
+        let Some(checker) = checker else {
+            anyhow::bail!("health_check_not_configured");
+        };
+        return run_unlocked_rollback(
+            updater,
+            Some(checker),
+            cloud,
+            device_id,
+            &job.job_id,
+            health_poll_interval,
+        )
+        .await;
+    }
+
+    Ok(Some(job))
+}
+
+async fn resume_or_execute_cloud_job<C: HealthCheck + ?Sized + 'static>(
+    updater: &Arc<Mutex<Updater>>,
+    checker: Option<Arc<C>>,
+    cloud: Option<&CloudClient>,
+    device_id: &str,
+    job: &Job,
+    sync_pre_switch: bool,
+    health_poll_interval: Duration,
+) -> Result<Option<Job>> {
+    if job.phase.is_pre_switch()
+        && let Some(cloud) = cloud
+    {
+        if sync_pre_switch
+            && let PreSwitchSyncOutcome::Cancelled(cancelled) =
+                sync_pre_switch_cloud_job(updater, cloud, device_id, job).await?
+        {
+            return Ok(Some(*cancelled));
+        }
+        let needs_dl = {
+            let guard = updater.lock().await;
+            guard
+                .job()?
+                .is_some_and(|j| matches!(j.phase, JobPhase::Scheduled | JobPhase::Downloading))
+        };
+        if needs_dl {
+            match download_cloud_job_with_retry_and_refresh(updater, cloud, device_id, &job.job_id)
+                .await?
+            {
+                CloudDownloadOutcome::Ready => {}
+                CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
+                CloudDownloadOutcome::Failed(failed) => return Ok(Some(*failed)),
+            }
+        }
+    }
+    execute_cloud_job_streaming(updater, checker, cloud, device_id, health_poll_interval).await
 }
 
 /// Runs startup recovery for any persisted incomplete job (including reconciling any pending
@@ -907,17 +1518,8 @@ pub async fn recover_on_startup<C: HealthCheck + ?Sized + 'static>(
     };
 
     if let Some(reconciled) = reconciled {
-        if let Some(cloud) = cloud
-            && reconciled.origin == JobOrigin::Cloud
-        {
-            let report = {
-                let guard = updater.lock().await;
-                let ver = report_version_for_job(&guard, &reconciled);
-                job_to_report(&reconciled, &ver)
-            };
-            let _ =
-                report_job_and_reconcile(updater, cloud, &device_id, &reconciled.job_id, &report)
-                    .await;
+        if reconciled.origin == JobOrigin::Cloud {
+            let _ = report_live_job(updater, cloud, &device_id, &reconciled).await;
         }
         return Ok(Some(reconciled));
     }
@@ -942,70 +1544,16 @@ pub async fn recover_on_startup<C: HealthCheck + ?Sized + 'static>(
             .await;
     }
 
-    // Cloud job recovery: sync with cloud before resuming any pre-switch phase.
-    let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
-    if job.phase.is_pre_switch()
-        && let Some(cloud) = cloud
-    {
-        if let PreSwitchSyncOutcome::Cancelled(cancelled) =
-            sync_pre_switch_cloud_job(updater, cloud, &device_id, &job).await?
-        {
-            return Ok(Some(*cancelled));
-        }
-        let needs_dl = {
-            let guard = updater.lock().await;
-            guard
-                .job()?
-                .is_some_and(|j| matches!(j.phase, JobPhase::Scheduled | JobPhase::Downloading))
-        };
-        if needs_dl {
-            match download_cloud_job_with_retry_and_refresh(
-                updater,
-                cloud,
-                &device_id,
-                &job.job_id,
-                &mut progress_log,
-            )
-            .await?
-            {
-                CloudDownloadOutcome::Ready => {}
-                CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
-                CloudDownloadOutcome::Failed(failed) => {
-                    let mut cancelled_on_409 = None;
-                    for (jid, report) in &progress_log {
-                        if let Some(c) =
-                            report_job_and_reconcile(updater, cloud, &device_id, jid, report).await
-                        {
-                            cancelled_on_409 = Some(c);
-                        }
-                    }
-                    return Ok(Some(cancelled_on_409.unwrap_or(*failed)));
-                }
-            }
-        }
-    }
-
-    let result = {
-        let guard = updater.lock().await;
-        guard
-            .execute_active_job(checker, health_poll_interval, |j| {
-                let ver = report_version_for_job(&guard, j);
-                progress_log.push((j.job_id.clone(), job_to_report(j, &ver)));
-            })
-            .await?
-    };
-
-    let mut cancelled_on_409 = None;
-    if let Some(cloud) = cloud {
-        for (job_id, report) in &progress_log {
-            if let Some(c) =
-                report_job_and_reconcile(updater, cloud, &device_id, job_id, report).await
-            {
-                cancelled_on_409 = Some(c);
-            }
-        }
-    }
-    Ok(cancelled_on_409.or(result))
+    resume_or_execute_cloud_job(
+        updater,
+        checker,
+        cloud,
+        &device_id,
+        &job,
+        true,
+        health_poll_interval,
+    )
+    .await
 }
 
 /// Performs one cloud poll cycle: skips local `JobOrigin::Lan` jobs, syncs and resumes any
@@ -1029,68 +1577,16 @@ pub async fn poll_and_execute_once<C: HealthCheck + ?Sized + 'static>(
         if job.origin == JobOrigin::Lan {
             return Ok(None);
         }
-
-        let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
-        if job.phase.is_pre_switch() {
-            if let PreSwitchSyncOutcome::Cancelled(cancelled) =
-                sync_pre_switch_cloud_job(updater, cloud, &device_id, &job).await?
-            {
-                return Ok(Some(*cancelled));
-            }
-            let needs_dl = {
-                let guard = updater.lock().await;
-                guard
-                    .job()?
-                    .is_some_and(|j| matches!(j.phase, JobPhase::Scheduled | JobPhase::Downloading))
-            };
-            if needs_dl {
-                match download_cloud_job_with_retry_and_refresh(
-                    updater,
-                    cloud,
-                    &device_id,
-                    &job.job_id,
-                    &mut progress_log,
-                )
-                .await?
-                {
-                    CloudDownloadOutcome::Ready => {}
-                    CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
-                    CloudDownloadOutcome::Failed(failed) => {
-                        let mut cancelled_on_409 = None;
-                        for (jid, report) in &progress_log {
-                            if let Some(c) =
-                                report_job_and_reconcile(updater, cloud, &device_id, jid, report)
-                                    .await
-                            {
-                                cancelled_on_409 = Some(c);
-                            }
-                        }
-                        return Ok(Some(cancelled_on_409.unwrap_or(*failed)));
-                    }
-                }
-            }
-        }
-
-        let exec_res = {
-            let guard = updater.lock().await;
-            guard
-                .execute_active_job(checker, health_poll_interval, |j| {
-                    let ver = report_version_for_job(&guard, j);
-                    progress_log.push((j.job_id.clone(), job_to_report(j, &ver)));
-                })
-                .await
-        };
-        let mut cancelled_on_409 = None;
-        for (jid, report) in &progress_log {
-            if let Some(c) = report_job_and_reconcile(updater, cloud, &device_id, jid, report).await
-            {
-                cancelled_on_409 = Some(c);
-            }
-        }
-        if let Some(c) = cancelled_on_409 {
-            return Ok(Some(c));
-        }
-        return exec_res;
+        return resume_or_execute_cloud_job(
+            updater,
+            checker,
+            Some(cloud),
+            &device_id,
+            &job,
+            true,
+            health_poll_interval,
+        )
+        .await;
     }
 
     let Some(next) = cloud.fetch_next_job(&device_id).await? else {
@@ -1124,61 +1620,20 @@ pub async fn poll_and_execute_once<C: HealthCheck + ?Sized + 'static>(
     // If a terminal job already existed locally (previous report_job lost to network drop),
     // re-report its terminal phase so cloud/release stops returning it on next-job.
     if scheduled.phase.is_terminal() {
-        let report = {
-            let guard = updater.lock().await;
-            let ver = report_version_for_job(&guard, &scheduled);
-            job_to_report(&scheduled, &ver)
-        };
-        let _ = report_job_and_reconcile(updater, cloud, &device_id, &next.job_id, &report).await;
+        let _ = report_live_job(updater, Some(cloud), &device_id, &scheduled).await;
         return Ok(Some(scheduled));
     }
 
-    let mut progress_log: Vec<(String, CloudJobReport)> = Vec::new();
-    if matches!(scheduled.phase, JobPhase::Scheduled | JobPhase::Downloading) {
-        match download_cloud_job_with_retry_and_refresh(
-            updater,
-            cloud,
-            &device_id,
-            &scheduled.job_id,
-            &mut progress_log,
-        )
-        .await?
-        {
-            CloudDownloadOutcome::Ready => {}
-            CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
-            CloudDownloadOutcome::Failed(failed) => {
-                let mut cancelled_on_409 = None;
-                for (jid, report) in &progress_log {
-                    if let Some(c) =
-                        report_job_and_reconcile(updater, cloud, &device_id, jid, report).await
-                    {
-                        cancelled_on_409 = Some(c);
-                    }
-                }
-                return Ok(Some(cancelled_on_409.unwrap_or(*failed)));
-            }
-        }
-    }
-
-    let exec_res = {
-        let guard = updater.lock().await;
-        guard
-            .execute_active_job(checker, health_poll_interval, |job| {
-                let ver = report_version_for_job(&guard, job);
-                progress_log.push((job.job_id.clone(), job_to_report(job, &ver)));
-            })
-            .await
-    };
-    let mut cancelled_on_409 = None;
-    for (jid, report) in &progress_log {
-        if let Some(c) = report_job_and_reconcile(updater, cloud, &device_id, jid, report).await {
-            cancelled_on_409 = Some(c);
-        }
-    }
-    if let Some(c) = cancelled_on_409 {
-        return Ok(Some(c));
-    }
-    exec_res
+    resume_or_execute_cloud_job(
+        updater,
+        checker,
+        Some(cloud),
+        &device_id,
+        &scheduled,
+        false,
+        health_poll_interval,
+    )
+    .await
 }
 
 /// Polls and executes at most one pending cloud remote command for this robot,
@@ -2385,5 +2840,542 @@ mod tests {
 
         h_srv.abort();
         c_srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_cloud_job_keeps_updater_lock_responsive_and_streams_ordered_phases() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[47; 32]);
+        let key_path = dir.path().join("pub.pem");
+        std::fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let components_root = dir.path().join("components");
+        let lt_v0 = components_root.join("lingtu/releases/0.0.0");
+        std::fs::create_dir_all(&lt_v0).unwrap();
+        crate::atomic_swap_link(&components_root.join("lingtu/current"), &lt_v0).unwrap();
+
+        // Build > 1 MiB incompressible lingtu tarball so mid-download byte checkpointing fires.
+        let src = dir.path().join("lt-src");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        let mut raw_bin = vec![0u8; 1_200_000];
+        let mut x: u64 = 0x1234_5678_9abc_def0;
+        for b in &mut raw_bin {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (x >> 56) as u8;
+        }
+        std::fs::write(src.join("bin/lt-host"), &raw_bin).unwrap();
+        let tar_path = dir.path().join("lingtu-0.0.1.tar.gz");
+        assert!(
+            std::process::Command::new("tar")
+                .args(["-czf"])
+                .arg(&tar_path)
+                .args(["-C"])
+                .arg(&src)
+                .arg(".")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let artifact_bytes = std::fs::read(&tar_path).unwrap();
+        assert!(artifact_bytes.len() > 1_050_000);
+
+        let dl_resume = Arc::new(Notify::new());
+        let dl_resume_srv = dl_resume.clone();
+        let (dl_started_tx, mut dl_started_rx) = watch::channel(false);
+
+        let artifact_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let artifact_addr = artifact_listener.local_addr().unwrap();
+        let artifact_arc = Arc::new(artifact_bytes.clone());
+        let dl_started_srv = dl_started_tx;
+        let artifact_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut stream, _)) = artifact_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let total = artifact_arc.len();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let split = total - 65_536;
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&artifact_arc[..split]).await.unwrap();
+                stream.flush().await.unwrap();
+                let _ = dl_started_srv.send(true);
+                dl_resume_srv.notified().await;
+                stream.write_all(&artifact_arc[split..]).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        let health_ok = Arc::new(AtomicBool::new(false));
+        let health_ok_srv = health_ok.clone();
+        let (health_polled_tx, mut health_polled_rx) = watch::channel(false);
+
+        let reports: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reports_srv = reports.clone();
+        let (dl_bytes_tx, mut dl_bytes_rx) = watch::channel(false);
+        let (hc_seen_tx, mut hc_seen_rx) = watch::channel(false);
+
+        let next_job_box: Arc<std::sync::Mutex<Option<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let next_job_srv = next_job_box.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/health",
+                get(move || {
+                    let ok = health_ok_srv.load(Ordering::SeqCst);
+                    let polled = health_polled_tx.clone();
+                    async move {
+                        let _ = polled.send(true);
+                        if ok {
+                            Json(serde_json::json!({
+                                "status": "ok",
+                                "modules_ok": 8,
+                                "modules_fail": 0
+                            }))
+                        } else {
+                            Json(serde_json::json!({
+                                "status": "unhealthy",
+                                "modules_fail": 1
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/next-job",
+                get(move || {
+                    let nj = next_job_srv.clone();
+                    async move {
+                        match nj.lock().unwrap().take() {
+                            Some(v) => (StatusCode::OK, Json(v)),
+                            None => (StatusCode::NO_CONTENT, Json(serde_json::Value::Null)),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/jobs/{jid}/report",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let rep = reports_srv.clone();
+                    let dl_b = dl_bytes_tx.clone();
+                    let hc_n = hc_seen_tx.clone();
+                    async move {
+                        let phase = body["phase"].as_str().unwrap_or("").to_owned();
+                        let bytes = body["bytesDownloaded"].as_u64().unwrap_or(0);
+                        rep.lock().unwrap().push(body);
+                        if phase == "downloading" && bytes > 0 {
+                            let _ = dl_b.send(true);
+                        } else if phase == "health_checking" {
+                            let _ = hc_n.send(true);
+                        }
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let restarted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct RecRestarter(Arc<std::sync::Mutex<Vec<String>>>);
+        impl ServiceRestarter for RecRestarter {
+            fn restart(&self, unit: &str) -> Result<()> {
+                self.0.lock().unwrap().push(unit.to_owned());
+                Ok(())
+            }
+        }
+        let cfg = UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "dev-stream".into(),
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "0.0.8".into(),
+            current_version: "0.0.8".into(),
+            battery_percent: 95,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root.clone()),
+            keep_history: 2,
+            require_can_read_only: false,
+            min_vbus_v: 44.0,
+            ota_unit: "doso-ota.service".into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        let updater = Arc::new(Mutex::new(
+            Updater::with_restarter(cfg, Arc::new(RecRestarter(restarted.clone()))).unwrap(),
+        ));
+
+        let mut manifest = make_cloud_manifest(
+            &format!("http://{artifact_addr}/artifact"),
+            &artifact_bytes,
+            2,
+        );
+        manifest.artifact_type = ArtifactType::ComponentRelease;
+        manifest.component = Some("lingtu".into());
+        manifest.version = "0.0.1".into();
+        manifest.systemd_unit = None;
+        manifest.health_url = Some(format!("http://{addr}/api/v1/health"));
+        manifest.rollback_policy.health_timeout_ms = 5000;
+        let envelope = sign_test_manifest(&manifest, &key);
+        *next_job_box.lock().unwrap() = Some(serde_json::json!({
+            "jobId": "job-stream-lt-1",
+            "idempotencyKey": "idem-stream-lt-1",
+            "manifest": envelope
+        }));
+
+        let client = CloudClient::new(format!("http://{addr}"), None).unwrap();
+        let updater_poll = updater.clone();
+        let poll_task = tokio::spawn(async move {
+            poll_and_execute_once::<SystemHealthCheck>(
+                &updater_poll,
+                None,
+                &client,
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        // 1) During active paused download: SWAS ALREADY received intermediate `downloading` bytes, and updater.lock() does NOT block!
+        tokio::time::timeout(Duration::from_secs(5), dl_started_rx.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dl_bytes_rx.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let guard = tokio::time::timeout(Duration::from_millis(50), updater.lock())
+                .await
+                .expect("updater.lock() must stay responsive during download");
+            let cur = guard.job().unwrap().unwrap();
+            assert_eq!(cur.phase, JobPhase::Downloading);
+            assert!(cur.downloaded_bytes > 0 && cur.downloaded_bytes < artifact_bytes.len() as u64);
+        }
+        dl_resume.notify_one();
+
+        // 2) During active health polling: SWAS ALREADY received `health_checking`, and updater.lock() stays responsive!
+        tokio::time::timeout(Duration::from_secs(5), health_polled_rx.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), hc_seen_rx.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let guard = tokio::time::timeout(Duration::from_millis(50), updater.lock())
+                .await
+                .expect("updater.lock() must stay responsive during health check");
+            assert_eq!(
+                guard.job().unwrap().unwrap().phase,
+                JobPhase::HealthChecking
+            );
+        }
+        health_ok.store(true, Ordering::SeqCst);
+
+        let finished = poll_task.await.unwrap().unwrap().unwrap();
+        assert_eq!(finished.phase, JobPhase::Succeeded);
+        assert_eq!(
+            restarted.lock().unwrap().as_slice(),
+            &["lt-stack.target".to_string()]
+        );
+
+        let posted = reports.lock().unwrap();
+        let phases: Vec<&str> = posted
+            .iter()
+            .map(|r| r["phase"].as_str().unwrap())
+            .collect();
+        // Expect multiple live phases in causal order: downloading(s) -> verifying -> installing -> rebooting -> health_checking -> succeeded
+        let pos = |p: &str| phases.iter().position(|x| *x == p).unwrap();
+        assert!(pos("downloading") < pos("verifying"), "phases={phases:?}");
+        assert!(pos("verifying") < pos("installing"), "phases={phases:?}");
+        assert!(pos("installing") < pos("rebooting"), "phases={phases:?}");
+        assert!(
+            pos("rebooting") < pos("health_checking"),
+            "phases={phases:?}"
+        );
+        assert!(
+            pos("health_checking") < pos("succeeded"),
+            "phases={phases:?}"
+        );
+        let dl_bytes: Vec<u64> = posted
+            .iter()
+            .filter(|r| r["phase"] == "downloading")
+            .filter_map(|r| r["bytesDownloaded"].as_u64())
+            .collect();
+        assert!(
+            dl_bytes
+                .iter()
+                .any(|b| *b > 0 && *b <= artifact_bytes.len() as u64),
+            "expected streamed byte updates, got {dl_bytes:?}"
+        );
+
+        srv.abort();
+        artifact_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn status_report_uses_reconciled_ota_agent_version_over_cargo_pkg_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[48; 32]);
+        let key_path = dir.path().join("pub.pem");
+        std::fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let components_root = dir.path().join("components");
+        let ota_rel = components_root.join("ota/releases/0.1.4");
+        std::fs::create_dir_all(&ota_rel).unwrap();
+        std::fs::write(ota_rel.join("release.json"), r#"{"version":"0.1.4"}"#).unwrap();
+        crate::atomic_swap_link(&components_root.join("ota/current"), &ota_rel).unwrap();
+
+        let cfg = UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "dev-ver".into(),
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "0.0.8".into(),
+            current_version: "0.0.8".into(),
+            battery_percent: 95,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root),
+            keep_history: 2,
+            require_can_read_only: false,
+            min_vbus_v: 44.0,
+            ota_unit: "doso-ota.service".into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        let updater = Arc::new(Mutex::new(
+            Updater::with_restarter(cfg, Arc::new(NoopRestarter)).unwrap(),
+        ));
+        let rep = collect_device_status_report(&updater, "http://127.0.0.1:1", None).await;
+        assert_eq!(rep.agent_version.as_deref(), Some("0.1.4"));
+    }
+
+    #[tokio::test]
+    async fn executes_voice_and_lingtu_remote_commands_with_motion_safety_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[49; 32]);
+        let key_path = dir.path().join("pub.pem");
+        std::fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let components_root = dir.path().join("components");
+        for (comp, old_v, cur_v) in [("lingtu", "0.0.1", "0.0.2"), ("voice", "0.6.0", "0.7.0")] {
+            let p1 = components_root.join(comp).join("releases").join(old_v);
+            let p2 = components_root.join(comp).join("releases").join(cur_v);
+            std::fs::create_dir_all(&p1).unwrap();
+            std::fs::create_dir_all(&p2).unwrap();
+            crate::atomic_swap_link(&components_root.join(comp).join("last-known-good"), &p1)
+                .unwrap();
+            crate::atomic_swap_link(&components_root.join(comp).join("current"), &p2).unwrap();
+        }
+
+        let health_app = Router::new().route(
+            "/health",
+            get(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "boot_id": "boot-cmd-1",
+                    "version": "0.0.8",
+                    "release_id": "rel-0.0.8",
+                    "brainstem_ready": true,
+                    "strategy_ready": true,
+                    "can_read_only": false,
+                    "motor_output_enabled": false,
+                    "cms_state": "grounded"
+                }))
+            }),
+        );
+        let h_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_addr = h_listener.local_addr().unwrap();
+        let h_srv = tokio::spawn(async move {
+            let _ = axum::serve(h_listener, health_app).await;
+        });
+
+        let restarted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct RecRestarter(Arc<std::sync::Mutex<Vec<String>>>);
+        impl ServiceRestarter for RecRestarter {
+            fn restart(&self, unit: &str) -> Result<()> {
+                self.0.lock().unwrap().push(unit.to_owned());
+                Ok(())
+            }
+        }
+        let cfg = UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "dev-vc-lt".into(),
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "0.0.8".into(),
+            current_version: "0.0.8".into(),
+            battery_percent: 95,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root),
+            keep_history: 2,
+            require_can_read_only: false,
+            min_vbus_v: 44.0,
+            ota_unit: "doso-ota.service".into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        let updater = Updater::with_restarter(cfg, Arc::new(RecRestarter(restarted.clone())))
+            .unwrap()
+            .with_safety_check(Arc::new(crate::HttpSafetyPreCheck::new(format!(
+                "http://{h_addr}/health"
+            ))));
+        let updater = Arc::new(Mutex::new(updater));
+
+        let cmd_queue: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(vec![
+                serde_json::json!({
+                    "commandId": "c-lt-restart",
+                    "deviceId": "dev-vc-lt",
+                    "kind": "restart_service",
+                    "unit": "lt-stack.target",
+                    "expiresAtMs": i64::MAX
+                }),
+                serde_json::json!({
+                    "commandId": "c-voice-restart",
+                    "deviceId": "dev-vc-lt",
+                    "kind": "restart_service",
+                    "unit": "doso-voice.service",
+                    "expiresAtMs": i64::MAX
+                }),
+                serde_json::json!({
+                    "commandId": "c-lt-rb",
+                    "deviceId": "dev-vc-lt",
+                    "kind": "rollback_firmware",
+                    "component": "lingtu",
+                    "expiresAtMs": i64::MAX
+                }),
+                serde_json::json!({
+                    "commandId": "c-voice-rb",
+                    "deviceId": "dev-vc-lt",
+                    "kind": "rollback_firmware",
+                    "component": "voice",
+                    "expiresAtMs": i64::MAX
+                }),
+            ]));
+        let cmd_reports: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let q_srv = cmd_queue.clone();
+        let cr_srv = cmd_reports.clone();
+        let cloud_app = Router::new()
+            .route(
+                "/v1/agent/devices/{id}/next-command",
+                get(move || {
+                    let q = q_srv.clone();
+                    async move {
+                        let mut guard = q.lock().unwrap();
+                        if guard.is_empty() {
+                            (StatusCode::NO_CONTENT, Json(serde_json::Value::Null))
+                        } else {
+                            (StatusCode::OK, Json(guard.remove(0)))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/commands/{cid}/report",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let cr = cr_srv.clone();
+                    async move {
+                        cr.lock().unwrap().push(body);
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/status",
+                post(|| async { Json(serde_json::json!({"ok": true})) }),
+            );
+        let c_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c_addr = c_listener.local_addr().unwrap();
+        let c_srv = tokio::spawn(async move {
+            let _ = axum::serve(c_listener, cloud_app).await;
+        });
+
+        let client = CloudClient::new(format!("http://{c_addr}"), None).unwrap();
+        for _ in 0..4 {
+            assert!(
+                poll_and_execute_command_once(&updater, &client, &format!("http://{h_addr}"), None)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            restarted.lock().unwrap().as_slice(),
+            &[
+                "lt-stack.target".to_string(),
+                "doso-voice.service".to_string(),
+                "lt-stack.target".to_string(),
+                "doso-voice.service".to_string(),
+            ]
+        );
+        let succeeded_count = cmd_reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "succeeded")
+            .count();
+        assert_eq!(succeeded_count, 4);
+
+        c_srv.abort();
+        h_srv.abort();
     }
 }

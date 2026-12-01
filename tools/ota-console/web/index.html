@@ -571,6 +571,19 @@
                 <option value="doso-ota.service">doso-ota.service</option>
                 <option value="doso-cloud-link.service">doso-cloud-link.service</option>
                 <option value="doso-ops-tunnel.service">doso-ops-tunnel.service</option>
+                <option value="doso-voice.service">doso-voice.service</option>
+                <option value="doso-voice-api.service">doso-voice-api.service</option>
+                <option value="doso-voice-audio.service">doso-voice-audio.service</option>
+                <option value="doso-voice-memory.service">doso-voice-memory.service</option>
+                <option value="lt-stack.target">lt-stack.target</option>
+                <option value="lt-host.service">lt-host.service</option>
+                <option value="lt-driver.service">lt-driver.service</option>
+                <option value="lt-slam.service">lt-slam.service</option>
+                <option value="lt-maps.service">lt-maps.service</option>
+                <option value="lt-nav.service">lt-nav.service</option>
+                <option value="lt-lidar.service">lt-lidar.service</option>
+                <option value="lt-terrain.service">lt-terrain.service</option>
+                <option value="lt-explore.service">lt-explore.service</option>
               </select>
               <select id="ops-log-lines" style="width:100px;">
                 <option value="100">100 行</option>
@@ -1264,9 +1277,13 @@
           <div class="detail-actions-bar" id="det-remote-cmd-btns" style="margin-bottom:10px;">
             <button class="btn btn-ghost btn-sm" data-remote-cmd="collect_logs" data-remote-unit="doso-brainstem.service" type="button">拉取主控日志</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="collect_logs" data-remote-unit="doso-ota.service" type="button">拉取 OTA 日志</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="collect_logs" data-remote-unit="doso-voice.service" type="button">拉取语音日志</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="collect_logs" data-remote-unit="lt-host.service" type="button">拉取导航日志</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="ops_tunnel_ensure" type="button">恢复运维隧道</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-cloud-link.service" type="button">重启连云</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-voice.service" type="button">重启语音</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="doso-brainstem.service" type="button">重启主控</button>
+            <button class="btn btn-ghost btn-sm" data-remote-cmd="restart_service" data-remote-unit="lt-stack.target" type="button">重启导航栈</button>
             <button class="btn btn-ghost btn-sm" data-remote-cmd="status_refresh" type="button">刷新状态</button>
             <button class="btn btn-danger btn-sm" data-remote-cmd="clear_recovery" type="button">解除恢复锁定</button>
             <button class="btn btn-danger btn-sm" data-remote-cmd="rollback_firmware" type="button">回滚上一版</button>

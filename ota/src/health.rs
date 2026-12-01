@@ -289,6 +289,22 @@ impl HealthCheck for ComponentHttpHealthCheck {
             if json.get("ready").and_then(|v| v.as_bool()) == Some(false) {
                 anyhow::bail!("component_not_ready");
             }
+            if let Some(status) = json.get("status").and_then(|v| v.as_str())
+                && matches!(
+                    status.trim().to_ascii_lowercase().as_str(),
+                    "error" | "fail" | "failed" | "unhealthy"
+                )
+            {
+                anyhow::bail!("component_health_status_unhealthy");
+            }
+            if json
+                .get("modules_fail")
+                .or_else(|| json.get("modulesFail"))
+                .and_then(|v| v.as_u64())
+                .is_some_and(|n| n > 0)
+            {
+                anyhow::bail!("component_health_modules_failed");
+            }
             if let Some(v) = json
                 .get("version")
                 .or_else(|| json.get("agentVersion"))
@@ -801,6 +817,86 @@ mod tests {
         checker_fallback.boot_id_path = Some(stale_boot_id_file);
         let report_fallback = checker_fallback.check().unwrap();
         assert_eq!(report_fallback.boot_id, "boot-stale-from-previous-run");
+
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn component_http_health_check_enforces_lingtu_status_and_modules_fail() {
+        let app = Router::new()
+            .route(
+                "/ok",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "modules_ok": 8,
+                        "modules_fail": 0
+                    }))
+                }),
+            )
+            .route(
+                "/mod-fail",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "modules_ok": 7,
+                        "modules_fail": 1
+                    }))
+                }),
+            )
+            .route(
+                "/unhealthy",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "unhealthy",
+                        "modules_ok": 0,
+                        "modules_fail": 0
+                    }))
+                }),
+            )
+            .route(
+                "/err",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "error"
+                    }))
+                }),
+            )
+            .route(
+                "/failed",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "FAILED"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ok_rep = ComponentHttpHealthCheck::new(format!("http://{addr}/ok"))
+            .check()
+            .unwrap();
+        assert!(ok_rep.ok);
+        assert!(
+            ComponentHttpHealthCheck::new(format!("http://{addr}/mod-fail"))
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("component_health_modules_failed")
+        );
+        for path in ["unhealthy", "err", "failed"] {
+            assert!(
+                ComponentHttpHealthCheck::new(format!("http://{addr}/{path}"))
+                    .check()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("component_health_status_unhealthy"),
+                "path /{path} should fail"
+            );
+        }
 
         srv.abort();
     }

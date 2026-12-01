@@ -445,6 +445,8 @@ pub struct PublicFirmwareLatestQuery {
     pub hardware_revision: Option<String>,
     #[serde(default)]
     pub release_id: Option<String>,
+    #[serde(default)]
+    pub component: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1337,6 +1339,18 @@ async fn public_firmware_latest(
         },
         None => None,
     };
+    let requested_component = match query
+        .component
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match doso_ota::validate_component_name(raw) {
+            Ok(()) => Some(raw.to_string()),
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+        },
+        None => None,
+    };
 
     let eligible =
         match load_public_eligible_templates(&state.config.root, &model, &hardware_revision) {
@@ -1358,10 +1372,30 @@ async fn public_firmware_latest(
             Some(tpl) => tpl,
             None => return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found"),
         }
+    } else if let Some(ref target_comp) = requested_component {
+        match eligible
+            .iter()
+            .find(|tpl| {
+                tpl.manifest.effective_component() == Some(target_comp.as_str())
+                    || (target_comp == "bundle"
+                        && tpl.manifest.artifact_type == ArtifactType::ReleaseBundle)
+            })
+            .cloned()
+        {
+            Some(tpl) => tpl,
+            None => return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found"),
+        }
     } else {
         eligible
             .iter()
             .find(|tpl| tpl.manifest.artifact_type == ArtifactType::ReleaseBundle)
+            .or_else(|| {
+                eligible.iter().find(|tpl| {
+                    tpl.manifest.artifact_type == ArtifactType::BrainstemRelease
+                        || (tpl.manifest.artifact_type == ArtifactType::ComponentRelease
+                            && tpl.manifest.effective_component() == Some("brainstem"))
+                })
+            })
             .or_else(|| eligible.first())
             .cloned()
             .expect("eligible is non-empty")
@@ -8433,5 +8467,180 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_pub_dl.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn public_firmware_latest_prefers_bundle_then_brainstem_and_supports_component_filter() {
+        let dir = TestDir::new();
+        let mut bs = base_template_manifest("rel-bs-0-0-9", 0, 0);
+        bs["channel"] = serde_json::json!("stable");
+        bs["sequence"] = serde_json::json!(10);
+        bs["version"] = serde_json::json!("0.0.9");
+        let (config, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dev-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            bs,
+            "firmware/stable/rel-bs-0-0-9/brainstem.tar.gz",
+            "rel-bs-0-0-9",
+        );
+        let token = config.verify_api_token.clone();
+        let app = build_router(config).unwrap();
+
+        let mut lingtu_m = base_template_manifest("lingtu-v0.0.1", 0, 0);
+        lingtu_m["channel"] = serde_json::json!("stable");
+        lingtu_m["artifactType"] = serde_json::json!("component_release");
+        lingtu_m["component"] = serde_json::json!("lingtu");
+        lingtu_m["version"] = serde_json::json!("0.0.1");
+        lingtu_m["sequence"] = serde_json::json!(11);
+        lingtu_m["artifactSizeBytes"] = serde_json::json!(225_000_000u64);
+        let r_lt = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": lingtu_m,
+                            "objectKey": "components/lingtu/stable/lingtu-v0.0.1/lingtu.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lt.status(), StatusCode::CREATED);
+
+        // 1. Default without bundle must still prefer brainstem even when lingtu has higher sequence.
+        let r_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(
+                        "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_default.status(), StatusCode::OK);
+        let default_parsed: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_default.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_parsed.release.release_id, "rel-bs-0-0-9");
+        assert_eq!(default_parsed.available_releases.len(), 2);
+
+        // 2. ?component=lingtu selects the latest lingtu release, while still listing all eligible releases.
+        let r_comp_lt = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&component=lingtu")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_comp_lt.status(), StatusCode::OK);
+        let comp_lt: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_comp_lt.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(comp_lt.release.release_id, "lingtu-v0.0.1");
+        assert_eq!(comp_lt.available_releases.len(), 2);
+
+        // 3. ?component=brainstem explicitly selects brainstem.
+        let r_comp_bs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&component=brainstem")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_comp_bs.status(), StatusCode::OK);
+        let comp_bs: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_comp_bs.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(comp_bs.release.release_id, "rel-bs-0-0-9");
+
+        // 4. ?component=nonexistent returns 404.
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&component=nonexistent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        // 5. Register a release_bundle: default selection prioritizes ReleaseBundle over BrainstemRelease.
+        let r_bundle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bundle")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "releaseId": "bundle-stable-0-1",
+                            "version": "1.0.0",
+                            "sequence": 9,
+                            "channel": "stable",
+                            "sourceReleaseIds": ["rel-bs-0-0-9", "lingtu-v0.0.1"]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle.status(), StatusCode::CREATED);
+
+        let r_bundle_default = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(
+                        "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_default.status(), StatusCode::OK);
+        let bundle_default: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_bundle_default.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bundle_default.release.release_id, "bundle-stable-0-1");
     }
 }
