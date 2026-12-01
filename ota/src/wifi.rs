@@ -230,7 +230,7 @@ fn inspect_connection_profile(
             "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
             "con",
             "show",
-            "--",
+            "id",
             conn_name,
         ])
         .ok()?;
@@ -726,7 +726,7 @@ pub fn connect_wifi(
             .iter()
             .filter(|p| !p.is_hotspot && p.ssid == ssid)
         {
-            let _ = runner.run(&["con", "delete", "--", &prof.name]);
+            let _ = runner.run(&["con", "delete", "id", &prof.name]);
         }
         runner.run(&[
             "--wait",
@@ -750,7 +750,7 @@ pub fn connect_wifi(
             CONNECT_WAIT_SECS,
             "con",
             "up",
-            "--",
+            "id",
             &saved.name,
             "ifname",
             client_iface,
@@ -785,7 +785,7 @@ pub fn connect_wifi(
             if was_single_hotspot
                 && let Some(ref hs_conn) = prev_hotspot_conn
                 && runner
-                    .run(&["con", "up", "--", hs_conn])
+                    .run(&["con", "up", "id", hs_conn])
                     .is_ok_and(|r| r.success)
             {
                 rolled_back = true;
@@ -804,7 +804,7 @@ pub fn connect_wifi(
             if was_single_hotspot
                 && let Some(ref hs_conn) = prev_hotspot_conn
                 && runner
-                    .run(&["con", "up", "--", hs_conn])
+                    .run(&["con", "up", "id", hs_conn])
                     .is_ok_and(|r| r.success)
             {
                 rolled_back = true;
@@ -853,7 +853,7 @@ pub fn forget_wifi(
     let mut deleted_any = false;
     for prof in targets {
         if runner
-            .run(&["con", "delete", "--", &prof.name])
+            .run(&["con", "delete", "id", &prof.name])
             .is_ok_and(|r| r.success)
         {
             deleted_any = true;
@@ -943,7 +943,7 @@ mod tests {
                 "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
                 "con",
                 "show",
-                "--",
+                "id",
                 "dog-hotspot",
             ] => ok("DOSO-THUNDER03\nap\nshared\n192.168.50.1/24\n"),
             [
@@ -951,7 +951,7 @@ mod tests {
                 "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
                 "con",
                 "show",
-                "--",
+                "id",
                 "Office-5G",
             ] => ok("Office-5G\ninfrastructure\nauto\n\n"),
             [
@@ -969,7 +969,7 @@ mod tests {
                 " :DOSO-THUNDER03:99:WPA2:2412 MHz\n :Office-5G:82:WPA2:5180 MHz\n :Office-5G:64:WPA2:2437 MHz\n :Guest\\:Cafe:55:--:2462 MHz\n",
             ),
             ["dev", "wifi", "rescan", "ifname", "wlan0"] => ok(""),
-            ["con", "delete", "--", "Office-5G"] => ok(""),
+            ["con", "delete", "id", "Office-5G"] => ok(""),
             [
                 "--wait",
                 "20",
@@ -1079,7 +1079,7 @@ mod tests {
                 "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
                 "con",
                 "show",
-                "--",
+                "id",
                 "dog-hotspot",
             ] => ok("DOSO-001\nap\nshared\n192.168.50.1/24\n"),
             [
@@ -1100,7 +1100,7 @@ mod tests {
                     "Error: Connection activation failed: Secrets were required, but not provided."
                         .into(),
             }),
-            ["con", "up", "--", "dog-hotspot"] => ok("Connection successfully activated."),
+            ["con", "up", "id", "dog-hotspot"] => ok("Connection successfully activated."),
             _ => ok(""),
         });
 
@@ -1119,7 +1119,7 @@ mod tests {
             nmcli
                 .recorded()
                 .iter()
-                .any(|c| c == &["con", "up", "--", "dog-hotspot"])
+                .any(|c| c == &["con", "up", "id", "dog-hotspot"])
         );
     }
 }

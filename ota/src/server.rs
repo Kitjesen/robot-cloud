@@ -1970,7 +1970,7 @@ mod tests {
                 "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
                 "con",
                 "show",
-                "--",
+                "id",
                 "Office-5G",
             ]) {
                 return ok("Office-5G\ninfrastructure\nauto\n\n");
@@ -1980,7 +1980,7 @@ mod tests {
                 "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
                 "con",
                 "show",
-                "--",
+                "id",
                 "DOSO-Hotspot",
             ]) {
                 return ok("DOSO-Dog3\nap\nshared\n192.168.50.1/24\n");
