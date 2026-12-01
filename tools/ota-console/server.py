@@ -92,6 +92,7 @@ CONFIG_KEYS = (
     "DOSO_GATEWAY_SIGNING_PUB",
     "DOSO_DEFAULT_OWNER_EMAIL",
     "DOSO_GITHUB_REPO",
+    "DOSO_ANDROID_GITHUB_REPO",
     "DOSO_GITHUB_TOKEN",
 )
 SECRET_CONFIG_KEYS = frozenset(
@@ -131,6 +132,7 @@ DEFAULT_CONFIG: dict[str, str] = {
     "DOSO_GATEWAY_SIGNING_PUB": "",
     "DOSO_DEFAULT_OWNER_EMAIL": "995632531@qq.com",
     "DOSO_GITHUB_REPO": "Kitjesen/brainstem",
+    "DOSO_ANDROID_GITHUB_REPO": "Kitjesen/doso-app",
     "DOSO_GITHUB_TOKEN": "",
 }
 
@@ -268,6 +270,7 @@ class ConfigStore:
             "ecsAutoReady": bool(ecs_ak_id and ecs_ak_sec),
             "defaultOwnerEmail": cfg["DOSO_DEFAULT_OWNER_EMAIL"],
             "githubRepo": cfg["DOSO_GITHUB_REPO"],
+            "androidGithubRepo": cfg["DOSO_ANDROID_GITHUB_REPO"],
             "githubTokenConfigured": bool(gh_token),
             "githubTokenPreview": mask_secret(gh_token),
             "githubAuthReady": bool(gh_resolved),
@@ -294,6 +297,7 @@ class ConfigStore:
                 "ecsRegion": "DOSO_ECS_REGION",
                 "defaultOwnerEmail": "DOSO_DEFAULT_OWNER_EMAIL",
                 "githubRepo": "DOSO_GITHUB_REPO",
+                "androidGithubRepo": "DOSO_ANDROID_GITHUB_REPO",
             }
             for json_key, env_key in field_map.items():
                 if json_key in payload and payload[json_key] is not None:
@@ -1451,6 +1455,35 @@ class ConsoleContext:
             )
             template = ops.render_template(tpl_args)
 
+            sync_gh = (
+                bool(payload["syncGithubRelease"])
+                if "syncGithubRelease" in payload
+                else (source_mode != "github")
+            )
+            gh_release_repo = str(payload.get("githubReleaseRepo") or "").strip()
+            gh_skip_detail = "来自 GitHub 导入" if source_mode == "github" and "syncGithubRelease" not in payload else "未启用"
+            manifest_obj = template["manifest"]
+            gh_spec = (
+                ops.build_robot_github_release_spec(
+                    artifact_type=artifact_type,
+                    release_id=release_id,
+                    version=version,
+                    sequence=sequence,
+                    channel=channel,
+                    artifact_sha256=manifest_obj["artifactSha256"],
+                    artifact_size_bytes=int(manifest_obj["artifactSizeBytes"]),
+                    object_key=object_key,
+                    model=tpl_args.model,
+                    hardware_revision=tpl_args.hardware_revision,
+                    component=component,
+                    policy_slot=policy_slot,
+                    changelog=str(payload.get("changelog", "") or ""),
+                    repo=gh_release_repo,
+                )
+                if sync_gh
+                else None
+            )
+
             upload_result: dict[str, Any] | None = None
             if not skip_upload:
                 upload_result = ops.upload_to_oss(
@@ -1475,6 +1508,15 @@ class ConsoleContext:
                 steps.append({"step": "upload", "status": "skipped", "detail": "跳过对象上传"})
 
             if dry_run:
+                gh_preview = self._sync_github_release_step(
+                    cfg,
+                    gh_spec,
+                    asset_path=artifact_path,
+                    overwrite=overwrite,
+                    dry_run=True,
+                    steps=steps,
+                    skip_detail=gh_skip_detail,
+                )
                 return {
                     "dryRun": True,
                     "releaseId": release_id,
@@ -1483,6 +1525,7 @@ class ConsoleContext:
                     "package": package_meta,
                     "upload": upload_result,
                     "template": template,
+                    "githubRelease": gh_preview,
                 }
 
             token = self._require_token(cfg)
@@ -1495,6 +1538,15 @@ class ConsoleContext:
                     "detail": f"云端登记成功 (HTTP {reg_status})",
                 }
             )
+            gh_result = self._sync_github_release_step(
+                cfg,
+                gh_spec,
+                asset_path=artifact_path,
+                overwrite=overwrite,
+                dry_run=False,
+                steps=steps,
+                skip_detail=gh_skip_detail,
+            )
 
             result: dict[str, Any] = {
                 "dryRun": False,
@@ -1505,6 +1557,7 @@ class ConsoleContext:
                 "upload": upload_result,
                 "registerStatus": reg_status,
                 "release": registered,
+                "githubRelease": gh_result,
             }
 
             if dispatch_mode == "device":
@@ -1540,6 +1593,43 @@ class ConsoleContext:
         finally:
             tmp_ctx.cleanup()
 
+    def _sync_github_release_step(
+        self,
+        cfg: dict[str, str],
+        spec: dict[str, Any] | None,
+        *,
+        asset_path: Path,
+        overwrite: bool,
+        dry_run: bool,
+        steps: list[dict[str, Any]],
+        skip_detail: str = "未启用",
+    ) -> dict[str, Any]:
+        if spec is None:
+            steps.append({"step": "github", "status": "skipped", "detail": skip_detail})
+            return {"skipped": True}
+        token = "" if dry_run else cloud_ops.resolve_github_token(cfg)[1]
+        gh_res = ops.sync_github_release(
+            repo=spec["repo"],
+            tag_name=spec["tagName"],
+            title=spec["title"],
+            body=spec["body"],
+            asset_path=asset_path,
+            asset_name=spec["assetName"],
+            content_type=spec["contentType"],
+            prerelease=bool(spec["prerelease"]),
+            overwrite=overwrite,
+            dry_run=dry_run,
+            token=token,
+        )
+        steps.append(
+            {
+                "step": "github",
+                "status": "dry_run" if dry_run else "ok",
+                "detail": f"{gh_res['repo']} · {gh_res['tagName']}",
+            }
+        )
+        return gh_res
+
     def publish_android_release(self, payload: dict[str, Any]) -> dict[str, Any]:
         cfg = self.config_store.effective()
         source_mode = str(payload.get("sourceMode", "upload")).strip()
@@ -1557,6 +1647,8 @@ class ConsoleContext:
         skip_upload = bool(payload.get("skipUpload", False))
         skip_verify = bool(payload.get("skipVerify", False))
         dry_run = bool(payload.get("dryRun", False))
+        sync_gh = bool(payload["syncGithubRelease"]) if "syncGithubRelease" in payload else True
+        gh_repo = str(payload.get("githubRepo") or cfg.get("DOSO_ANDROID_GITHUB_REPO") or "").strip()
 
         if source_mode == "upload":
             apk_path = self.uploads.resolve(str(payload.get("uploadId", "")).strip())
@@ -1571,6 +1663,23 @@ class ConsoleContext:
         object_key = str(payload.get("objectKey", "") or "").strip().lstrip("/")
         if not object_key:
             object_key = ops.default_android_object_key(channel, version_name, version_code)
+
+        gh_spec = (
+            ops.build_android_github_release_spec(
+                channel=channel,
+                version_name=version_name,
+                version_code=version_code,
+                apk_sha256=apk_sha,
+                apk_size_bytes=apk_size,
+                object_key=object_key,
+                changelog=changelog,
+                mandatory=mandatory,
+                min_supported_code=min_supported_code,
+                repo=gh_repo,
+            )
+            if sync_gh
+            else None
+        )
 
         steps: list[dict[str, Any]] = []
         upload_result: dict[str, Any] | None = None
@@ -1609,11 +1718,20 @@ class ConsoleContext:
         }
 
         if dry_run:
+            gh_preview = self._sync_github_release_step(
+                cfg,
+                gh_spec,
+                asset_path=apk_path,
+                overwrite=overwrite,
+                dry_run=True,
+                steps=steps,
+            )
             return {
                 "dryRun": True,
                 "steps": steps,
                 "upload": upload_result,
                 "publishPayload": publish_payload,
+                "githubRelease": gh_preview,
             }
 
         token = self._require_token(cfg)
@@ -1644,12 +1762,22 @@ class ConsoleContext:
             }
             steps.append({"step": "verify", "status": "ok", "detail": "更新检测接口校验通过"})
 
+        gh_result = self._sync_github_release_step(
+            cfg,
+            gh_spec,
+            asset_path=apk_path,
+            overwrite=overwrite,
+            dry_run=False,
+            steps=steps,
+        )
+
         return {
             "dryRun": False,
             "steps": steps,
             "upload": upload_result,
             "release": published,
             "verifiedLatest": verified,
+            "githubRelease": gh_result,
         }
 
     @staticmethod

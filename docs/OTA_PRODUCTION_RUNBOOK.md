@@ -131,6 +131,21 @@ Upload `./dist/bs-0.0.4.manifest.template.json` to `/var/lib/doso-ota-release/re
 
 > **Note on `release_bundle` and `delta`**: For `release_bundle`, pass `--bundle-spec <items.json>` to `render-template`; it keeps top-level `objectKey` empty and populates `bundleObjectKeys` (plus optional `--delta-object-key` for `deltaObjectKey`), matching `cloud/release/src/lib.rs` `build_signed_envelope`.
 
+### Step 4b — Automatic GitHub Release Sync (`publish` & `publish-android`)
+
+Both one-click commands (`doso-ota-ops.py publish` and `publish-android`) and `tools/ota-console` automatically create or update the matching **GitHub Release** and upload the exact `.tar.gz` / `.apk` asset after SWAS registration succeeds:
+
+| Release Kind | Default Target Repo | Tag Format | Asset Filename | Prerelease |
+| --- | --- | --- | --- | --- |
+| `publish-android` | `Kitjesen/doso-app` (`$DOSO_ANDROID_GITHUB_REPO`) | `v<ver>-code<vc>` (or `v<ver>-<ch>-code<vc>`) | `DOSO-<ver>[-<ch>]-code<vc>-<sha8>.apk` | `channel != "prod"` |
+| `brainstem_release` / `component=brainstem` | `Kitjesen/brainstem` | `v<semver>` | `doso-brainstem-v<semver>-linux-arm64.tar.gz` | `channel != "stable"` |
+| `component_release` (`voice`) | `Kitjesen/doso-voice` | `<releaseId>` (or `voice-v<semver>`) | `<releaseId>.tar.gz` | `channel != "stable"` |
+| `component_release` (`ota` / `cloud-link`) / `policy_package` | `Kitjesen/robot-cloud` (`$DOSO_GITHUB_REPO`) | `<releaseId>` / `policy-<releaseId>` | `<releaseId>.tar.gz` | `channel != "stable"` |
+
+- **Authentication**: Resolves token in order `DOSO_GITHUB_TOKEN` -> `GITHUB_TOKEN` -> `GH_TOKEN` -> `gh auth token` (no secrets ever printed).
+- **Idempotency & Safety**: If the tag already exists, release title/notes are patched (`PATCH`) and an existing asset with matching SHA-256 digest is reused without re-upload; conflicting asset bytes fail fast unless `--overwrite` is passed. Importing an asset from GitHub (`sourceMode=github`) skips re-syncing back to GitHub by default.
+- **Overrides / Opt-out**: Use `--github-repo`, `--github-tag`, `--github-title`, `--github-target`, or `--skip-github-release` (in `--dry-run`, previews planned repo/tag/asset/SHA-256 with zero network calls).
+
 ### Step 5 — Canary-to-Prod Rollout & Circuit Breaker Operations
 
 Set `DOSO_RELEASE_API_TOKEN` in your local shell (`DOSO_OTA_CLOUD_URL` defaults to `https://api.dosorobotics.com/ota`).

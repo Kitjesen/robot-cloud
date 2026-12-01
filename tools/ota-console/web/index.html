@@ -364,6 +364,18 @@
                     <label for="apk-object-key">自定义存储路径</label>
                     <input id="apk-object-key" type="text" placeholder="留空自动生成" />
                   </div>
+                  <div class="field">
+                    <label for="apk-github-repo">GitHub 仓库</label>
+                    <input id="apk-github-repo" type="text" placeholder="Kitjesen/doso-app" />
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field field-checkbox">
+                    <label class="checkbox-label">
+                      <input id="apk-sync-github" type="checkbox" checked />
+                      <span>同步 GitHub Release</span>
+                    </label>
+                  </div>
                   <div class="field field-checkbox">
                     <label class="checkbox-label">
                       <input id="apk-overwrite" type="checkbox" />
@@ -1149,11 +1161,21 @@
               <label for="pub-object-key">自定义存储路径</label>
               <input id="pub-object-key" type="text" placeholder="留空自动生成" />
             </div>
+            <div class="field">
+              <label for="pub-sync-github-repo">发布目标仓库</label>
+              <input id="pub-sync-github-repo" type="text" placeholder="留空按组件匹配" />
+            </div>
           </div>
-          <label class="checkbox-label">
-            <input id="pub-overwrite" type="checkbox" />
-            <span>覆盖同名存储对象</span>
-          </label>
+          <div class="form-grid-2">
+            <label class="checkbox-label">
+              <input id="pub-sync-github" type="checkbox" checked />
+              <span>同步 GitHub Release</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="pub-overwrite" type="checkbox" />
+              <span>覆盖同名存储对象</span>
+            </label>
+          </div>
         </details>
 
         <div class="step-result hidden" id="robot-publish-result"></div>
