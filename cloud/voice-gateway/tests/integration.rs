@@ -233,6 +233,7 @@ fn test_config(
     up_ws: &str,
     registry_path: Option<std::path::PathBuf>,
     state_dir: Option<std::path::PathBuf>,
+    remote_config_path: Option<std::path::PathBuf>,
 ) -> VoiceGatewayConfig {
     let mut routes = HashMap::new();
     routes.insert("purpose:digest".to_string(), "qwen-digest-aliased".to_string());
@@ -242,6 +243,7 @@ fn test_config(
         shared_token: None,
         token_signing_secret: Some("super-hmac-secret-test".to_string()),
         state_dir,
+        remote_config_path,
         dashscope_url: format!("{up_http}/dashscope/chat/completions"),
         dashscope_api_key: Some("vendor-dashscope-secret".to_string()),
         dashscope_fallback_model: Some("qwen-flash".to_string()),
@@ -310,7 +312,34 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     )
     .unwrap();
 
-    let cfg = test_config(&up_http, &up_ws, Some(registry_path), Some(state_dir.clone()));
+    let remote_cfg_path = tmp_dir.join("remote-config.json");
+    std::fs::write(
+        &remote_cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "version": "2026-12-03.1",
+            "global": {
+                "extra_hotwords": ["寅成智能"],
+                "system_prompt_patch": "今天在展厅演示，语气简洁大方。",
+                "feature_flags": {"realtime_s2s": false}
+            },
+            "devices": {
+                "dog-001": {
+                    "extra_hotwords": ["一号展台"],
+                    "feature_flags": {"realtime_s2s": true}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = test_config(
+        &up_http,
+        &up_ws,
+        Some(registry_path),
+        Some(state_dir.clone()),
+        Some(remote_cfg_path),
+    );
     let (gw_http, gw_ws, state) = spawn_gateway(cfg).await;
     let client = reqwest::Client::new();
 
@@ -349,19 +378,66 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         .unwrap();
     assert_eq!(dis_resp.status(), StatusCode::FORBIDDEN);
 
-    // 3. Valid JSON chat request with purpose:digest triggers cloud model aliasing (20 tokens)
+    // 3. Valid JSON chat request with purpose:digest triggers cloud model aliasing (20 tokens) + X-Turn-Id tracing
     let json_resp = client
         .post(format!("{gw_http}/voice/v1/chat/completions"))
         .header("Authorization", "Bearer robot-token-001")
         .header("X-Device-Id", "dog-001")
         .header("X-Voice-Purpose", "digest")
+        .header("X-Turn-Id", "turn-trace-0001")
         .json(&json!({"model": "qwen3.5-flash", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
     assert_eq!(json_resp.status(), StatusCode::OK);
+    assert_eq!(
+        json_resp.headers().get("x-turn-id").and_then(|v| v.to_str().ok()),
+        Some("turn-trace-0001")
+    );
     let json_body: Value = json_resp.json().await.unwrap();
     assert_eq!(json_body["model"], "qwen-digest-aliased");
+
+    // 3b. Remote hot-config GET /voice/v1/config + ETag / 304 Not Modified
+    let cfg_resp = client
+        .get(format!("{gw_http}/voice/v1/config"))
+        .header("Authorization", "Bearer robot-token-001")
+        .header("X-Device-Id", "dog-001")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+    let etag = cfg_resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let cfg_json: Value = cfg_resp.json().await.unwrap();
+    assert_eq!(cfg_json["version"], "2026-12-03.1");
+    assert_eq!(cfg_json["feature_flags"]["realtime_s2s"], true);
+    assert_eq!(cfg_json["extra_hotwords"], json!(["寅成智能", "一号展台"]));
+
+    let cfg_304 = client
+        .get(format!("{gw_http}/voice/v1/config"))
+        .header("Authorization", "Bearer robot-token-001")
+        .header("X-Device-Id", "dog-001")
+        .header(header::IF_NONE_MATCH, etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3c. Failure-triggered blackbox telemetry POST /voice/v1/telemetry/event
+    let bb_resp = client
+        .post(format!("{gw_http}/voice/v1/telemetry/event"))
+        .header("Authorization", "Bearer robot-token-001")
+        .header("X-Device-Id", "dog-001")
+        .header("X-Turn-Id", "turn-trace-0001")
+        .json(&json!({"trigger": "slow_turn", "turn_id": "turn-trace-0001", "total_ms": 2840}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bb_resp.status(), StatusCode::ACCEPTED);
 
     // 4. Valid SSE streaming chat request records 25 tokens (total 45 > daily_token_limit 40)
     let sse_resp = client
@@ -540,6 +616,9 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     assert_eq!(state.streams.active_counts(), (0, 0, 0, 0));
     assert!(state_dir.join("daily-usage.json").is_file());
     assert!(state_dir.join("usage-audit.jsonl").is_file());
+    assert!(state_dir.join("blackbox-events.jsonl").is_file());
+    let audit_text = std::fs::read_to_string(state_dir.join("usage-audit.jsonl")).unwrap();
+    assert!(audit_text.contains("\"turn_id\":\"turn-trace-0001\""));
 
     let prom_text = client
         .get(format!("{gw_http}/metrics/prom"))
@@ -552,6 +631,8 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     assert!(prom_text.contains("doso_voice_chat_failovers_total 1"));
     assert!(prom_text.contains("doso_voice_ws_sessions_total{channel=\"realtime\"} 1"));
     assert!(prom_text.contains("doso_voice_rejected_total{reason=\"budget\"} 1"));
+    assert!(prom_text.contains("doso_voice_config_polls_total 2"));
+    assert!(prom_text.contains("doso_voice_blackbox_events_total 1"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

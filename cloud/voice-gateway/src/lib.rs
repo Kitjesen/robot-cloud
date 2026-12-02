@@ -3,6 +3,8 @@ pub mod chat;
 pub mod config;
 pub mod failover;
 pub mod metering;
+pub mod remote_config;
+pub mod telemetry;
 pub mod ws_relay;
 
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use crate::auth::{AudioStreamLimiter, AuthStore};
 use crate::config::VoiceGatewayConfig;
 use crate::failover::CircuitBreakerRegistry;
 use crate::metering::MeteringStore;
+use crate::remote_config::RemoteConfigStore;
 
 #[derive(Default)]
 pub struct GatewayMetrics {
@@ -28,6 +31,8 @@ pub struct GatewayMetrics {
     pub asr_sessions: AtomicU64,
     pub tts_sessions: AtomicU64,
     pub realtime_sessions: AtomicU64,
+    pub config_polls: AtomicU64,
+    pub blackbox_events: AtomicU64,
     pub auth_rejected: AtomicU64,
     pub rate_limited: AtomicU64,
     pub budget_blocked: AtomicU64,
@@ -40,6 +45,7 @@ pub struct AppState {
     pub streams: AudioStreamLimiter,
     pub circuits: CircuitBreakerRegistry,
     pub metering: MeteringStore,
+    pub remote_config: RemoteConfigStore,
     pub http_client: reqwest::Client,
     pub metrics: Arc<GatewayMetrics>,
     pub started_at: Instant,
@@ -71,6 +77,7 @@ impl AppState {
             config.default_daily_tokens,
             config.default_daily_audio_sec,
         );
+        let remote_config = RemoteConfigStore::new(config.remote_config_path.clone());
 
         Ok(Arc::new(Self {
             config,
@@ -78,6 +85,7 @@ impl AppState {
             streams,
             circuits,
             metering,
+            remote_config,
             http_client,
             metrics: Arc::new(GatewayMetrics::default()),
             started_at: Instant::now(),
@@ -91,6 +99,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/voice/healthz", get(healthz))
         .route("/metrics", get(metrics_json))
         .route("/metrics/prom", get(metrics_prometheus))
+        .route("/voice/v1/config", get(remote_config::handle_get_remote_config))
+        .route("/v1/config", get(remote_config::handle_get_remote_config))
+        .route("/voice/v1/telemetry/event", post(telemetry::handle_telemetry_event))
+        .route("/v1/telemetry/event", post(telemetry::handle_telemetry_event))
         .route("/voice/v1/chat/completions", post(chat::handle_chat_completions))
         .route("/v1/chat/completions", post(chat::handle_chat_completions))
         .route("/voice/v1/asr", get(ws_relay::handle_asr_ws))
@@ -140,6 +152,8 @@ async fn metrics_json(State(state): State<Arc<AppState>>) -> Json<Value> {
         "asr_sessions": state.metrics.asr_sessions.load(Ordering::Relaxed),
         "tts_sessions": state.metrics.tts_sessions.load(Ordering::Relaxed),
         "realtime_sessions": state.metrics.realtime_sessions.load(Ordering::Relaxed),
+        "config_polls": state.metrics.config_polls.load(Ordering::Relaxed),
+        "blackbox_events": state.metrics.blackbox_events.load(Ordering::Relaxed),
         "auth_rejected": state.metrics.auth_rejected.load(Ordering::Relaxed),
         "rate_limited": state.metrics.rate_limited.load(Ordering::Relaxed),
         "budget_blocked": state.metrics.budget_blocked.load(Ordering::Relaxed),
@@ -191,7 +205,11 @@ async fn metrics_prometheus(State(state): State<Arc<AppState>>) -> Response {
             "doso_voice_daily_bytes_total{{direction=\"out\"}} {}\n",
             "# TYPE doso_voice_chat_ttft_ms gauge\n",
             "doso_voice_chat_ttft_ms{{stat=\"avg\"}} {}\n",
-            "doso_voice_chat_ttft_ms{{stat=\"p95\"}} {}\n"
+            "doso_voice_chat_ttft_ms{{stat=\"p95\"}} {}\n",
+            "# TYPE doso_voice_config_polls_total counter\n",
+            "doso_voice_config_polls_total {}\n",
+            "# TYPE doso_voice_blackbox_events_total counter\n",
+            "doso_voice_blackbox_events_total {}\n"
         ),
         state.started_at.elapsed().as_secs(),
         state.metrics.chat_requests.load(Ordering::Relaxed),
@@ -213,6 +231,8 @@ async fn metrics_prometheus(State(state): State<Arc<AppState>>) -> Response {
         bytes_out_today,
         ttft_avg,
         ttft_p95,
+        state.metrics.config_polls.load(Ordering::Relaxed),
+        state.metrics.blackbox_events.load(Ordering::Relaxed),
     );
     (
         StatusCode::OK,

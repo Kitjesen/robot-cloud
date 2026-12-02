@@ -109,6 +109,15 @@ async fn handle_audio_ws(
     let idle_timeout = state.config.ws_idle_timeout;
     let state_bg = Arc::clone(&state);
     let device_id = device.device_id;
+    let turn_id = headers
+        .get("x-turn-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect::<String>();
 
     ws.on_upgrade(move |client_ws| async move {
         let _permit = permit;
@@ -117,6 +126,7 @@ async fn handle_audio_ws(
             Ok((bytes_in, bytes_out)) => {
                 state_bg.metering.record_audio_session(
                     &device_id,
+                    &turn_id,
                     channel,
                     upstream_label,
                     &model_label,
@@ -133,6 +143,7 @@ async fn handle_audio_ws(
                     .fetch_add(1, Ordering::Relaxed);
                 state_bg.metering.record_audio_session(
                     &device_id,
+                    &turn_id,
                     channel,
                     upstream_label,
                     &model_label,
@@ -142,7 +153,7 @@ async fn handle_audio_ws(
                     502,
                 );
                 eprintln!(
-                    "voice-gateway ws relay error channel={channel:?} device={device_id}: {err}"
+                    "voice-gateway ws relay error channel={channel:?} device={device_id} turn_id={turn_id}: {err}"
                 );
             }
         }

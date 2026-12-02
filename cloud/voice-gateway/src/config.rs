@@ -24,6 +24,7 @@ pub struct VoiceGatewayConfig {
     pub shared_token: Option<String>,
     pub token_signing_secret: Option<String>,
     pub state_dir: Option<PathBuf>,
+    pub remote_config_path: Option<PathBuf>,
     pub dashscope_url: String,
     pub dashscope_api_key: Option<String>,
     pub dashscope_fallback_model: Option<String>,
@@ -96,6 +97,7 @@ impl VoiceGatewayConfig {
             shared_token,
             token_signing_secret,
             state_dir: env_opt("DOSO_VOICE_STATE_DIR").map(PathBuf::from),
+            remote_config_path: env_opt("DOSO_VOICE_REMOTE_CONFIG").map(PathBuf::from),
             dashscope_url: env_opt("DASHSCOPE_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_DASHSCOPE_URL.to_string()),
             dashscope_api_key,

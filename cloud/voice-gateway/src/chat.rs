@@ -75,6 +75,15 @@ pub async fn handle_chat_completions(
         .filter(|v| !v.is_empty())
         .unwrap_or("chat")
         .to_string();
+    let turn_id = headers
+        .get("x-turn-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect::<String>();
 
     let requested_model = parsed
         .get("model")
@@ -234,6 +243,11 @@ pub async fn handle_chat_completions(
             .header(header::CONTENT_TYPE, content_type)
             .header("x-doso-gateway", "voice-v2")
             .header("x-doso-upstream", cand.name);
+        if !turn_id.is_empty()
+            && let Ok(val) = HeaderValue::from_str(&turn_id)
+        {
+            builder = builder.header("x-turn-id", val);
+        }
         if failover_used {
             builder = builder.header("x-doso-failover", "1");
         }
@@ -244,6 +258,7 @@ pub async fn handle_chat_completions(
             let duration_ms = started.elapsed().as_millis() as u64;
             state.metering.record_chat(
                 &device.device_id,
+                &turn_id,
                 &purpose,
                 cand.name,
                 &cand.model,
@@ -266,6 +281,7 @@ pub async fn handle_chat_completions(
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         let state_bg = Arc::clone(&state);
         let device_id = device.device_id.clone();
+        let turn_id_bg = turn_id.clone();
         let purpose_bg = purpose.clone();
         let upstream_name = cand.name;
         let model_bg = cand.model.clone();
@@ -308,6 +324,7 @@ pub async fn handle_chat_completions(
             let duration_ms = started.elapsed().as_millis() as u64;
             state_bg.metering.record_chat(
                 &device_id,
+                &turn_id_bg,
                 &purpose_bg,
                 upstream_name,
                 &model_bg,

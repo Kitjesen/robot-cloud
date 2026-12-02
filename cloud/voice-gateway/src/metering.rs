@@ -36,6 +36,7 @@ struct DailyLedgerFile {
 pub struct UsageAuditRecord<'a> {
     pub ts: String,
     pub device_id: &'a str,
+    pub turn_id: &'a str,
     pub channel: &'a str,
     pub purpose: &'a str,
     pub upstream: &'a str,
@@ -145,6 +146,7 @@ impl MeteringStore {
     pub fn record_chat(
         &self,
         device_id: &str,
+        turn_id: &str,
         purpose: &str,
         upstream: &str,
         model: &str,
@@ -189,6 +191,7 @@ impl MeteringStore {
         self.append_audit(&UsageAuditRecord {
             ts: Utc::now().to_rfc3339(),
             device_id,
+            turn_id,
             channel: "chat",
             purpose,
             upstream,
@@ -209,6 +212,7 @@ impl MeteringStore {
     pub fn record_audio_session(
         &self,
         device_id: &str,
+        turn_id: &str,
         channel: Channel,
         upstream: &str,
         model: &str,
@@ -241,6 +245,7 @@ impl MeteringStore {
         self.append_audit(&UsageAuditRecord {
             ts: Utc::now().to_rfc3339(),
             device_id,
+            turn_id,
             channel: channel.as_str(),
             purpose: channel.as_str(),
             upstream,

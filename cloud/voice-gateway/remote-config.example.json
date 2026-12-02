@@ -1,0 +1,25 @@
+{
+  "version": "2026-12-03.1",
+  "global": {
+    "extra_hotwords": [
+      "寅成智能",
+      "小算同学"
+    ],
+    "system_prompt_patch": "",
+    "asr_corrections": {},
+    "feature_flags": {
+      "realtime_s2s": false,
+      "blackbox_telemetry": true
+    }
+  },
+  "devices": {
+    "doso-dog-001": {
+      "extra_hotwords": [
+        "展厅演示区"
+      ],
+      "feature_flags": {
+        "realtime_s2s": true
+      }
+    }
+  }
+}
