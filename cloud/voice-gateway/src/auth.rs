@@ -1,17 +1,37 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, StatusCode};
-use serde::Deserialize;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const SIGNED_TOKEN_PREFIX: &str = "doso1.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Channel {
     Chat,
     Asr,
     Tts,
+    Realtime,
+}
+
+impl Channel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Chat => "chat",
+            Channel::Asr => "asr",
+            Channel::Tts => "tts",
+            Channel::Realtime => "realtime",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -21,16 +41,85 @@ pub struct DevicePolicy {
     pub token: String,
     #[serde(default)]
     pub rpm_limit: Option<u32>,
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
+    #[serde(default)]
+    pub daily_audio_sec_limit: Option<u64>,
     #[serde(default = "default_true")]
     pub allow_chat: bool,
     #[serde(default = "default_true")]
     pub allow_asr: bool,
     #[serde(default = "default_true")]
     pub allow_tts: bool,
+    #[serde(default = "default_true")]
+    pub allow_realtime: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedTokenClaims {
+    pub did: String,
+    pub exp: u64,
+    #[serde(default)]
+    pub rpm: Option<u32>,
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
+    #[serde(default)]
+    pub daily_audio_sec_limit: Option<u64>,
+    #[serde(default = "default_true")]
+    pub allow_chat: bool,
+    #[serde(default = "default_true")]
+    pub allow_asr: bool,
+    #[serde(default = "default_true")]
+    pub allow_tts: bool,
+    #[serde(default = "default_true")]
+    pub allow_realtime: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+pub fn mint_signed_token(secret: &str, claims: &SignedTokenClaims) -> String {
+    let payload_json = serde_json::to_vec(claims).expect("SignedTokenClaims is serializable");
+    let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(payload_b64.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{SIGNED_TOKEN_PREFIX}{payload_b64}.{sig_b64}")
+}
+
+pub fn verify_signed_token(secret: &str, token: &str) -> Result<SignedTokenClaims, AuthError> {
+    let rest = token
+        .strip_prefix(SIGNED_TOKEN_PREFIX)
+        .ok_or_else(|| AuthError::unauthorized("invalid signed token format"))?;
+    let (payload_b64, sig_b64) = rest
+        .split_once('.')
+        .ok_or_else(|| AuthError::unauthorized("malformed signed token"))?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| AuthError::unauthorized("invalid token signature encoding"))?;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(payload_b64.as_bytes());
+    let expected = mac.finalize().into_bytes();
+    if !ct_eq(&sig_bytes, &expected) {
+        return Err(AuthError::unauthorized("invalid token signature"));
+    }
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| AuthError::unauthorized("invalid token payload encoding"))?;
+    let claims: SignedTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| AuthError::unauthorized("invalid token payload JSON"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if claims.exp <= now {
+        return Err(AuthError::unauthorized("device session token expired"));
+    }
+    if claims.did.trim().is_empty() {
+        return Err(AuthError::unauthorized("token missing device id"));
+    }
+    Ok(claims)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +132,8 @@ struct DeviceRegistryFile {
 pub struct AuthenticatedDevice {
     pub device_id: String,
     pub rpm_limit: u32,
+    pub daily_token_limit: Option<u64>,
+    pub daily_audio_sec_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +177,7 @@ struct CachedRegistry {
 pub struct AuthStore {
     registry_path: Option<PathBuf>,
     shared_token: Option<String>,
+    signing_secret: Option<String>,
     default_rpm: u32,
     cache: Mutex<CachedRegistry>,
     rpm_windows: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -95,11 +187,13 @@ impl AuthStore {
     pub fn new(
         registry_path: Option<PathBuf>,
         shared_token: Option<String>,
+        signing_secret: Option<String>,
         default_rpm: u32,
     ) -> Self {
         Self {
             registry_path,
             shared_token,
+            signing_secret,
             default_rpm,
             cache: Mutex::new(CachedRegistry {
                 modified: None,
@@ -116,14 +210,55 @@ impl AuthStore {
     ) -> Result<AuthenticatedDevice, AuthError> {
         let token = extract_bearer_token(headers)
             .ok_or_else(|| AuthError::unauthorized("missing Bearer authorization token"))?;
-        let device_id = headers
+        let header_device_id = headers
             .get("x-device-id")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or("unnamed-device")
-            .to_string();
+            .filter(|v| !v.is_empty());
 
+        // 1. Short-lived HMAC-SHA256 signed device token (`doso1.<payload>.<sig>`)
+        if token.starts_with(SIGNED_TOKEN_PREFIX) {
+            let Some(secret) = self.signing_secret.as_deref() else {
+                return Err(AuthError::unauthorized(
+                    "signed tokens are not enabled on gateway",
+                ));
+            };
+            let claims = verify_signed_token(secret, token)?;
+            if let Some(hdr_did) = header_device_id
+                && hdr_did != claims.did
+            {
+                return Err(AuthError::forbidden("X-Device-Id does not match token"));
+            }
+            // Kill-switch: if device registry lists this device as disabled, reject immediately.
+            if self.registry_path.is_some()
+                && let Ok(devices) = self.load_registry_snapshot()
+                && let Some(policy) = devices.get(&claims.did)
+                && !policy.enabled
+            {
+                return Err(AuthError::forbidden("device revoked in registry"));
+            }
+            let allowed = match channel {
+                Channel::Chat => claims.allow_chat,
+                Channel::Asr => claims.allow_asr,
+                Channel::Tts => claims.allow_tts,
+                Channel::Realtime => claims.allow_realtime,
+            };
+            if !allowed {
+                return Err(AuthError::forbidden(
+                    "channel not permitted by session token",
+                ));
+            }
+            return Ok(AuthenticatedDevice {
+                device_id: claims.did,
+                rpm_limit: claims.rpm.unwrap_or(self.default_rpm),
+                daily_token_limit: claims.daily_token_limit,
+                daily_audio_sec_limit: claims.daily_audio_sec_limit,
+            });
+        }
+
+        let device_id = header_device_id.unwrap_or("unnamed-device").to_string();
+
+        // 2. Per-robot static token registry (`devices.json`, hot-reloaded)
         if self.registry_path.is_some() {
             let devices = self.load_registry_snapshot()?;
             if let Some(policy) = devices.get(&device_id) {
@@ -137,6 +272,7 @@ impl AuthStore {
                     Channel::Chat => policy.allow_chat,
                     Channel::Asr => policy.allow_asr,
                     Channel::Tts => policy.allow_tts,
+                    Channel::Realtime => policy.allow_realtime,
                 };
                 if !allowed {
                     return Err(AuthError::forbidden("channel not permitted for device"));
@@ -144,26 +280,32 @@ impl AuthStore {
                 return Ok(AuthenticatedDevice {
                     device_id,
                     rpm_limit: policy.rpm_limit.unwrap_or(self.default_rpm),
+                    daily_token_limit: policy.daily_token_limit,
+                    daily_audio_sec_limit: policy.daily_audio_sec_limit,
                 });
             }
-            // If registry exists and device is not listed, reject unless explicit shared token matches.
             if let Some(shared) = &self.shared_token
                 && ct_eq(token.as_bytes(), shared.as_bytes())
             {
                 return Ok(AuthenticatedDevice {
                     device_id,
                     rpm_limit: self.default_rpm,
+                    daily_token_limit: None,
+                    daily_audio_sec_limit: None,
                 });
             }
             return Err(AuthError::unauthorized("unknown device or invalid token"));
         }
 
+        // 3. Staging shared token fallback
         if let Some(shared) = &self.shared_token
             && ct_eq(token.as_bytes(), shared.as_bytes())
         {
             return Ok(AuthenticatedDevice {
                 device_id,
                 rpm_limit: self.default_rpm,
+                daily_token_limit: None,
+                daily_audio_sec_limit: None,
             });
         }
 
@@ -229,6 +371,7 @@ struct StreamTrackerInner {
 pub struct AudioStreamLimiter {
     max_asr_per_device: usize,
     max_tts_per_device: usize,
+    max_realtime_per_device: usize,
     max_total_audio: usize,
     inner: Arc<Mutex<StreamTrackerInner>>,
 }
@@ -257,11 +400,13 @@ impl AudioStreamLimiter {
     pub fn new(
         max_asr_per_device: usize,
         max_tts_per_device: usize,
+        max_realtime_per_device: usize,
         max_total_audio: usize,
     ) -> Self {
         Self {
             max_asr_per_device,
             max_tts_per_device,
+            max_realtime_per_device,
             max_total_audio,
             inner: Arc::new(Mutex::new(StreamTrackerInner::default())),
         }
@@ -283,6 +428,7 @@ impl AudioStreamLimiter {
         let per_limit = match channel {
             Channel::Asr => self.max_asr_per_device,
             Channel::Tts => self.max_tts_per_device,
+            Channel::Realtime => self.max_realtime_per_device,
             Channel::Chat => 0,
         };
         let key = (device_id.to_string(), channel);
@@ -301,18 +447,20 @@ impl AudioStreamLimiter {
         })
     }
 
-    pub fn active_counts(&self) -> (usize, usize, usize) {
+    pub fn active_counts(&self) -> (usize, usize, usize, usize) {
         let guard = self.inner.lock().expect("stream tracker mutex poisoned");
         let mut asr = 0usize;
         let mut tts = 0usize;
+        let mut realtime = 0usize;
         for ((_, ch), &cnt) in &guard.per_device {
             match ch {
                 Channel::Asr => asr += cnt,
                 Channel::Tts => tts += cnt,
+                Channel::Realtime => realtime += cnt,
                 Channel::Chat => {}
             }
         }
-        (guard.total_audio, asr, tts)
+        (guard.total_audio, asr, tts, realtime)
     }
 }
 

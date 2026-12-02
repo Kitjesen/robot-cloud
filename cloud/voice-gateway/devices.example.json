@@ -4,9 +4,12 @@
       "enabled": true,
       "token": "replace-with-random-per-robot-token-001",
       "rpm_limit": 60,
+      "daily_token_limit": 500000,
+      "daily_audio_sec_limit": 14400,
       "allow_chat": true,
       "allow_asr": true,
-      "allow_tts": true
+      "allow_tts": true,
+      "allow_realtime": true
     }
   }
 }

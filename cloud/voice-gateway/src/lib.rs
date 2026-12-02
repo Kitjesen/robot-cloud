@@ -1,6 +1,8 @@
 pub mod auth;
 pub mod chat;
 pub mod config;
+pub mod failover;
+pub mod metering;
 pub mod ws_relay;
 
 use std::sync::Arc;
@@ -8,20 +10,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
 use crate::auth::{AudioStreamLimiter, AuthStore};
 use crate::config::VoiceGatewayConfig;
+use crate::failover::CircuitBreakerRegistry;
+use crate::metering::MeteringStore;
 
 #[derive(Default)]
 pub struct GatewayMetrics {
     pub chat_requests: AtomicU64,
+    pub chat_failovers: AtomicU64,
     pub asr_sessions: AtomicU64,
     pub tts_sessions: AtomicU64,
+    pub realtime_sessions: AtomicU64,
     pub auth_rejected: AtomicU64,
     pub rate_limited: AtomicU64,
+    pub budget_blocked: AtomicU64,
     pub upstream_errors: AtomicU64,
 }
 
@@ -29,6 +38,8 @@ pub struct AppState {
     pub config: VoiceGatewayConfig,
     pub auth: AuthStore,
     pub streams: AudioStreamLimiter,
+    pub circuits: CircuitBreakerRegistry,
+    pub metering: MeteringStore,
     pub http_client: reqwest::Client,
     pub metrics: Arc<GatewayMetrics>,
     pub started_at: Instant,
@@ -45,18 +56,28 @@ impl AppState {
         let auth = AuthStore::new(
             config.device_registry_path.clone(),
             config.shared_token.clone(),
+            config.token_signing_secret.clone(),
             config.default_rpm,
         );
         let streams = AudioStreamLimiter::new(
             config.max_asr_per_device,
             config.max_tts_per_device,
+            config.max_realtime_per_device,
             config.max_total_audio_streams,
+        );
+        let circuits = CircuitBreakerRegistry::new(config.cb_failure_threshold, config.cb_cooldown);
+        let metering = MeteringStore::new(
+            config.state_dir.clone(),
+            config.default_daily_tokens,
+            config.default_daily_audio_sec,
         );
 
         Ok(Arc::new(Self {
             config,
             auth,
             streams,
+            circuits,
+            metering,
             http_client,
             metrics: Arc::new(GatewayMetrics::default()),
             started_at: Instant::now(),
@@ -68,50 +89,138 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/voice/healthz", get(healthz))
-        .route("/metrics", get(metrics))
+        .route("/metrics", get(metrics_json))
+        .route("/metrics/prom", get(metrics_prometheus))
         .route("/voice/v1/chat/completions", post(chat::handle_chat_completions))
         .route("/v1/chat/completions", post(chat::handle_chat_completions))
         .route("/voice/v1/asr", get(ws_relay::handle_asr_ws))
         .route("/v1/asr", get(ws_relay::handle_asr_ws))
         .route("/voice/v1/tts", get(ws_relay::handle_tts_ws))
         .route("/v1/tts", get(ws_relay::handle_tts_ws))
+        .route("/voice/v1/realtime", get(ws_relay::handle_realtime_ws))
+        .route("/v1/realtime", get(ws_relay::handle_realtime_ws))
         .with_state(state)
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (active_total, active_asr, active_tts) = state.streams.active_counts();
+    let (active_total, active_asr, active_tts, active_rt) = state.streams.active_counts();
     Json(json!({
         "ok": true,
         "service": "doso-voice-gateway",
+        "version": "v2",
         "uptime_sec": state.started_at.elapsed().as_secs(),
         "upstreams": {
             "chat": state.config.chat_upstream_configured(),
             "asr": state.config.asr_upstream_configured(),
             "tts": state.config.tts_upstream_configured(),
+            "realtime": state.config.realtime_upstream_configured(),
         },
+        "auth": {
+            "device_registry": state.config.device_registry_path.is_some(),
+            "signed_tokens": state.config.token_signing_secret.is_some(),
+            "shared_token": state.config.shared_token.is_some(),
+        },
+        "circuits": state.circuits.snapshot_json(),
         "active_streams": {
             "total": active_total,
             "asr": active_asr,
             "tts": active_tts,
+            "realtime": active_rt,
             "max_total": state.config.max_total_audio_streams,
         }
     }))
 }
 
-async fn metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let (active_total, active_asr, active_tts) = state.streams.active_counts();
+async fn metrics_json(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (active_total, active_asr, active_tts, active_rt) = state.streams.active_counts();
     Json(json!({
         "uptime_sec": state.started_at.elapsed().as_secs(),
         "chat_requests": state.metrics.chat_requests.load(Ordering::Relaxed),
+        "chat_failovers": state.metrics.chat_failovers.load(Ordering::Relaxed),
         "asr_sessions": state.metrics.asr_sessions.load(Ordering::Relaxed),
         "tts_sessions": state.metrics.tts_sessions.load(Ordering::Relaxed),
+        "realtime_sessions": state.metrics.realtime_sessions.load(Ordering::Relaxed),
         "auth_rejected": state.metrics.auth_rejected.load(Ordering::Relaxed),
         "rate_limited": state.metrics.rate_limited.load(Ordering::Relaxed),
+        "budget_blocked": state.metrics.budget_blocked.load(Ordering::Relaxed),
         "upstream_errors": state.metrics.upstream_errors.load(Ordering::Relaxed),
+        "circuits": state.circuits.snapshot_json(),
         "active_streams": {
             "total": active_total,
             "asr": active_asr,
             "tts": active_tts,
-        }
+            "realtime": active_rt,
+        },
+        "daily_usage": state.metering.summary_json(),
     }))
+}
+
+async fn metrics_prometheus(State(state): State<Arc<AppState>>) -> Response {
+    let (active_total, active_asr, active_tts, active_rt) = state.streams.active_counts();
+    let (tokens_today, audio_sec_today, bytes_in_today, bytes_out_today, ttft_avg, ttft_p95) =
+        state.metering.totals_for_prom();
+    let body = format!(
+        concat!(
+            "# TYPE doso_voice_uptime_seconds gauge\n",
+            "doso_voice_uptime_seconds {}\n",
+            "# TYPE doso_voice_chat_requests_total counter\n",
+            "doso_voice_chat_requests_total {}\n",
+            "# TYPE doso_voice_chat_failovers_total counter\n",
+            "doso_voice_chat_failovers_total {}\n",
+            "# TYPE doso_voice_ws_sessions_total counter\n",
+            "doso_voice_ws_sessions_total{{channel=\"asr\"}} {}\n",
+            "doso_voice_ws_sessions_total{{channel=\"tts\"}} {}\n",
+            "doso_voice_ws_sessions_total{{channel=\"realtime\"}} {}\n",
+            "# TYPE doso_voice_rejected_total counter\n",
+            "doso_voice_rejected_total{{reason=\"auth\"}} {}\n",
+            "doso_voice_rejected_total{{reason=\"rate_limit\"}} {}\n",
+            "doso_voice_rejected_total{{reason=\"budget\"}} {}\n",
+            "# TYPE doso_voice_upstream_errors_total counter\n",
+            "doso_voice_upstream_errors_total {}\n",
+            "# TYPE doso_voice_active_audio_streams gauge\n",
+            "doso_voice_active_audio_streams{{channel=\"all\"}} {}\n",
+            "doso_voice_active_audio_streams{{channel=\"asr\"}} {}\n",
+            "doso_voice_active_audio_streams{{channel=\"tts\"}} {}\n",
+            "doso_voice_active_audio_streams{{channel=\"realtime\"}} {}\n",
+            "# TYPE doso_voice_daily_tokens_total gauge\n",
+            "doso_voice_daily_tokens_total {}\n",
+            "# TYPE doso_voice_daily_audio_seconds_total gauge\n",
+            "doso_voice_daily_audio_seconds_total {}\n",
+            "# TYPE doso_voice_daily_bytes_total gauge\n",
+            "doso_voice_daily_bytes_total{{direction=\"in\"}} {}\n",
+            "doso_voice_daily_bytes_total{{direction=\"out\"}} {}\n",
+            "# TYPE doso_voice_chat_ttft_ms gauge\n",
+            "doso_voice_chat_ttft_ms{{stat=\"avg\"}} {}\n",
+            "doso_voice_chat_ttft_ms{{stat=\"p95\"}} {}\n"
+        ),
+        state.started_at.elapsed().as_secs(),
+        state.metrics.chat_requests.load(Ordering::Relaxed),
+        state.metrics.chat_failovers.load(Ordering::Relaxed),
+        state.metrics.asr_sessions.load(Ordering::Relaxed),
+        state.metrics.tts_sessions.load(Ordering::Relaxed),
+        state.metrics.realtime_sessions.load(Ordering::Relaxed),
+        state.metrics.auth_rejected.load(Ordering::Relaxed),
+        state.metrics.rate_limited.load(Ordering::Relaxed),
+        state.metrics.budget_blocked.load(Ordering::Relaxed),
+        state.metrics.upstream_errors.load(Ordering::Relaxed),
+        active_total,
+        active_asr,
+        active_tts,
+        active_rt,
+        tokens_today,
+        audio_sec_today,
+        bytes_in_today,
+        bytes_out_today,
+        ttft_avg,
+        ttft_p95,
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
 }

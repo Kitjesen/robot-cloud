@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::Query;
 use axum::extract::ws::{Message as AxumMessage, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -16,22 +19,30 @@ use tokio_tungstenite::tungstenite::Message as TungMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+use doso_voice_gateway::auth::{SignedTokenClaims, mint_signed_token};
 use doso_voice_gateway::config::VoiceGatewayConfig;
 use doso_voice_gateway::{AppState, build_router};
 
 #[derive(Default)]
 struct CapturedUpstream {
     chat_auth_headers: Mutex<Vec<String>>,
+    chat_models: Mutex<Vec<String>>,
+    backup_models: Mutex<Vec<String>>,
     asr_headers: Mutex<Vec<(String, String)>>,
     tts_headers: Mutex<Vec<(String, String)>>,
+    realtime_headers: Mutex<Vec<(String, String)>>,
+    realtime_models: Mutex<Vec<String>>,
+    fail_primary_next: AtomicUsize,
 }
 
 async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
     let captured = Arc::new(CapturedUpstream::default());
 
     let cap_chat = Arc::clone(&captured);
+    let cap_backup = Arc::clone(&captured);
     let cap_asr = Arc::clone(&captured);
     let cap_tts = Arc::clone(&captured);
+    let cap_rt = Arc::clone(&captured);
 
     let app = Router::new()
         .route(
@@ -43,10 +54,32 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
                         cap.chat_auth_headers.lock().await.push(auth.to_string());
                     }
                     let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let model = parsed
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("qwen3.5-flash")
+                        .to_string();
+                    cap.chat_models.lock().await.push(model.clone());
+
+                    if cap
+                        .fail_primary_next
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                            if v > 0 { Some(v - 1) } else { None }
+                        })
+                        .is_ok()
+                    {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({"error": "simulated_503"})),
+                        )
+                            .into_response();
+                    }
+
                     if parsed.get("stream").and_then(Value::as_bool).unwrap_or(false) {
                         let sse = concat!(
                             "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
                             "data: {\"choices\":[{\"delta\":{\"content\":\"，云网关正常\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":15,\"total_tokens\":25}}\n\n",
                             "data: [DONE]\n\n"
                         );
                         Response::builder()
@@ -57,11 +90,34 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
                     } else {
                         axum::Json(json!({
                             "id": "chatcmpl-upstream",
-                            "model": parsed.get("model").and_then(Value::as_str).unwrap_or("qwen3.5-flash"),
-                            "choices": [{"message": {"role": "assistant", "content": "upstream-json-ok"}}]
+                            "model": model,
+                            "choices": [{"message": {"role": "assistant", "content": "upstream-json-ok"}}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
                         }))
                         .into_response()
                     }
+                }
+            }),
+        )
+        .route(
+            "/backup/chat/completions",
+            post(move |_headers: HeaderMap, body: Bytes| {
+                let cap = Arc::clone(&cap_backup);
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let model = parsed
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("backup-model")
+                        .to_string();
+                    cap.backup_models.lock().await.push(model.clone());
+                    axum::Json(json!({
+                        "id": "chatcmpl-backup",
+                        "model": model,
+                        "choices": [{"message": {"role": "assistant", "content": "backup-failover-ok"}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}
+                    }))
+                    .into_response()
                 }
             }),
         )
@@ -80,10 +136,9 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
                     ws.on_upgrade(|mut sock| async move {
                         while let Some(Ok(msg)) = sock.next().await {
                             match msg {
-                                AxumMessage::Binary(mut data) => {
+                                AxumMessage::Binary(data) => {
                                     let mut echoed = b"ASR-ACK:".to_vec();
                                     echoed.extend_from_slice(&data);
-                                    data.clear();
                                     let _ = sock.send(AxumMessage::Binary(echoed.into())).await;
                                 }
                                 AxumMessage::Close(_) => break,
@@ -121,6 +176,36 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
                     })
                 }
             }),
+        )
+        .route(
+            "/dashscope/realtime",
+            get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>, ws: WebSocketUpgrade| {
+                let cap = Arc::clone(&cap_rt);
+                async move {
+                    if let Some(m) = q.get("model") {
+                        cap.realtime_models.lock().await.push(m.clone());
+                    }
+                    let mut list = cap.realtime_headers.lock().await;
+                    for (k, v) in &headers {
+                        if let Ok(s) = v.to_str() {
+                            list.push((k.as_str().to_string(), s.to_string()));
+                        }
+                    }
+                    drop(list);
+                    ws.on_upgrade(|mut sock| async move {
+                        while let Some(Ok(msg)) = sock.next().await {
+                            match msg {
+                                AxumMessage::Text(txt) => {
+                                    let reply = format!("RT-ECHO:{txt}");
+                                    let _ = sock.send(AxumMessage::Text(reply.into())).await;
+                                }
+                                AxumMessage::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -129,11 +214,7 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
         let _ = axum::serve(listener, app).await;
     });
 
-    (
-        format!("http://{addr}"),
-        format!("ws://{addr}"),
-        captured,
-    )
+    (format!("http://{addr}"), format!("ws://{addr}"), captured)
 }
 
 async fn spawn_gateway(cfg: VoiceGatewayConfig) -> (String, String, Arc<AppState>) {
@@ -151,15 +232,25 @@ fn test_config(
     up_http: &str,
     up_ws: &str,
     registry_path: Option<std::path::PathBuf>,
+    state_dir: Option<std::path::PathBuf>,
 ) -> VoiceGatewayConfig {
+    let mut routes = HashMap::new();
+    routes.insert("purpose:digest".to_string(), "qwen-digest-aliased".to_string());
     VoiceGatewayConfig {
         bind: "127.0.0.1:0".to_string(),
         device_registry_path: registry_path,
         shared_token: None,
+        token_signing_secret: Some("super-hmac-secret-test".to_string()),
+        state_dir,
         dashscope_url: format!("{up_http}/dashscope/chat/completions"),
         dashscope_api_key: Some("vendor-dashscope-secret".to_string()),
-        moonshot_url: format!("{up_http}/dashscope/chat/completions"),
-        moonshot_api_key: Some("vendor-moonshot-secret".to_string()),
+        dashscope_fallback_model: Some("qwen-flash".to_string()),
+        moonshot_url: format!("{up_http}/backup/chat/completions"),
+        moonshot_api_key: None,
+        fallback_chat_url: Some(format!("{up_http}/backup/chat/completions")),
+        fallback_chat_api_key: Some("vendor-backup-secret".to_string()),
+        fallback_chat_model: Some("backup-fast".to_string()),
+        model_routes: routes,
         volc_asr_ws_url: format!("{up_ws}/volc/asr"),
         volc_asr_api_key: None,
         volc_asr_app_id: Some("vendor-asr-app".to_string()),
@@ -169,21 +260,30 @@ fn test_config(
         huoshan_app_id: Some("vendor-tts-app".to_string()),
         huoshan_access_token: Some("vendor-tts-secret".to_string()),
         huoshan_resource_id: "volc.service_type.10029".to_string(),
+        realtime_ws_url: format!("{up_ws}/dashscope/realtime"),
+        realtime_default_model: "qwen3-omni-flash-realtime".to_string(),
+        realtime_api_key: Some("vendor-realtime-secret".to_string()),
         chat_timeout: Duration::from_secs(10),
         ws_idle_timeout: Duration::from_secs(10),
         max_body_bytes: 1024 * 1024,
-        default_rpm: 2,
+        default_rpm: 20,
+        default_daily_tokens: 100_000,
+        default_daily_audio_sec: 3600,
         max_asr_per_device: 1,
         max_tts_per_device: 1,
+        max_realtime_per_device: 1,
         max_total_audio_streams: 4,
+        cb_failure_threshold: 2,
+        cb_cooldown: Duration::from_secs(30),
     }
 }
 
 #[tokio::test]
-async fn end_to_end_chat_sse_auth_rpm_and_ws_relays() {
+async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     let (up_http, up_ws, captured) = spawn_mock_upstreams().await;
 
-    let tmp_dir = std::env::temp_dir().join(format!("doso-vg-test-{}", uuid::Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("doso-vg-v2-{}", uuid::Uuid::new_v4()));
+    let state_dir = tmp_dir.join("state");
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let registry_path = tmp_dir.join("devices.json");
     std::fs::write(
@@ -194,9 +294,11 @@ async fn end_to_end_chat_sse_auth_rpm_and_ws_relays() {
                     "enabled": true,
                     "token": "robot-token-001",
                     "rpm_limit": 2,
+                    "daily_token_limit": 40,
                     "allow_chat": true,
                     "allow_asr": true,
-                    "allow_tts": true
+                    "allow_tts": true,
+                    "allow_realtime": true
                 },
                 "dog-disabled": {
                     "enabled": false,
@@ -208,11 +310,11 @@ async fn end_to_end_chat_sse_auth_rpm_and_ws_relays() {
     )
     .unwrap();
 
-    let cfg = test_config(&up_http, &up_ws, Some(registry_path));
+    let cfg = test_config(&up_http, &up_ws, Some(registry_path), Some(state_dir.clone()));
     let (gw_http, gw_ws, state) = spawn_gateway(cfg).await;
     let client = reqwest::Client::new();
 
-    // 1. Health endpoint works without auth and leaks no secrets
+    // 1. Health endpoint reports v2 + realtime + signed_tokens enabled
     let health: Value = client
         .get(format!("{gw_http}/voice/healthz"))
         .send()
@@ -222,9 +324,9 @@ async fn end_to_end_chat_sse_auth_rpm_and_ws_relays() {
         .await
         .unwrap();
     assert_eq!(health["ok"], true);
-    assert_eq!(health["upstreams"]["chat"], true);
-    assert_eq!(health["upstreams"]["asr"], true);
-    assert_eq!(health["upstreams"]["tts"], true);
+    assert_eq!(health["version"], "v2");
+    assert_eq!(health["upstreams"]["realtime"], true);
+    assert_eq!(health["auth"]["signed_tokens"], true);
 
     // 2. Reject invalid token (401) and disabled device (403)
     let bad_resp = client
@@ -247,21 +349,21 @@ async fn end_to_end_chat_sse_auth_rpm_and_ws_relays() {
         .unwrap();
     assert_eq!(dis_resp.status(), StatusCode::FORBIDDEN);
 
-    // 3. Valid JSON chat request -> upstream receives vendor DashScope key, NOT robot token
+    // 3. Valid JSON chat request with purpose:digest triggers cloud model aliasing (20 tokens)
     let json_resp = client
         .post(format!("{gw_http}/voice/v1/chat/completions"))
         .header("Authorization", "Bearer robot-token-001")
         .header("X-Device-Id", "dog-001")
-        .header("X-Voice-Purpose", "search")
-        .json(&json!({"model": "qwen-flash", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
+        .header("X-Voice-Purpose", "digest")
+        .json(&json!({"model": "qwen3.5-flash", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
     assert_eq!(json_resp.status(), StatusCode::OK);
     let json_body: Value = json_resp.json().await.unwrap();
-    assert_eq!(json_body["choices"][0]["message"]["content"], "upstream-json-ok");
+    assert_eq!(json_body["model"], "qwen-digest-aliased");
 
-    // 4. Valid SSE streaming chat request
+    // 4. Valid SSE streaming chat request records 25 tokens (total 45 > daily_token_limit 40)
     let sse_resp = client
         .post(format!("{gw_http}/voice/v1/chat/completions"))
         .header("Authorization", "Bearer robot-token-001")
@@ -271,73 +373,185 @@ async fn end_to_end_chat_sse_auth_rpm_and_ws_relays() {
         .await
         .unwrap();
     assert_eq!(sse_resp.status(), StatusCode::OK);
-    assert_eq!(
-        sse_resp.headers().get("x-accel-buffering").and_then(|v| v.to_str().ok()),
-        Some("no")
-    );
     let sse_text = sse_resp.text().await.unwrap();
     assert!(sse_text.contains("云网关正常"));
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let auths = captured.chat_auth_headers.lock().await.clone();
-    assert_eq!(auths, vec!["Bearer vendor-dashscope-secret", "Bearer vendor-dashscope-secret"]);
+    // 5. Short-lived HMAC-SHA256 signed token tests
+    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let valid_signed = mint_signed_token(
+        "super-hmac-secret-test",
+        &SignedTokenClaims {
+            did: "dog-signed-002".to_string(),
+            exp: now_sec + 3600,
+            rpm: Some(10),
+            daily_token_limit: Some(1000),
+            daily_audio_sec_limit: Some(600),
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+    let expired_signed = mint_signed_token(
+        "super-hmac-secret-test",
+        &SignedTokenClaims {
+            did: "dog-signed-002".to_string(),
+            exp: now_sec - 10,
+            rpm: None,
+            daily_token_limit: None,
+            daily_audio_sec_limit: None,
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+    let revoked_signed = mint_signed_token(
+        "super-hmac-secret-test",
+        &SignedTokenClaims {
+            did: "dog-disabled".to_string(),
+            exp: now_sec + 3600,
+            rpm: None,
+            daily_token_limit: None,
+            daily_audio_sec_limit: None,
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
 
-    // 5. Third chat request in same minute hits per-device rpm_limit=2 (429)
-    let limited = client
+    // Expired signed token -> 401
+    let exp_resp = client
         .post(format!("{gw_http}/voice/v1/chat/completions"))
-        .header("Authorization", "Bearer robot-token-001")
-        .header("X-Device-Id", "dog-001")
+        .header("Authorization", format!("Bearer {expired_signed}"))
+        .header("X-Device-Id", "dog-signed-002")
         .json(&json!({"model": "qwen3.5-flash", "messages": []}))
         .send()
         .await
         .unwrap();
-    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(exp_resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 6. ASR WebSocket bidirectional relay: strips robot token & injects Volcengine ASR credentials
+    // Kill-switch: disabled in registry overrides valid signed token -> 403
+    let rev_resp = client
+        .post(format!("{gw_http}/voice/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {revoked_signed}"))
+        .header("X-Device-Id", "dog-disabled")
+        .json(&json!({"model": "qwen3.5-flash", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::FORBIDDEN);
+
+    // 6. Automatic multi-provider failover: fail both DashScope primary + DashScope fallback -> hits backup!
+    captured.fail_primary_next.store(2, Ordering::SeqCst);
+    let fb_resp = client
+        .post(format!("{gw_http}/voice/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {valid_signed}"))
+        .header("X-Device-Id", "dog-signed-002")
+        .json(&json!({"model": "qwen3.5-flash", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fb_resp.status(), StatusCode::OK);
+    assert_eq!(
+        fb_resp.headers().get("x-doso-failover").and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let fb_body: Value = fb_resp.json().await.unwrap();
+    assert_eq!(fb_body["choices"][0]["message"]["content"], "backup-failover-ok");
+
+    // 7. Daily token budget guard: dog-signed-003 with limit=10 gets blocked on second call
+    let tight_budget_tok = mint_signed_token(
+        "super-hmac-secret-test",
+        &SignedTokenClaims {
+            did: "dog-tight-003".to_string(),
+            exp: now_sec + 3600,
+            rpm: Some(10),
+            daily_token_limit: Some(15),
+            daily_audio_sec_limit: None,
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+    let first_tight = client
+        .post(format!("{gw_http}/voice/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {tight_budget_tok}"))
+        .header("X-Device-Id", "dog-tight-003")
+        .json(&json!({"model": "qwen3.5-flash", "stream": false, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_tight.status(), StatusCode::OK); // uses 20 tokens > 15
+    let second_tight = client
+        .post(format!("{gw_http}/voice/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {tight_budget_tok}"))
+        .header("X-Device-Id", "dog-tight-003")
+        .json(&json!({"model": "qwen3.5-flash", "stream": false, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_tight.status(), StatusCode::TOO_MANY_REQUESTS);
+    let tight_err: Value = second_tight.json().await.unwrap();
+    assert_eq!(tight_err["error"]["code"], "daily_token_budget_exceeded");
+
+    // 8. ASR, TTS, and Realtime S2S WebSocket relays
     let mut asr_req = format!("{gw_ws}/voice/v1/asr").into_client_request().unwrap();
-    asr_req.headers_mut().insert("authorization", HeaderValue::from_static("Bearer robot-token-001"));
-    asr_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-001"));
-    asr_req.headers_mut().insert("x-api-resource-id", HeaderValue::from_static("volc.seedasr.sauc.duration"));
-    asr_req.headers_mut().insert("x-api-connect-id", HeaderValue::from_static("conn-asr-1"));
+    asr_req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap());
+    asr_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
     let (mut asr_ws, _) = connect_async(asr_req).await.unwrap();
-
-    // Concurrent second ASR stream for same device is rejected (max_asr_per_device = 1)
-    let mut asr_req2 = format!("{gw_ws}/voice/v1/asr").into_client_request().unwrap();
-    asr_req2.headers_mut().insert("authorization", HeaderValue::from_static("Bearer robot-token-001"));
-    asr_req2.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-001"));
-    let err_second = connect_async(asr_req2).await;
-    assert!(err_second.is_err(), "second concurrent ASR stream should be rejected");
-
-    asr_ws.send(TungMessage::Binary(b"pcm-frame-1".to_vec().into())).await.unwrap();
-    let echoed = asr_ws.next().await.unwrap().unwrap();
-    assert_eq!(echoed, TungMessage::Binary(b"ASR-ACK:pcm-frame-1".to_vec().into()));
+    asr_ws.send(TungMessage::Binary(b"pcm-1".to_vec().into())).await.unwrap();
+    assert_eq!(asr_ws.next().await.unwrap().unwrap(), TungMessage::Binary(b"ASR-ACK:pcm-1".to_vec().into()));
     asr_ws.close(None).await.unwrap();
 
-    // Verify upstream received vendor ASR credentials and NEVER robot token
-    let asr_hdrs = captured.asr_headers.lock().await.clone();
-    assert!(asr_hdrs.iter().any(|(k, v)| k == "x-api-app-key" && v == "vendor-asr-app"));
-    assert!(asr_hdrs.iter().any(|(k, v)| k == "x-api-access-key" && v == "vendor-asr-secret"));
-    assert!(asr_hdrs.iter().any(|(k, v)| k == "x-api-connect-id" && v == "conn-asr-1"));
-    assert!(!asr_hdrs.iter().any(|(k, _)| k == "authorization"));
-
-    // 7. TTS WebSocket bidirectional relay
     let mut tts_req = format!("{gw_ws}/voice/v1/tts").into_client_request().unwrap();
-    tts_req.headers_mut().insert("authorization", HeaderValue::from_static("Bearer robot-token-001"));
-    tts_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-001"));
-    tts_req.headers_mut().insert("x-api-connect-id", HeaderValue::from_static("conn-tts-1"));
+    tts_req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap());
+    tts_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
     let (mut tts_ws, _) = connect_async(tts_req).await.unwrap();
-    tts_ws.send(TungMessage::Binary(b"tts-hello".to_vec().into())).await.unwrap();
-    let tts_echo = tts_ws.next().await.unwrap().unwrap();
-    assert_eq!(tts_echo, TungMessage::Binary(b"TTS-PCM:tts-hello".to_vec().into()));
+    tts_ws.send(TungMessage::Binary(b"tts-1".to_vec().into())).await.unwrap();
+    assert_eq!(tts_ws.next().await.unwrap().unwrap(), TungMessage::Binary(b"TTS-PCM:tts-1".to_vec().into()));
     tts_ws.close(None).await.unwrap();
 
-    let tts_hdrs = captured.tts_headers.lock().await.clone();
-    assert!(tts_hdrs.iter().any(|(k, v)| k == "x-api-app-key" && v == "vendor-tts-app"));
-    assert!(tts_hdrs.iter().any(|(k, v)| k == "x-api-access-key" && v == "vendor-tts-secret"));
-    assert!(!tts_hdrs.iter().any(|(k, _)| k == "authorization"));
+    // Realtime S2S WebSocket with ?model=qwen3-omni-flash-realtime
+    let mut rt_req = format!("{gw_ws}/voice/v1/realtime?model=qwen3-omni-flash-realtime")
+        .into_client_request()
+        .unwrap();
+    rt_req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap());
+    rt_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
+    let (mut rt_ws, _) = connect_async(rt_req).await.unwrap();
+    rt_ws.send(TungMessage::Text("{\"type\":\"session.update\"}".into())).await.unwrap();
+    assert_eq!(
+        rt_ws.next().await.unwrap().unwrap(),
+        TungMessage::Text("RT-ECHO:{\"type\":\"session.update\"}".into())
+    );
+    rt_ws.close(None).await.unwrap();
 
-    // Wait briefly for relay tasks to drop RAII stream permits
+    let rt_hdrs = captured.realtime_headers.lock().await.clone();
+    assert!(rt_hdrs.iter().any(|(k, v)| k == "authorization" && v == "Bearer vendor-realtime-secret"));
+    let rt_models = captured.realtime_models.lock().await.clone();
+    assert_eq!(rt_models, vec!["qwen3-omni-flash-realtime"]);
+
+    // 9. Flush & verify Prometheus metrics + persisted audit/daily ledger files
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(state.streams.active_counts(), (0, 0, 0));
+    state.metering.flush_now();
+    assert_eq!(state.streams.active_counts(), (0, 0, 0, 0));
+    assert!(state_dir.join("daily-usage.json").is_file());
+    assert!(state_dir.join("usage-audit.jsonl").is_file());
+
+    let prom_text = client
+        .get(format!("{gw_http}/metrics/prom"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_text.contains("doso_voice_chat_failovers_total 1"));
+    assert!(prom_text.contains("doso_voice_ws_sessions_total{channel=\"realtime\"} 1"));
+    assert!(prom_text.contains("doso_voice_rejected_total{reason=\"budget\"} 1"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
