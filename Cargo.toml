@@ -1,5 +1,5 @@
 [workspace]
-members = ["shared", "robot", "ota", "robot-authorizer", "cloud/release", "cloud/gateway", "cloud/media", "cloud/telemetry", "tools/lab"]
+members = ["shared", "robot", "ota", "robot-authorizer", "cloud/release", "cloud/gateway", "cloud/voice-gateway", "cloud/media", "cloud/telemetry", "tools/lab"]
 resolver = "2"
 
 [workspace.package]

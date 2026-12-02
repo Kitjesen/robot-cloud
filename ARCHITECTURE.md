@@ -12,6 +12,7 @@
 | --- | --- |
 | `robot/` | 机器狗 Linux 主机上的 `doso-cloud-link`，主动连接云端，按请求或有效短期许可只读本地 Brainstem |
 | `cloud/gateway/` | 云服务器上的 `doso-cloud-gateway`，ECS 内部 HTTP 服务，发起 MQTT 查询并校验回复 |
+| `cloud/voice-gateway/` | 云服务器上的 `doso-voice-gateway`（默认 `127.0.0.1:8150`），统一代理机端 `doso-voice` 的 LLM/VLM/搜索 HTTP+SSE 与火山 ASR/TTS WebSocket，收敛第三方密钥并执行按设备鉴权/限流/音频并发保护 |
 | `shared/` | 消息类型、签名、期限、TLS 与状态字段定义，编译进两端 |
 | `cloud/broker/` | 云服务器上的 Mosquitto 2.1.x 配置与主题 ACL 模板 |
 | `tools/deploy/` | 运维部署时使用的 ECS/机器狗安装脚本、Nginx 模板与历史部署记录 |

@@ -1,0 +1,12 @@
+{
+  "devices": {
+    "doso-dog-001": {
+      "enabled": true,
+      "token": "replace-with-random-per-robot-token-001",
+      "rpm_limit": 60,
+      "allow_chat": true,
+      "allow_asr": true,
+      "allow_tts": true
+    }
+  }
+}
