@@ -1,0 +1,14 @@
+{
+  "boardId": "rk3588",
+  "soc": "Rockchip RK3588",
+  "arch": "aarch64",
+  "hardwareRevision": "rk3588",
+  "compatibleHardwareRevisions": [
+    "rk3588",
+    "arm64-universal"
+  ],
+  "canInterface": "can0",
+  "audioDevice": "usb-esp32-audio",
+  "systemSlotBackend": "userspace-only",
+  "notes": "Incoming mass-production mainboard (Rockchip RK3588 4x Cortex-A76 + 4x Cortex-A55, SocketCAN can0..can3 via native/MCP2518FD SPI or USB-CAN, RT loop pinned to Cortex-A76 big cores 6,7, ESP32 USB audio with optional onboard I2S codec). Defaults to 'userspace-only' slot backend during bring-up; prepared for OS-level 'rauc' or 'uboot-ab' A/B rootfs switching."
+}

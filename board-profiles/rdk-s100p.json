@@ -1,0 +1,14 @@
+{
+  "boardId": "rdk-s100p",
+  "soc": "Horizon RDK S100P",
+  "arch": "aarch64",
+  "hardwareRevision": "rdk-s100p",
+  "compatibleHardwareRevisions": [
+    "rdk-s100p",
+    "arm64-universal"
+  ],
+  "canInterface": "can0",
+  "audioDevice": "usb-esp32-audio",
+  "systemSlotBackend": "userspace-only",
+  "notes": "Current production development board (RDK S100P, 4-channel SocketCAN FR=can0/RR=can1/FL=can2/RL=can3, RT loop CPUs 4,5, ESP32 USB voice front-end). Uses userspace A/B symlink slots today; OS-level A/B backends ('rauc' or 'uboot-ab') plug into SystemSlotBackend without manifest changes."
+}
