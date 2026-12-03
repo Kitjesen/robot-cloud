@@ -254,7 +254,7 @@ pub async fn handle_chat_completions(
 
         if !stream_requested {
             let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
-            let (pt, ct, tt) = extract_usage_from_json(&resp_bytes);
+            let (pt, cached_t, ct, tt) = extract_usage_from_json(&resp_bytes);
             let duration_ms = started.elapsed().as_millis() as u64;
             state.metering.record_chat(
                 &device.device_id,
@@ -266,6 +266,7 @@ pub async fn handle_chat_completions(
                 Some(duration_ms),
                 duration_ms,
                 pt,
+                cached_t,
                 ct,
                 tt,
                 bytes_in,
@@ -293,6 +294,7 @@ pub async fn handle_chat_completions(
             let mut bytes_out = 0u64;
             let mut line_buf = String::new();
             let mut prompt_tokens = 0u64;
+            let mut cached_tokens = 0u64;
             let mut completion_tokens = 0u64;
             let mut total_tokens = 0u64;
 
@@ -307,6 +309,7 @@ pub async fn handle_chat_completions(
                             &chunk,
                             &mut line_buf,
                             &mut prompt_tokens,
+                            &mut cached_tokens,
                             &mut completion_tokens,
                             &mut total_tokens,
                         );
@@ -332,6 +335,7 @@ pub async fn handle_chat_completions(
                 ttft_ms,
                 duration_ms,
                 prompt_tokens,
+                cached_tokens,
                 completion_tokens,
                 total_tokens,
                 bytes_in,
@@ -465,21 +469,28 @@ fn serialize_for_candidate(base: &Value, model: &str) -> Result<Bytes, serde_jso
     serde_json::to_vec(&cloned).map(Bytes::from)
 }
 
-fn extract_usage_from_json(raw: &[u8]) -> (u64, u64, u64) {
+fn extract_usage_from_json(raw: &[u8]) -> (u64, u64, u64, u64) {
     let Ok(val) = serde_json::from_slice::<Value>(raw) else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
     extract_usage_from_value(&val)
 }
 
-fn extract_usage_from_value(val: &Value) -> (u64, u64, u64) {
+fn extract_usage_from_value(val: &Value) -> (u64, u64, u64, u64) {
     let Some(usage) = val.get("usage").and_then(Value::as_object) else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
     let pt = usage
         .get("prompt_tokens")
         .or_else(|| usage.get("input_tokens"))
         .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached_t = usage
+        .get("prompt_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
         .unwrap_or(0);
     let ct = usage
         .get("completion_tokens")
@@ -490,13 +501,14 @@ fn extract_usage_from_value(val: &Value) -> (u64, u64, u64) {
         .get("total_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| pt.saturating_add(ct));
-    (pt, ct, tt)
+    (pt, cached_t, ct, tt)
 }
 
 fn scan_sse_usage(
     chunk: &[u8],
     line_buf: &mut String,
     prompt_tokens: &mut u64,
+    cached_tokens: &mut u64,
     completion_tokens: &mut u64,
     total_tokens: &mut u64,
 ) {
@@ -511,9 +523,10 @@ fn scan_sse_usage(
                 continue;
             }
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                let (pt, ct, tt) = extract_usage_from_value(&val);
+                let (pt, cached_t, ct, tt) = extract_usage_from_value(&val);
                 if tt > 0 || pt > 0 || ct > 0 {
                     *prompt_tokens = pt;
+                    *cached_tokens = cached_t;
                     *completion_tokens = ct;
                     *total_tokens = tt;
                 }

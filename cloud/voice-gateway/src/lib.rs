@@ -63,6 +63,7 @@ impl AppState {
             config.device_registry_path.clone(),
             config.shared_token.clone(),
             config.token_signing_secret.clone(),
+            config.token_signing_keys.clone(),
             config.default_rpm,
         );
         let streams = AudioStreamLimiter::new(
@@ -129,7 +130,8 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "auth": {
             "device_registry": state.config.device_registry_path.is_some(),
-            "signed_tokens": state.config.token_signing_secret.is_some(),
+            "signed_tokens": state.auth.signing_key_count() > 0,
+            "active_signing_keys": state.auth.signing_key_count(),
             "shared_token": state.config.shared_token.is_some(),
         },
         "circuits": state.circuits.snapshot_json(),
@@ -171,8 +173,15 @@ async fn metrics_json(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn metrics_prometheus(State(state): State<Arc<AppState>>) -> Response {
     let (active_total, active_asr, active_tts, active_rt) = state.streams.active_counts();
-    let (tokens_today, audio_sec_today, bytes_in_today, bytes_out_today, ttft_avg, ttft_p95) =
-        state.metering.totals_for_prom();
+    let (
+        tokens_today,
+        cached_tokens_today,
+        audio_sec_today,
+        bytes_in_today,
+        bytes_out_today,
+        ttft_avg,
+        ttft_p95,
+    ) = state.metering.totals_for_prom();
     let body = format!(
         concat!(
             "# TYPE doso_voice_uptime_seconds gauge\n",
@@ -198,6 +207,8 @@ async fn metrics_prometheus(State(state): State<Arc<AppState>>) -> Response {
             "doso_voice_active_audio_streams{{channel=\"realtime\"}} {}\n",
             "# TYPE doso_voice_daily_tokens_total gauge\n",
             "doso_voice_daily_tokens_total {}\n",
+            "# TYPE doso_voice_daily_cached_tokens_total gauge\n",
+            "doso_voice_daily_cached_tokens_total {}\n",
             "# TYPE doso_voice_daily_audio_seconds_total gauge\n",
             "doso_voice_daily_audio_seconds_total {}\n",
             "# TYPE doso_voice_daily_bytes_total gauge\n",
@@ -226,6 +237,7 @@ async fn metrics_prometheus(State(state): State<Arc<AppState>>) -> Response {
         active_tts,
         active_rt,
         tokens_today,
+        cached_tokens_today,
         audio_sec_today,
         bytes_in_today,
         bytes_out_today,

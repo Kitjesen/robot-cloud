@@ -59,6 +59,8 @@ pub struct DevicePolicy {
 pub struct SignedTokenClaims {
     pub did: String,
     pub exp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
     #[serde(default)]
     pub rpm: Option<u32>,
     #[serde(default)]
@@ -89,6 +91,20 @@ pub fn mint_signed_token(secret: &str, claims: &SignedTokenClaims) -> String {
 }
 
 pub fn verify_signed_token(secret: &str, token: &str) -> Result<SignedTokenClaims, AuthError> {
+    let mut keys = HashMap::new();
+    keys.insert("default".to_string(), secret.to_string());
+    verify_signed_token_with_keys(&keys, token)
+}
+
+pub fn verify_signed_token_with_keys(
+    keys: &HashMap<String, String>,
+    token: &str,
+) -> Result<SignedTokenClaims, AuthError> {
+    if keys.is_empty() {
+        return Err(AuthError::unauthorized(
+            "signed tokens are not enabled on gateway",
+        ));
+    }
     let rest = token
         .strip_prefix(SIGNED_TOKEN_PREFIX)
         .ok_or_else(|| AuthError::unauthorized("invalid signed token format"))?;
@@ -98,17 +114,25 @@ pub fn verify_signed_token(secret: &str, token: &str) -> Result<SignedTokenClaim
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| AuthError::unauthorized("invalid token signature encoding"))?;
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
-    mac.update(payload_b64.as_bytes());
-    let expected = mac.finalize().into_bytes();
-    if !ct_eq(&sig_bytes, &expected) {
-        return Err(AuthError::unauthorized("invalid token signature"));
-    }
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|_| AuthError::unauthorized("invalid token payload encoding"))?;
     let claims: SignedTokenClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| AuthError::unauthorized("invalid token payload JSON"))?;
+
+    // Dual-key smooth rotation: check explicit `kid` first when present; otherwise verify across active keys.
+    let sig_ok = if let Some(kid) = claims.kid.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        keys.get(kid)
+            .map(|secret| verify_hmac(secret, payload_b64, &sig_bytes))
+            .unwrap_or(false)
+    } else {
+        keys.values()
+            .any(|secret| verify_hmac(secret, payload_b64, &sig_bytes))
+    };
+    if !sig_ok {
+        return Err(AuthError::unauthorized("invalid token signature"));
+    }
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -120,6 +144,13 @@ pub fn verify_signed_token(secret: &str, token: &str) -> Result<SignedTokenClaim
         return Err(AuthError::unauthorized("token missing device id"));
     }
     Ok(claims)
+}
+
+fn verify_hmac(secret: &str, payload_b64: &str, sig_bytes: &[u8]) -> bool {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(payload_b64.as_bytes());
+    let expected = mac.finalize().into_bytes();
+    ct_eq(sig_bytes, &expected)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,7 +208,7 @@ struct CachedRegistry {
 pub struct AuthStore {
     registry_path: Option<PathBuf>,
     shared_token: Option<String>,
-    signing_secret: Option<String>,
+    signing_keys: HashMap<String, String>,
     default_rpm: u32,
     cache: Mutex<CachedRegistry>,
     rpm_windows: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -188,12 +219,17 @@ impl AuthStore {
         registry_path: Option<PathBuf>,
         shared_token: Option<String>,
         signing_secret: Option<String>,
+        signing_keys: HashMap<String, String>,
         default_rpm: u32,
     ) -> Self {
+        let mut merged_keys = signing_keys;
+        if let Some(secret) = signing_secret {
+            merged_keys.entry("default".to_string()).or_insert(secret);
+        }
         Self {
             registry_path,
             shared_token,
-            signing_secret,
+            signing_keys: merged_keys,
             default_rpm,
             cache: Mutex::new(CachedRegistry {
                 modified: None,
@@ -201,6 +237,10 @@ impl AuthStore {
             }),
             rpm_windows: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn signing_key_count(&self) -> usize {
+        self.signing_keys.len()
     }
 
     pub fn authenticate(
@@ -218,12 +258,7 @@ impl AuthStore {
 
         // 1. Short-lived HMAC-SHA256 signed device token (`doso1.<payload>.<sig>`)
         if token.starts_with(SIGNED_TOKEN_PREFIX) {
-            let Some(secret) = self.signing_secret.as_deref() else {
-                return Err(AuthError::unauthorized(
-                    "signed tokens are not enabled on gateway",
-                ));
-            };
-            let claims = verify_signed_token(secret, token)?;
+            let claims = verify_signed_token_with_keys(&self.signing_keys, token)?;
             if let Some(hdr_did) = header_device_id
                 && hdr_did != claims.did
             {
