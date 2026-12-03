@@ -91,6 +91,8 @@ struct InstallQuery {
 #[serde(rename_all = "camelCase")]
 struct StatusResponse {
     profile: crate::DeviceProfile,
+    board_profile: crate::BoardProfile,
+    system_slot: crate::SystemSlotStatus,
     job: Option<crate::Job>,
     lan_direct_ota: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,10 +351,12 @@ async fn process_health(State(state): State<ApiState>) -> Response {
 }
 
 async fn status(State(state): State<ApiState>) -> Response {
-    let (profile, job_res, checker, min_vbus_v) = {
+    let (profile, board_profile, system_slot, job_res, checker, min_vbus_v) = {
         let updater = state.updater.lock().await;
         (
             updater.profile(),
+            updater.board_profile().clone(),
+            updater.system_slot_status(),
             updater.job(),
             updater.safety_checker(),
             updater.config().min_vbus_v,
@@ -376,6 +380,8 @@ async fn status(State(state): State<ApiState>) -> Response {
         StatusCode::OK,
         Json(StatusResponse {
             profile,
+            board_profile,
+            system_slot,
             job,
             lan_direct_ota: state.lan_signed_only,
             safety: Some(safety),
@@ -864,13 +870,25 @@ fn spawn_post_install_health_verifier(
         let timeout_ms = job.manifest.rollback_policy.health_timeout_ms;
         let poll_interval = Duration::from_millis(200);
         if is_non_brainstem_component {
+            let comp = job.manifest.component.as_deref().unwrap_or("");
             if let Some(ref url) = job.manifest.health_url {
-                let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                let comp_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                    url.clone(),
+                    comp,
+                    Some(&job.manifest.version),
+                ));
+                let rollback_ver = (job.last_known_good_version != "0.0.0")
+                    .then_some(job.last_known_good_version.as_str());
+                let rollback_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                    url.clone(),
+                    comp,
+                    rollback_ver,
+                ));
                 let _ = crate::cloud::run_unlocked_health_and_rollback(
                     &updater,
                     comp_checker,
+                    Some(rollback_checker),
                     None,
-                    "",
                     &job.job_id,
                     timeout_ms,
                     poll_interval,
@@ -885,7 +903,7 @@ fn spawn_post_install_health_verifier(
                 &updater,
                 checker,
                 None,
-                "",
+                None,
                 &job.job_id,
                 timeout_ms,
                 poll_interval,
@@ -2265,5 +2283,54 @@ mod tests {
 
         srv.abort();
         h_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_and_inspect_expose_board_profile_and_system_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[88; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        {
+            let mut guard = updater.lock().await;
+            let mut rk = crate::BoardProfile::rk3588();
+            rk.system_slot_backend = crate::SystemSlotBackendKind::Rauc;
+            rk.compatible_hardware_revisions = vec![
+                "rk3588".into(),
+                "rk3588-evt".into(),
+                "arm64-universal".into(),
+            ];
+            guard.set_board_profile(rk);
+            let inspect = serde_json::to_value(guard.inspect_output()).unwrap();
+            assert_eq!(inspect["deviceId"], "d-auth");
+            assert_eq!(inspect["boardProfile"]["boardId"], "rk3588");
+            assert_eq!(inspect["boardProfile"]["systemSlotBackend"], "rauc");
+            assert_eq!(inspect["systemSlot"]["backend"], "rauc");
+            assert_eq!(inspect["systemSlot"]["osAbSupported"], true);
+        }
+
+        let app = build_router(updater, Some("tok".into()), None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let st: serde_json::Value = client
+            .get(format!("http://{addr}/v1/ota/status"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["boardProfile"]["boardId"], "rk3588");
+        assert_eq!(st["boardProfile"]["soc"], "RK3588");
+        assert_eq!(st["boardProfile"]["systemSlotBackend"], "rauc");
+        assert_eq!(st["systemSlot"]["backend"], "rauc");
+        assert_eq!(st["systemSlot"]["osAbSupported"], true);
+
+        srv.abort();
     }
 }

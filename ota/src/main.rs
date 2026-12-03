@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use doso_ota::{
-    CloudPollConfig, DEFAULT_KEEP_HISTORY, DEFAULT_MIN_VBUS_V, DEFAULT_OTA_UNIT,
+    BoardProfile, CloudPollConfig, DEFAULT_KEEP_HISTORY, DEFAULT_MIN_VBUS_V, DEFAULT_OTA_UNIT,
     HttpSafetyPreCheck, ServerOptions, SystemHealthCheck, Updater, UpdaterConfig,
     serve_with_options,
 };
@@ -63,12 +63,15 @@ async fn main() -> Result<()> {
         .unwrap_or(DEFAULT_MIN_VBUS_V);
     let ota_unit = env_str_opt("DOSO_OTA_UNIT").unwrap_or_else(|| DEFAULT_OTA_UNIT.into());
 
+    let env_hw_rev = env_str_opt("DOSO_HARDWARE_REVISION");
+    let board_profile = BoardProfile::load_from_env(env_hw_rev.as_deref().unwrap_or(""))?;
+    let hardware_revision = env_hw_rev.unwrap_or_else(|| board_profile.hardware_revision.clone());
+
     let config = UpdaterConfig {
         root,
         device_id: std::env::var("DOSO_DEVICE_ID").context("DOSO_DEVICE_ID")?,
         model: std::env::var("DOSO_MODEL").context("DOSO_MODEL")?,
-        hardware_revision: std::env::var("DOSO_HARDWARE_REVISION")
-            .context("DOSO_HARDWARE_REVISION")?,
+        hardware_revision,
         bootloader_version: std::env::var("DOSO_BOOTLOADER_VERSION")
             .context("DOSO_BOOTLOADER_VERSION")?,
         brainstem_version: std::env::var("DOSO_BRAINSTEM_VERSION")
@@ -100,12 +103,15 @@ async fn main() -> Result<()> {
         policy_admin_token: env_str_opt("DOSO_POLICY_ADMIN_TOKEN"),
         allow_insecure_http_loopback: std::env::var("DOSO_OTA_ALLOW_HTTP").as_deref() == Ok("1"),
     };
-    let mut updater = Updater::new(config)?;
+    let mut updater = Updater::new(config)?.with_board_profile(board_profile);
     if let Ok(safety) = HttpSafetyPreCheck::from_env() {
         updater = updater.with_safety_check(Arc::new(safety));
     }
     match command.as_str() {
-        "inspect" => println!("{}", serde_json::to_string_pretty(&updater.profile())?),
+        "inspect" => println!(
+            "{}",
+            serde_json::to_string_pretty(&updater.inspect_output())?
+        ),
         "job" => println!("{}", serde_json::to_string_pretty(&updater.job()?)?),
         "serve" => {
             let bind = std::env::var("DOSO_OTA_BIND")

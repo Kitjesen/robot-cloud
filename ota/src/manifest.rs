@@ -22,6 +22,20 @@ pub fn hardware_revision_matches(manifest_hw: &str, device_hw: &str) -> bool {
     is_universal_hardware_revision(manifest_hw) || manifest_hw == device_hw
 }
 
+/// Returns true when a release/rollout `manifest_hw` is compatible with a device's primary
+/// `device_hw` or any revision in `compatible_revisions` (plus universal revisions).
+pub fn hardware_revision_matches_any(
+    manifest_hw: &str,
+    device_hw: &str,
+    compatible_revisions: &[String],
+) -> bool {
+    if hardware_revision_matches(manifest_hw, device_hw) {
+        return true;
+    }
+    let target = manifest_hw.trim();
+    compatible_revisions.iter().any(|rev| rev.trim() == target)
+}
+
 /// Returns true when a component touches low-level hardware/MCU firmware or the OTA daemon itself,
 /// which must remain restricted to authenticated operator/admin workflows.
 pub fn is_admin_only_component(component: &str) -> bool {
@@ -298,7 +312,32 @@ impl Manifest {
         last_sequence: u64,
         allow_http_loopback: bool,
     ) -> Result<()> {
-        self.validate_inner(now_ms, profile, last_sequence, allow_http_loopback, true)
+        self.validate_inner(
+            now_ms,
+            profile,
+            None,
+            last_sequence,
+            allow_http_loopback,
+            true,
+        )
+    }
+
+    pub fn validate_with_board(
+        &self,
+        now_ms: i64,
+        profile: &crate::DeviceProfile,
+        board_profile: Option<&crate::BoardProfile>,
+        last_sequence: u64,
+        allow_http_loopback: bool,
+    ) -> Result<()> {
+        self.validate_inner(
+            now_ms,
+            profile,
+            board_profile,
+            last_sequence,
+            allow_http_loopback,
+            true,
+        )
     }
 
     /// Validates static manifest integrity, compatibility, and sequence checks at job schedule
@@ -312,13 +351,39 @@ impl Manifest {
         last_sequence: u64,
         allow_http_loopback: bool,
     ) -> Result<()> {
-        self.validate_inner(now_ms, profile, last_sequence, allow_http_loopback, false)
+        self.validate_inner(
+            now_ms,
+            profile,
+            None,
+            last_sequence,
+            allow_http_loopback,
+            false,
+        )
+    }
+
+    pub fn validate_for_schedule_with_board(
+        &self,
+        now_ms: i64,
+        profile: &crate::DeviceProfile,
+        board_profile: Option<&crate::BoardProfile>,
+        last_sequence: u64,
+        allow_http_loopback: bool,
+    ) -> Result<()> {
+        self.validate_inner(
+            now_ms,
+            profile,
+            board_profile,
+            last_sequence,
+            allow_http_loopback,
+            false,
+        )
     }
 
     fn validate_inner(
         &self,
         now_ms: i64,
         profile: &crate::DeviceProfile,
+        board_profile: Option<&crate::BoardProfile>,
         last_sequence: u64,
         allow_http_loopback: bool,
         enforce_live_safety: bool,
@@ -347,10 +412,17 @@ impl Manifest {
             "rollback_timeout_invalid"
         );
         ensure!(self.model == profile.model, "target_model_mismatch");
-        ensure!(
-            hardware_revision_matches(&self.hardware_revision, &profile.hardware_revision),
-            "target_hardware_mismatch"
-        );
+        let hw_compatible = match board_profile {
+            Some(bp) => {
+                bp.is_hardware_revision_compatible(&self.hardware_revision)
+                    || hardware_revision_matches(
+                        &self.hardware_revision,
+                        &profile.hardware_revision,
+                    )
+            }
+            None => hardware_revision_matches(&self.hardware_revision, &profile.hardware_revision),
+        };
+        ensure!(hw_compatible, "target_hardware_mismatch");
         ensure!(
             matches!(
                 compare_core_versions(
@@ -638,7 +710,11 @@ fn validate_delta_spec(delta: &DeltaSpec, allow_http_loopback: bool) -> Result<(
 }
 
 pub fn normalize_version(value: &str) -> &str {
-    value.trim().strip_prefix('v').unwrap_or(value.trim())
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -976,5 +1052,38 @@ mod tests {
             delta: None,
         }];
         assert!(ota_bundle.validate(100, &profile, 1).is_err());
+    }
+
+    #[test]
+    fn board_profile_compatible_hardware_revisions_and_universal_match() {
+        let (mut m, _) = fixture();
+        let mut profile = base_profile();
+        profile.hardware_revision = "rk3588-evt".into();
+        let mut bp = crate::BoardProfile::rk3588();
+        bp.hardware_revision = "rk3588-evt".into();
+        bp.compatible_hardware_revisions = vec![
+            "rk3588-evt".into(),
+            "rk3588".into(),
+            "arm64-universal".into(),
+        ];
+
+        m.hardware_revision = "rk3588".into();
+        assert!(
+            m.validate_with_board(100, &profile, Some(&bp), 1, false)
+                .is_ok()
+        );
+
+        m.hardware_revision = "arm64-universal".into();
+        assert!(
+            m.validate_with_board(100, &profile, Some(&bp), 1, false)
+                .is_ok()
+        );
+
+        m.hardware_revision = "rdk-s100p".into();
+        let err = m
+            .validate_with_board(100, &profile, Some(&bp), 1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("target_hardware_mismatch"), "{err}");
     }
 }

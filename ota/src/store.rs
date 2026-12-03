@@ -1,5 +1,7 @@
 use crate::{
-    archive, download,
+    archive,
+    board::BoardProfile,
+    download,
     health::{ComponentHttpHealthCheck, HealthCheck, HealthReport, SafetyPreCheck},
     manifest::{
         ArtifactType, Manifest, ManifestEnvelope, compare_versions, normalize_version,
@@ -7,6 +9,7 @@ use crate::{
         validate_policy_slot, validate_requires, validate_semver, validate_unit_name,
     },
     policy::PolicyAdminClient,
+    system_slot::{SystemSlotBackend, SystemSlotStatus, system_slot_backend_for_kind},
 };
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
@@ -26,6 +29,8 @@ pub const DEFAULT_KEEP_HISTORY: usize = 2;
 pub const DEFAULT_MIN_VBUS_V: f32 = 44.0;
 pub const DEFAULT_OTA_UNIT: &str = "doso-ota.service";
 pub const DEFAULT_BRAINSTEM_UNIT: &str = "doso-brainstem.service";
+pub const OTA_IN_PROGRESS_FILENAME: &str = "ota-in-progress";
+pub const DEFAULT_OTA_LOCK_STALE_SECS: u64 = 900;
 pub const ALLOWED_REMOTE_UNITS: &[&str] = &[
     "doso-brainstem.service",
     "doso-ota.service",
@@ -127,6 +132,70 @@ impl JobPhase {
             Self::Scheduled | Self::Downloading | Self::Verifying | Self::WaitingSafeWindow
         )
     }
+
+    pub fn holds_ota_lock(self) -> bool {
+        matches!(
+            self,
+            Self::Installing
+                | Self::Rebooting
+                | Self::HealthChecking
+                | Self::RollbackPending
+                | Self::RollingBack
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OtaInProgressLock {
+    pub job_id: String,
+    pub component: String,
+    pub phase: String,
+    pub started_at_ms: i64,
+}
+
+/// RAII guard for `<root>/ota-in-progress`. Removes the lockfile on drop unless disarmed
+/// (e.g. when a job legitimately stays in `Rebooting` awaiting health verification or
+/// `doso-ota` self-restart).
+pub struct OtaLockGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OtaLockGuard {
+    pub fn acquire(path: PathBuf, lock: &OtaInProgressLock) -> Result<Self> {
+        write_ota_lock_file(&path, lock)?;
+        Ok(Self { path, armed: true })
+    }
+
+    pub fn update(&self, lock: &OtaInProgressLock) -> Result<()> {
+        write_ota_lock_file(&self.path, lock)
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OtaLockGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectOutput {
+    #[serde(flatten)]
+    pub profile: DeviceProfile,
+    pub board_profile: BoardProfile,
+    pub system_slot: SystemSlotStatus,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -484,6 +553,8 @@ pub type ServiceActiveCheckFn = Arc<dyn Fn(&str) -> Result<bool> + Send + Sync>;
 pub struct Updater {
     config: UpdaterConfig,
     profile: Mutex<DeviceProfile>,
+    board_profile: BoardProfile,
+    system_slot: Arc<dyn SystemSlotBackend>,
     verify_key: VerifyingKey,
     restarter: Arc<dyn ServiceRestarter>,
     safety_check: Option<Arc<dyn SafetyPreCheck>>,
@@ -527,6 +598,8 @@ impl Updater {
         component_versions
             .entry("brainstem".into())
             .or_insert_with(|| persisted_version.clone());
+        let board_profile = BoardProfile::default_for_revision(&config.hardware_revision);
+        let system_slot = system_slot_backend_for_kind(board_profile.system_slot_backend);
         let profile = DeviceProfile {
             device_id: config.device_id.clone(),
             model: config.model.clone(),
@@ -546,6 +619,8 @@ impl Updater {
         let updater = Self {
             config,
             profile: Mutex::new(profile),
+            board_profile,
+            system_slot,
             verify_key,
             restarter,
             safety_check: None,
@@ -553,9 +628,107 @@ impl Updater {
             service_active_check: None,
             rollback_health_timeout: Duration::from_secs(10),
         };
+        updater.cleanup_orphan_ota_lock();
         let _ = updater.reconcile_brainstem_version_if_idle(None);
         let _ = updater.reconcile_component_versions_if_idle();
         Ok(updater)
+    }
+
+    pub fn with_board_profile(mut self, board_profile: BoardProfile) -> Self {
+        self.system_slot = system_slot_backend_for_kind(board_profile.system_slot_backend);
+        self.board_profile = board_profile;
+        self
+    }
+
+    pub fn set_board_profile(&mut self, board_profile: BoardProfile) {
+        self.system_slot = system_slot_backend_for_kind(board_profile.system_slot_backend);
+        self.board_profile = board_profile;
+    }
+
+    pub fn board_profile(&self) -> &BoardProfile {
+        &self.board_profile
+    }
+
+    pub fn with_system_slot_backend(mut self, backend: Arc<dyn SystemSlotBackend>) -> Self {
+        self.system_slot = backend;
+        self
+    }
+
+    pub fn system_slot_backend(&self) -> Arc<dyn SystemSlotBackend> {
+        self.system_slot.clone()
+    }
+
+    pub fn system_slot_status(&self) -> SystemSlotStatus {
+        match self.system_slot.probe_status() {
+            Ok(status) => status,
+            Err(err) => SystemSlotStatus {
+                backend: self.system_slot.backend_name().to_owned(),
+                os_ab_supported: false,
+                active_slot: None,
+                inactive_slot: None,
+                boot_good: None,
+                active_image_version: None,
+                detail: Some(format!("probe_error: {err}")),
+            },
+        }
+    }
+
+    pub fn inspect_output(&self) -> InspectOutput {
+        InspectOutput {
+            profile: self.profile(),
+            board_profile: self.board_profile.clone(),
+            system_slot: self.system_slot_status(),
+        }
+    }
+
+    pub fn ota_lock_path(&self) -> PathBuf {
+        self.config.root.join(OTA_IN_PROGRESS_FILENAME)
+    }
+
+    pub fn read_ota_in_progress_lock(&self) -> Result<Option<OtaInProgressLock>> {
+        read_json(&self.ota_lock_path())
+    }
+
+    fn cleanup_orphan_ota_lock(&self) {
+        let lock_path = self.ota_lock_path();
+        if !lock_path.exists() {
+            return;
+        }
+        let has_active_lock_job = self
+            .job()
+            .ok()
+            .flatten()
+            .is_some_and(|j| j.phase.holds_ota_lock());
+        if !has_active_lock_job && !self.pending_self_upgrade_path().exists() {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+
+    fn sync_ota_lock_for_job(&self, job: &Job) {
+        let lock_path = self.ota_lock_path();
+        if job.phase.holds_ota_lock() {
+            let started_at_ms = read_json::<OtaInProgressLock>(&lock_path)
+                .ok()
+                .flatten()
+                .filter(|existing| existing.job_id == job.job_id && existing.started_at_ms > 0)
+                .map(|existing| existing.started_at_ms)
+                .unwrap_or_else(now_ms);
+            let lock = OtaInProgressLock {
+                job_id: job.job_id.clone(),
+                component: job_lock_component(job),
+                phase: job.phase.as_str().to_owned(),
+                started_at_ms,
+            };
+            let _ = write_ota_lock_file(&lock_path, &lock);
+        } else {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+
+    fn persist_job(&self, job: &Job) -> Result<()> {
+        write_json(&self.config.root.join("job.json"), job)?;
+        self.sync_ota_lock_for_job(job);
+        Ok(())
     }
 
     pub fn with_safety_check(mut self, safety: Arc<dyn SafetyPreCheck>) -> Self {
@@ -1019,6 +1192,15 @@ impl Updater {
         let rollback_target =
             target.ok_or_else(|| anyhow::anyhow!("no_previous_release_available"))?;
         let target_version = read_release_version(&rollback_target);
+        let _lock_guard = OtaLockGuard::acquire(
+            self.ota_lock_path(),
+            &OtaInProgressLock {
+                job_id: format!("manual-rollback-{}", Uuid::new_v4()),
+                component: comp.to_owned(),
+                phase: JobPhase::RollingBack.as_str().to_owned(),
+                started_at_ms: now_ms(),
+            },
+        )?;
         atomic_swap_link(&layout.current_link, &rollback_target)?;
         if let Err(err) = self.restarter.restart(&layout.systemd_unit) {
             if let Some(prev) = current_raw {
@@ -1051,7 +1233,7 @@ impl Updater {
                 "recovery_cleared_by_rollback: {comp} -> {synced_version}"
             ));
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
         }
         Ok(restored_label)
     }
@@ -1094,7 +1276,7 @@ impl Updater {
             format!("recovery_cleared (version={reconciled_ver}; prior={prior})")
         });
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -1275,7 +1457,7 @@ impl Updater {
         self.cleanup_staging(&job.job_id);
         job.phase = JobPhase::Cancelled;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -1292,7 +1474,7 @@ impl Updater {
         job.phase = JobPhase::Cancelled;
         job.error = Some(reason.to_owned());
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -1459,7 +1641,7 @@ impl Updater {
         {
             old_item.artifact_url = new_item.artifact_url.clone();
         }
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -1538,7 +1720,7 @@ impl Updater {
         if job.phase == JobPhase::Scheduled {
             job.phase = JobPhase::Downloading;
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
         }
         Ok(LocalUploadTarget {
             part_path,
@@ -1643,7 +1825,7 @@ impl Updater {
             job.phase = JobPhase::Verifying;
         }
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -1704,7 +1886,13 @@ impl Updater {
             || std::env::var("DOSO_OTA_ALLOW_HTTP").as_deref() == Ok("1");
         let profile = self.profile();
         manifest
-            .validate_for_schedule(now_ms(), &profile, last_sequence, allow_http)
+            .validate_for_schedule_with_board(
+                now_ms(),
+                &profile,
+                Some(&self.board_profile),
+                last_sequence,
+                allow_http,
+            )
             .context("validate ota manifest")?;
         let active = profile.active_slot;
         let (previous_release_path, last_known_good_version) = match manifest.artifact_type {
@@ -1789,7 +1977,7 @@ impl Updater {
             previous_release_path,
             installed_release_path: None,
         };
-        write_json(&self.config.root.join("job.json"), &job).context("persist ota job")?;
+        self.persist_job(&job).context("persist ota job")?;
         Ok(job)
     }
 
@@ -1808,7 +1996,7 @@ impl Updater {
         if job.phase != JobPhase::Downloading {
             job.phase = JobPhase::Downloading;
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
         }
 
         let mut items = Vec::new();
@@ -1867,7 +2055,7 @@ impl Updater {
         }
         job.downloaded_bytes = clamped;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -1888,7 +2076,7 @@ impl Updater {
         job.total_bytes = total_downloaded;
         job.phase = JobPhase::Verifying;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -1948,7 +2136,7 @@ impl Updater {
         job.phase = JobPhase::WaitingSafeWindow;
         job.error = Some(reason);
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -2126,7 +2314,7 @@ impl Updater {
         job.error = None;
         job.phase = JobPhase::Installing;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some((job, prepared)))
     }
 
@@ -2212,7 +2400,7 @@ impl Updater {
         job.installed_release_path = Some(prepared.target_release.to_string_lossy().into_owned());
         job.phase = JobPhase::Rebooting;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
 
         if prepared.component == "ota" {
             let pending = PendingSelfUpgrade {
@@ -2255,7 +2443,7 @@ impl Updater {
         job.phase = JobPhase::Failed;
         job.error = Some(error_msg.to_owned());
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -2309,7 +2497,7 @@ impl Updater {
             }
             job.phase = JobPhase::Installing;
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
 
             if let Err(err) = Self::extract_prepared_release(&prepared) {
                 return Err(self.fail_job_pre_switch(job, err));
@@ -2362,7 +2550,7 @@ impl Updater {
         job.active_slot = target_slot;
         job.phase = JobPhase::Rebooting;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         if let Err(error) = self.restarter.restart(&self.config.brainstem_unit) {
             let _ = write_slot(
                 &self.config.root.join("current-slot"),
@@ -2371,7 +2559,7 @@ impl Updater {
             job.phase = JobPhase::Failed;
             job.error = Some(error.to_string());
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
             return Err(error);
         }
         Ok(job)
@@ -2412,7 +2600,9 @@ impl Updater {
                     j.phase = JobPhase::Succeeded;
                     j.error = None;
                     j.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), j)?;
+                    self.persist_job(j)?;
+                } else {
+                    let _ = fs::remove_file(self.ota_lock_path());
                 }
                 Ok(job)
             }
@@ -2454,7 +2644,9 @@ impl Updater {
                     };
                     j.error = Some(err_msg);
                     j.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), j)?;
+                    self.persist_job(j)?;
+                } else {
+                    let _ = fs::remove_file(self.ota_lock_path());
                 }
                 Ok(job)
             }
@@ -2508,7 +2700,16 @@ impl Updater {
 
         job.phase = JobPhase::Installing;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        let _lock_guard = OtaLockGuard::acquire(
+            self.ota_lock_path(),
+            &OtaInProgressLock {
+                job_id: job.job_id.clone(),
+                component: job_lock_component(&job),
+                phase: JobPhase::Installing.as_str().to_owned(),
+                started_at_ms: now_ms(),
+            },
+        )?;
+        self.persist_job(&job)?;
 
         let client = self.policy_client();
         let push_result = client.push_policy_dir(&extract_dir, &job.manifest).await;
@@ -2528,7 +2729,7 @@ impl Updater {
                 job.phase = JobPhase::Succeeded;
                 job.progress_sequence += 1;
                 self.cleanup_staging(&job.job_id);
-                write_json(&self.config.root.join("job.json"), &job)?;
+                self.persist_job(&job)?;
                 Ok(job)
             }
             Err(push_err) => {
@@ -2539,11 +2740,11 @@ impl Updater {
                     job.phase = JobPhase::RollbackPending;
                     job.error = Some(err_msg.clone());
                     job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
+                    self.persist_job(&job)?;
 
                     job.phase = JobPhase::RollingBack;
                     job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
+                    self.persist_job(&job)?;
 
                     match client.rollback_slot(&slot).await {
                         Ok(_) => {
@@ -2557,14 +2758,14 @@ impl Updater {
                     }
                     self.cleanup_staging(&job.job_id);
                     job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
+                    self.persist_job(&job)?;
                     return Ok(job);
                 }
                 job.phase = JobPhase::Failed;
                 job.error = Some(err_msg);
                 job.progress_sequence += 1;
                 self.cleanup_staging(&job.job_id);
-                write_json(&self.config.root.join("job.json"), &job)?;
+                self.persist_job(&job)?;
                 Ok(job)
             }
         }
@@ -2598,7 +2799,17 @@ impl Updater {
         job.error = None;
         job.phase = JobPhase::Installing;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        let bundle_started_at_ms = now_ms();
+        let lock_guard = OtaLockGuard::acquire(
+            self.ota_lock_path(),
+            &OtaInProgressLock {
+                job_id: job.job_id.clone(),
+                component: "bundle".into(),
+                phase: JobPhase::Installing.as_str().to_owned(),
+                started_at_ms: bundle_started_at_ms,
+            },
+        )?;
+        self.persist_job(&job)?;
 
         let bundle_dir = self.staging_job_dir(&job.job_id);
         let timeout = Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms);
@@ -2747,11 +2958,23 @@ impl Updater {
                 prev_last_good,
             });
 
+            let _ = lock_guard.update(&OtaInProgressLock {
+                job_id: job.job_id.clone(),
+                component: item.component.clone(),
+                phase: JobPhase::Installing.as_str().to_owned(),
+                started_at_ms: bundle_started_at_ms,
+            });
             if let Err(err) = self.restarter.restart(&layout.systemd_unit) {
                 failure_reason = Some(err.to_string());
                 break;
             }
 
+            let _ = lock_guard.update(&OtaInProgressLock {
+                job_id: job.job_id.clone(),
+                component: item.component.clone(),
+                phase: JobPhase::HealthChecking.as_str().to_owned(),
+                started_at_ms: bundle_started_at_ms,
+            });
             let health_ok = if item.component == "brainstem" {
                 if let Some(ref checker) = brainstem_checker {
                     let boot_before = item_boot_id_before.clone();
@@ -2770,7 +2993,11 @@ impl Updater {
                     Ok(())
                 }
             } else if let Some(ref url) = item.health_url {
-                let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                let comp_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                    url.clone(),
+                    &item.component,
+                    Some(&item.version),
+                ));
                 poll_health_until(comp_checker, timeout, poll_interval, |rep| {
                     rep.ok
                         && (rep.version.is_empty()
@@ -2793,10 +3020,18 @@ impl Updater {
         }
 
         if let Some(err) = failure_reason {
+            if applied.is_empty() {
+                self.cleanup_staging(&job.job_id);
+                job.phase = JobPhase::Failed;
+                job.error = Some(err);
+                job.progress_sequence += 1;
+                self.persist_job(&job)?;
+                return Ok(job);
+            }
             job.phase = JobPhase::RollingBack;
             job.error = Some(err);
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
 
             let mut rollback_failed = false;
             let mut restarted_brainstem = false;
@@ -2809,6 +3044,12 @@ impl Updater {
                         prev_last_good,
                         ..
                     } => {
+                        let _ = lock_guard.update(&OtaInProgressLock {
+                            job_id: job.job_id.clone(),
+                            component: layout.component.clone(),
+                            phase: JobPhase::RollingBack.as_str().to_owned(),
+                            started_at_ms: bundle_started_at_ms,
+                        });
                         if let Some(prev) = prev_target {
                             if atomic_swap_link(&layout.current_link, &prev).is_err() {
                                 rollback_failed = true;
@@ -2852,7 +3093,7 @@ impl Updater {
                 JobPhase::RolledBack
             };
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
             return Ok(job);
         }
 
@@ -2865,6 +3106,12 @@ impl Updater {
                     version,
                     ..
                 } => {
+                    if let Some(prior_good) = resolve_link_target(&layout.last_good_link)
+                        && prior_good.exists()
+                        && &prior_good != target_release
+                    {
+                        let _ = atomic_swap_link(&layout.previous_good_link, &prior_good);
+                    }
                     atomic_swap_link(&layout.last_good_link, target_release)?;
                     self.record_component_commit(&layout.component, version, None)?;
                     let _ = gc_old_releases(
@@ -2893,7 +3140,7 @@ impl Updater {
         self.cleanup_staging(&job.job_id);
         job.phase = JobPhase::Succeeded;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -2912,7 +3159,7 @@ impl Updater {
                     job.phase = JobPhase::RollbackPending;
                     job.error = Some(error.to_string());
                     job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
+                    self.persist_job(&job)?;
                     Ok(job)
                 }
             },
@@ -2920,7 +3167,7 @@ impl Updater {
                 job.phase = JobPhase::RollbackPending;
                 job.error = Some(error.to_string());
                 job.progress_sequence += 1;
-                write_json(&self.config.root.join("job.json"), &job)?;
+                self.persist_job(&job)?;
                 Ok(job)
             }
         }
@@ -2938,7 +3185,7 @@ impl Updater {
         }
         job.phase = JobPhase::HealthChecking;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -2974,7 +3221,7 @@ impl Updater {
         job.phase = JobPhase::RollbackPending;
         job.error = Some(reason.to_owned());
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -2983,6 +3230,21 @@ impl Updater {
     pub async fn wait_and_verify_health<C: HealthCheck + ?Sized + 'static>(
         &self,
         checker: Arc<C>,
+        poll_interval: Duration,
+    ) -> Result<Job> {
+        self.wait_and_verify_health_with_rollback(checker.clone(), checker, poll_interval)
+            .await
+    }
+
+    /// Polls `checker` until `rollback_policy.health_timeout_ms` expires, then either commits
+    /// `Succeeded` or automatically performs rollback verified with `rollback_checker`.
+    pub async fn wait_and_verify_health_with_rollback<
+        C: HealthCheck + ?Sized + 'static,
+        R: HealthCheck + ?Sized + 'static,
+    >(
+        &self,
+        checker: Arc<C>,
+        rollback_checker: Arc<R>,
         poll_interval: Duration,
     ) -> Result<Job> {
         let current = self.required_job()?;
@@ -3014,7 +3276,8 @@ impl Updater {
 
         self.mark_rollback_pending(&job.job_id, &last_error)?
             .context("ota_job_missing")?;
-        self.rollback_with_poll(checker, poll_interval).await
+        self.rollback_with_poll(rollback_checker, poll_interval)
+            .await
     }
 
     /// Transitions `job_id` to `RollingBack` and restores `last-known-good` target.
@@ -3031,12 +3294,12 @@ impl Updater {
         }
         job.phase = JobPhase::RollingBack;
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         if let Err(error) = self.restore_previous_target(&job) {
             job.phase = JobPhase::RecoveryRequired;
             job.error = Some(error.to_string());
             job.progress_sequence += 1;
-            write_json(&self.config.root.join("job.json"), &job)?;
+            self.persist_job(&job)?;
             return Ok(Some((job, None)));
         }
         let unit = self.target_unit_for_job(&job)?;
@@ -3053,7 +3316,7 @@ impl Updater {
         job.phase = JobPhase::RecoveryRequired;
         job.error = Some(reason.to_owned());
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(Some(job))
     }
 
@@ -3150,7 +3413,7 @@ impl Updater {
                     job.phase = JobPhase::Failed;
                     job.error = Some("interrupted_policy_install_missing_artifact".into());
                     job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
+                    self.persist_job(&job)?;
                     Ok(Some(job))
                 }
             }
@@ -3158,7 +3421,7 @@ impl Updater {
                 job.phase = JobPhase::Failed;
                 job.error = Some("interrupted_during_bundle_install".into());
                 job.progress_sequence += 1;
-                write_json(&self.config.root.join("job.json"), &job)?;
+                self.persist_job(&job)?;
                 Ok(Some(job))
             }
             ArtifactType::BrainstemRelease | ArtifactType::ComponentRelease => {
@@ -3179,7 +3442,7 @@ impl Updater {
                     job.error = Some("interrupted_during_install".into());
                 }
                 job.progress_sequence += 1;
-                write_json(&self.config.root.join("job.json"), &job)?;
+                self.persist_job(&job)?;
                 Ok(Some(job))
             }
         }
@@ -3247,7 +3510,7 @@ impl Updater {
                     job.phase = JobPhase::Failed;
                     job.error = Some(error.to_string());
                     job.progress_sequence += 1;
-                    write_json(&self.config.root.join("job.json"), &job)?;
+                    self.persist_job(&job)?;
                     on_progress(&job);
                     return Ok(Some(job));
                 }
@@ -3325,11 +3588,26 @@ impl Updater {
                 let comp = job.manifest.component.as_deref().unwrap_or("");
                 if comp != "brainstem" {
                     if let Some(ref url) = job.manifest.health_url {
-                        let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                        let comp_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                            url.clone(),
+                            comp,
+                            Some(&job.manifest.version),
+                        ));
+                        let rollback_ver = (job.last_known_good_version != "0.0.0")
+                            .then_some(job.last_known_good_version.as_str());
+                        let rollback_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                            url.clone(),
+                            comp,
+                            rollback_ver,
+                        ));
                         job.phase = JobPhase::HealthChecking;
                         on_progress(&job);
                         job = self
-                            .wait_and_verify_health(comp_checker, health_poll_interval)
+                            .wait_and_verify_health_with_rollback(
+                                comp_checker,
+                                rollback_checker,
+                                health_poll_interval,
+                            )
                             .await?;
                         on_progress(&job);
                         return Ok(Some(job));
@@ -3359,8 +3637,15 @@ impl Updater {
             if job.manifest.artifact_type == ArtifactType::ComponentRelease
                 && job.manifest.component.as_deref() != Some("brainstem")
             {
+                let comp = job.manifest.component.as_deref().unwrap_or("");
                 if let Some(ref url) = job.manifest.health_url {
-                    let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                    let rollback_ver = (job.last_known_good_version != "0.0.0")
+                        .then_some(job.last_known_good_version.as_str());
+                    let comp_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                        url.clone(),
+                        comp,
+                        rollback_ver,
+                    ));
                     on_progress(&job);
                     job = self
                         .rollback_with_poll(comp_checker, health_poll_interval)
@@ -3415,7 +3700,7 @@ impl Updater {
         job.phase = JobPhase::Failed;
         job.error = Some(crate::download::sanitize_url_secrets(reason));
         job.progress_sequence += 1;
-        let _ = write_json(&self.config.root.join("job.json"), &job);
+        let _ = self.persist_job(&job);
         job
     }
 
@@ -3630,7 +3915,7 @@ impl Updater {
         }
         self.cleanup_staging(&job.job_id);
         job.progress_sequence += 1;
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -3748,7 +4033,7 @@ impl Updater {
         }
 
         self.cleanup_staging(&job.job_id);
-        write_json(&self.config.root.join("job.json"), &job)?;
+        self.persist_job(&job)?;
         Ok(job)
     }
 
@@ -4279,17 +4564,53 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
 }
 
+fn job_lock_component(job: &Job) -> String {
+    match job.manifest.artifact_type {
+        ArtifactType::BrainstemRelease => "brainstem".into(),
+        ArtifactType::ComponentRelease => job
+            .manifest
+            .component
+            .as_deref()
+            .unwrap_or("component")
+            .to_owned(),
+        ArtifactType::PolicyPackage => job
+            .manifest
+            .policy_slot
+            .as_deref()
+            .map(|s| format!("policy-{s}"))
+            .unwrap_or_else(|| "policy".into()),
+        ArtifactType::ReleaseBundle => "bundle".into(),
+    }
+}
+
+fn write_ota_lock_file(path: &Path, lock: &OtaInProgressLock) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(lock)?;
+    atomic_write_with_mode(path, &bytes, Some(0o644))
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with_mode(path, bytes, None)
+}
+
+fn atomic_write_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create ota state directory {}", parent.display()))?;
     }
     let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     fs::write(&temp, bytes).with_context(|| format!("write temporary {}", temp.display()))?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("chmod temporary {}", temp.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -6578,5 +6899,137 @@ mod tests {
         let restored = updater.rollback_to_last_known_good("brainstem").unwrap();
         assert_eq!(restored, "1.0.0");
         assert_eq!(read_link_target(&current_link).unwrap(), v1_dir);
+        assert!(
+            !updater.ota_lock_path().exists(),
+            "manual rollback RAII guard must clean up ota-in-progress"
+        );
+    }
+
+    #[test]
+    fn ota_in_progress_lockfile_tracks_active_phases_and_cleans_up_on_terminal_and_raii_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[91; 32]);
+        let key_path = dir.path().join("pub.pem");
+        fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let state_root = dir.path().join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        // Pre-plant an orphan lockfile with no active job -> Updater startup must clean it up!
+        let orphan_lock = state_root.join(OTA_IN_PROGRESS_FILENAME);
+        write_ota_lock_file(
+            &orphan_lock,
+            &OtaInProgressLock {
+                job_id: "orphan-1".into(),
+                component: "brainstem".into(),
+                phase: "installing".into(),
+                started_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+        assert!(orphan_lock.exists());
+
+        let cfg = UpdaterConfig {
+            root: state_root.clone(),
+            device_id: "d-lock".into(),
+            model: "m1".into(),
+            hardware_revision: "h1".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "1.0.0".into(),
+            current_version: "1.0.0".into(),
+            battery_percent: 90,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: None,
+            keep_history: DEFAULT_KEEP_HISTORY,
+            require_can_read_only: false,
+            min_vbus_v: DEFAULT_MIN_VBUS_V,
+            ota_unit: DEFAULT_OTA_UNIT.into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        let updater = Updater::with_restarter(cfg, Arc::new(RecordingRestarter::new())).unwrap();
+        assert!(
+            !orphan_lock.exists(),
+            "orphan ota-in-progress lock must be cleaned on startup when no active job exists"
+        );
+
+        let manifest = base_manifest();
+        let mut job = updater.schedule(&sign(&manifest, &key), "k-lock").unwrap();
+        assert!(!updater.ota_lock_path().exists());
+
+        // Transitioning through active phases writes & updates lockfile while preserving startedAtMs.
+        job.phase = JobPhase::Installing;
+        updater.persist_job(&job).unwrap();
+        let lock1 = updater.read_ota_in_progress_lock().unwrap().unwrap();
+        assert_eq!(lock1.job_id, job.job_id);
+        assert_eq!(lock1.component, "brainstem");
+        assert_eq!(lock1.phase, "installing");
+        assert!(lock1.started_at_ms > 0);
+
+        for phase in [
+            JobPhase::Rebooting,
+            JobPhase::HealthChecking,
+            JobPhase::RollbackPending,
+            JobPhase::RollingBack,
+        ] {
+            job.phase = phase;
+            updater.persist_job(&job).unwrap();
+            let lock = updater.read_ota_in_progress_lock().unwrap().unwrap();
+            assert_eq!(lock.phase, phase.as_str());
+            assert_eq!(lock.started_at_ms, lock1.started_at_ms);
+        }
+
+        // Every terminal phase cleans up ota-in-progress!
+        for terminal in [
+            JobPhase::Succeeded,
+            JobPhase::RolledBack,
+            JobPhase::Failed,
+            JobPhase::Cancelled,
+            JobPhase::RecoveryRequired,
+        ] {
+            job.phase = JobPhase::Installing;
+            updater.persist_job(&job).unwrap();
+            assert!(updater.ota_lock_path().exists());
+
+            job.phase = terminal;
+            updater.persist_job(&job).unwrap();
+            assert!(
+                !updater.ota_lock_path().exists(),
+                "terminal phase {:?} must remove ota-in-progress",
+                terminal
+            );
+        }
+
+        // RAII guard removes lockfile on drop unless disarmed.
+        {
+            let _guard = OtaLockGuard::acquire(
+                updater.ota_lock_path(),
+                &OtaInProgressLock {
+                    job_id: "guard-1".into(),
+                    component: "voice".into(),
+                    phase: "installing".into(),
+                    started_at_ms: now_ms(),
+                },
+            )
+            .unwrap();
+            assert!(updater.ota_lock_path().exists());
+        }
+        assert!(
+            !updater.ota_lock_path().exists(),
+            "OtaLockGuard drop must remove lockfile"
+        );
     }
 }
