@@ -121,6 +121,10 @@ pub struct DeviceSafetySnapshot {
     pub online_mask: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imu_fresh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_voltage_lockout: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_alert: Option<String>,
 }
 
 impl DeviceSafetySnapshot {
@@ -131,6 +135,8 @@ impl DeviceSafetySnapshot {
             && report.battery_percent.is_none()
             && report.online_mask.is_none()
             && report.imu_fresh.is_none()
+            && report.low_voltage_lockout.is_none()
+            && report.battery_alert.is_none()
         {
             return None;
         }
@@ -141,6 +147,8 @@ impl DeviceSafetySnapshot {
             battery_percent: report.battery_percent,
             online_mask: report.online_mask,
             imu_fresh: report.imu_fresh,
+            low_voltage_lockout: report.low_voltage_lockout,
+            battery_alert: report.battery_alert.clone(),
         })
     }
 }
@@ -471,7 +479,13 @@ impl CloudClient {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            bail!("cloud_job_status_http_{}", resp.status().as_u16());
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let safe_text = crate::download::sanitize_url_secrets(text.trim());
+            if safe_text.is_empty() {
+                bail!("cloud_job_status_http_{}", status.as_u16());
+            }
+            bail!("cloud_job_status_http_{}: {}", status.as_u16(), safe_text);
         }
         let body = resp.bytes().await?;
         let status: CloudJobStatus =
@@ -664,7 +678,7 @@ fn collect_failure_diagnostic_snippet() -> Option<String> {
 }
 
 fn job_to_report(job: &Job, current_version: &str) -> CloudJobReport {
-    let message = match job.phase {
+    let raw_message = match job.phase {
         crate::JobPhase::Failed
         | crate::JobPhase::RolledBack
         | crate::JobPhase::RecoveryRequired => {
@@ -682,6 +696,7 @@ fn job_to_report(job: &Job, current_version: &str) -> CloudJobReport {
         }
         _ => job.error.clone(),
     };
+    let message = raw_message.map(|m| crate::download::sanitize_url_secrets(&m));
     CloudJobReport {
         phase: job.phase.as_str().to_owned(),
         bytes_downloaded: Some(job.downloaded_bytes),
@@ -702,11 +717,24 @@ fn report_version_for_job(updater: &Updater, job: &Job) -> String {
 
 enum PreSwitchSyncOutcome {
     Proceed,
+    Deferred,
     Cancelled(Box<Job>),
+}
+
+fn classify_release_kill_switch(err: &anyhow::Error) -> Option<&'static str> {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("release_revoked") {
+        Some("release_revoked")
+    } else if msg.contains("release_paused") {
+        Some("release_paused")
+    } else {
+        None
+    }
 }
 
 enum CloudDownloadOutcome {
     Ready,
+    Deferred,
     Cancelled(Box<Job>),
     Failed(Box<Job>),
 }
@@ -773,11 +801,29 @@ async fn sync_pre_switch_cloud_job(
             }
             Ok(PreSwitchSyncOutcome::Proceed)
         }
-        Err(err) => {
-            // Never cancel local job on transient 5xx or network errors.
-            eprintln!("ota_cloud_job_sync_error: {err}");
-            Ok(PreSwitchSyncOutcome::Proceed)
-        }
+        Err(err) => match classify_release_kill_switch(&err) {
+            Some("release_revoked") => {
+                let guard = updater.lock().await;
+                if let Some(cancelled) =
+                    guard.cancel_cloud_synced(&job.job_id, "cloud_release_revoked")?
+                {
+                    return Ok(PreSwitchSyncOutcome::Cancelled(Box::new(cancelled)));
+                }
+                Ok(PreSwitchSyncOutcome::Deferred)
+            }
+            Some("release_paused") => {
+                eprintln!(
+                    "ota_cloud_release_paused: deferring pre-switch job {}",
+                    job.job_id
+                );
+                Ok(PreSwitchSyncOutcome::Deferred)
+            }
+            _ => {
+                // Never cancel local job on transient 5xx or network errors.
+                eprintln!("ota_cloud_job_sync_error: {err}");
+                Ok(PreSwitchSyncOutcome::Proceed)
+            }
+        },
     }
 }
 
@@ -972,9 +1018,28 @@ async fn download_cloud_job_with_retry_and_refresh(
                                 continue;
                             }
                         }
-                        Err(sync_err) => {
-                            eprintln!("ota_cloud_url_refresh_error: {sync_err}");
-                        }
+                        Err(sync_err) => match classify_release_kill_switch(&sync_err) {
+                            Some("release_revoked") => {
+                                let guard = updater.lock().await;
+                                if let Some(cancelled) =
+                                    guard.cancel_cloud_synced(job_id, "cloud_release_revoked")?
+                                {
+                                    return Ok(CloudDownloadOutcome::Cancelled(Box::new(
+                                        cancelled,
+                                    )));
+                                }
+                                return Ok(CloudDownloadOutcome::Deferred);
+                            }
+                            Some("release_paused") => {
+                                eprintln!(
+                                    "ota_cloud_release_paused: deferring download for job {job_id}"
+                                );
+                                return Ok(CloudDownloadOutcome::Deferred);
+                            }
+                            _ => {
+                                eprintln!("ota_cloud_url_refresh_error: {sync_err}");
+                            }
+                        },
                     }
                 } else if crate::download::is_retryable_download_error(&err)
                     && retries_done < MAX_RETRIES
@@ -984,10 +1049,11 @@ async fn download_cloud_job_with_retry_and_refresh(
                     continue;
                 }
 
+                let sanitized_err = crate::download::sanitize_url_secrets(&format!("{err:#}"));
                 let failed = {
                     let guard = updater.lock().await;
                     guard
-                        .mark_job_failed_by_id(job_id, &format!("{err:#}"))?
+                        .mark_job_failed_by_id(job_id, &sanitized_err)?
                         .context("ota_job_missing")?
                 };
                 if let Some(cancelled) =
@@ -1086,7 +1152,7 @@ async fn run_unlocked_rollback<C: HealthCheck + ?Sized + 'static>(
     Ok(done_opt)
 }
 
-async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + 'static>(
+pub(crate) async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + 'static>(
     updater: &Arc<Mutex<Updater>>,
     checker: Arc<C>,
     cloud: Option<&CloudClient>,
@@ -1471,11 +1537,12 @@ async fn resume_or_execute_cloud_job<C: HealthCheck + ?Sized + 'static>(
     if job.phase.is_pre_switch()
         && let Some(cloud) = cloud
     {
-        if sync_pre_switch
-            && let PreSwitchSyncOutcome::Cancelled(cancelled) =
-                sync_pre_switch_cloud_job(updater, cloud, device_id, job).await?
-        {
-            return Ok(Some(*cancelled));
+        if sync_pre_switch {
+            match sync_pre_switch_cloud_job(updater, cloud, device_id, job).await? {
+                PreSwitchSyncOutcome::Proceed => {}
+                PreSwitchSyncOutcome::Deferred => return Ok(Some(job.clone())),
+                PreSwitchSyncOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
+            }
         }
         let needs_dl = {
             let guard = updater.lock().await;
@@ -1488,6 +1555,7 @@ async fn resume_or_execute_cloud_job<C: HealthCheck + ?Sized + 'static>(
                 .await?
             {
                 CloudDownloadOutcome::Ready => {}
+                CloudDownloadOutcome::Deferred => return Ok(Some(job.clone())),
                 CloudDownloadOutcome::Cancelled(cancelled) => return Ok(Some(*cancelled)),
                 CloudDownloadOutcome::Failed(failed) => return Ok(Some(*failed)),
             }
@@ -2490,6 +2558,8 @@ mod tests {
                     cms_state: Some("standing".into()),
                     vbus_min_v: Some(48.0),
                     battery_percent: Some(90),
+                    low_voltage_lockout: None,
+                    battery_alert: None,
                 })
             }
         }
@@ -2579,6 +2649,8 @@ mod tests {
                     cms_state: Some("standing".into()),
                     vbus_min_v: Some(48.0),
                     battery_percent: Some(90),
+                    low_voltage_lockout: None,
+                    battery_alert: None,
                 })
             }
         }
@@ -3377,5 +3449,172 @@ mod tests {
 
         c_srv.abort();
         h_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_pre_switch_handles_release_paused_revoked_and_redacts_oss_download_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[59; 32]);
+        let mode = Arc::new(AtomicUsize::new(0)); // 0=paused, 1=revoked, 2=active+403-download
+        let reported = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let mode_srv = mode.clone();
+        let rep_srv = reported.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/agent/devices/{id}/jobs/{job_id}",
+                get(move || {
+                    let m = mode_srv.load(Ordering::SeqCst);
+                    async move {
+                        match m {
+                            0 => (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({
+                                    "error": { "code": "release_paused", "message": "release paused by operator" }
+                                })),
+                            ),
+                            1 => (
+                                StatusCode::GONE,
+                                Json(serde_json::json!({
+                                    "error": { "code": "release_revoked", "message": "release revoked" }
+                                })),
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "jobId": "job-ks",
+                                    "deviceId": "dev-sync",
+                                    "phase": "scheduled",
+                                    "terminal": false
+                                })),
+                            ),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/agent/devices/{id}/jobs/{job_id}/report",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let rep = rep_srv.clone();
+                    async move {
+                        rep.lock().unwrap().push(body);
+                        (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+                    }
+                }),
+            )
+            .route(
+                "/oss/secret.tar.gz",
+                get(|| async { StatusCode::FORBIDDEN }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let updater = Arc::new(Mutex::new(make_cloud_test_updater(dir.path(), &key)));
+        let client = CloudClient::new(format!("http://{addr}"), None).unwrap();
+        let signed_url = format!(
+            "http://{addr}/oss/secret.tar.gz?OSSAccessKeyId=LTAI5tLEAKED&Expires=1800000000&Signature=SECRET_SIG"
+        );
+        let manifest = make_cloud_manifest(&signed_url, b"abc", 10);
+
+        let seed_job = |id: &str| {
+            let job = Job {
+                job_id: id.into(),
+                idempotency_key: format!("idem-{id}"),
+                device_id: "dev-sync".into(),
+                release_id: manifest.release_id.clone(),
+                version: manifest.version.clone(),
+                manifest: manifest.clone(),
+                phase: JobPhase::Scheduled,
+                origin: JobOrigin::Cloud,
+                downloaded_bytes: 0,
+                total_bytes: 3,
+                active_slot: Slot::A,
+                last_known_good_slot: Slot::A,
+                last_known_good_version: "1.0.0".into(),
+                progress_sequence: 1,
+                boot_id_before: None,
+                boot_id_after: None,
+                error: None,
+                previous_release_path: None,
+                installed_release_path: None,
+            };
+            std::fs::write(
+                dir.path().join("state/job.json"),
+                serde_json::to_vec_pretty(&job).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. release_paused -> deferred (stays Scheduled, does NOT proceed to download/install).
+        seed_job("job-ks");
+        mode.store(0, Ordering::SeqCst);
+        let paused_res = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(paused_res.phase, JobPhase::Scheduled);
+
+        // 2. release_revoked -> local pre-switch job cancelled immediately.
+        mode.store(1, Ordering::SeqCst);
+        let revoked_res = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(revoked_res.phase, JobPhase::Cancelled);
+        assert_eq!(revoked_res.error.as_deref(), Some("cloud_release_revoked"));
+
+        // 3. Download 403 error strips presigned OSS query params from both local job.error and cloud report!
+        seed_job("job-ks");
+        mode.store(2, Ordering::SeqCst);
+        let failed_res = poll_and_execute_once::<SystemHealthCheck>(
+            &updater,
+            None,
+            &client,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(failed_res.phase, JobPhase::Failed);
+        let local_err = failed_res.error.as_deref().unwrap_or("");
+        assert!(
+            !local_err.contains("OSSAccessKeyId"),
+            "leaked in job.error: {local_err}"
+        );
+        assert!(
+            !local_err.contains("SECRET_SIG"),
+            "leaked in job.error: {local_err}"
+        );
+        let cloud_msgs: String = reported
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("message").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !cloud_msgs.contains("OSSAccessKeyId"),
+            "leaked in cloud report: {cloud_msgs}"
+        );
+        assert!(
+            !cloud_msgs.contains("SECRET_SIG"),
+            "leaked in cloud report: {cloud_msgs}"
+        );
+
+        srv.abort();
     }
 }

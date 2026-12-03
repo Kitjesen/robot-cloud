@@ -1,8 +1,8 @@
 use crate::{
     ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HardwareProbeConfig,
-    HardwareStatusCache, HealthCheck, JobOrigin, JobPhase, LiveSafetySummary, ManifestEnvelope,
-    NmcliRunner, SystemHealthCheck, SystemNmcliRunner, Updater, WifiConnectRequest,
-    WifiForgetRequest, cloud, summarize_live_safety, wifi,
+    HardwareStatusCache, JobOrigin, JobPhase, LiveSafetySummary, ManifestEnvelope, NmcliRunner,
+    SystemHealthCheck, SystemNmcliRunner, Updater, WifiConnectRequest, WifiForgetRequest, cloud,
+    summarize_live_safety, wifi,
 };
 use axum::{
     Json, Router,
@@ -798,13 +798,12 @@ fn spawn_safe_window_waiter(state: ApiState, job_id: String) {
                     .ok()
                     .and_then(|r| r.ok())
                     .is_some_and(|st| {
-                        let grounded = st.cms_state.as_deref().is_none_or(|s| {
-                            s.trim().is_empty() || s.trim().eq_ignore_ascii_case("grounded")
-                        });
-                        let vbus_ok = st.vbus_min_v.is_none_or(|v| v <= 0.0 || v >= min_vbus_v);
-                        let battery_ok =
-                            st.battery_percent.unwrap_or(profile_battery) >= min_battery;
-                        !st.motor_output_enabled && grounded && vbus_ok && battery_ok
+                        crate::store::evaluate_safety_status(
+                            &st,
+                            profile_battery,
+                            min_battery,
+                            min_vbus_v,
+                        ) == crate::SafetyDecision::Safe
                     });
                 if !is_safe_ready {
                     continue;
@@ -862,93 +861,38 @@ fn spawn_post_install_health_verifier(
         return;
     }
     tokio::spawn(async move {
+        let timeout_ms = job.manifest.rollback_policy.health_timeout_ms;
+        let poll_interval = Duration::from_millis(200);
         if is_non_brainstem_component {
             if let Some(ref url) = job.manifest.health_url {
                 let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
-                run_lock_free_health_poll(
-                    updater,
+                let _ = crate::cloud::run_unlocked_health_and_rollback(
+                    &updater,
                     comp_checker,
-                    job.job_id,
-                    job.boot_id_before,
-                    Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms),
-                    false,
+                    None,
+                    "",
+                    &job.job_id,
+                    timeout_ms,
+                    poll_interval,
                 )
                 .await;
             } else {
                 let guard = updater.lock().await;
-                let _ = guard
-                    .execute_active_job::<SystemHealthCheck, _>(
-                        None,
-                        Duration::from_millis(500),
-                        |_| {},
-                    )
-                    .await;
+                let _ = guard.complete_component_without_health_url(&job.job_id);
             }
         } else if let Some(checker) = brainstem_health {
-            run_lock_free_health_poll(
-                updater,
+            let _ = crate::cloud::run_unlocked_health_and_rollback(
+                &updater,
                 checker,
-                job.job_id,
-                job.boot_id_before,
-                Duration::from_millis(job.manifest.rollback_policy.health_timeout_ms),
-                true,
+                None,
+                "",
+                &job.job_id,
+                timeout_ms,
+                poll_interval,
             )
             .await;
         }
     });
-}
-
-async fn run_lock_free_health_poll<C: HealthCheck + 'static>(
-    updater: Arc<Mutex<Updater>>,
-    checker: Arc<C>,
-    job_id: String,
-    boot_id_before: Option<String>,
-    timeout: Duration,
-    require_boot_change: bool,
-) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let c = checker.clone();
-        let check_res = tokio::task::spawn_blocking(move || c.check())
-            .await
-            .map_err(|e| anyhow::anyhow!("health_check_join: {e}"))
-            .and_then(|r| r);
-        if let Ok(ref rep) = check_res {
-            let boot_changed = !require_boot_change
-                || boot_id_before
-                    .as_deref()
-                    .is_none_or(|b| rep.boot_id.is_empty() || rep.boot_id != b);
-            if rep.ok && rep.brainstem_ready && rep.strategy_ready && boot_changed {
-                let guard = updater.lock().await;
-                if guard
-                    .job()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|j| j.job_id == job_id && !j.phase.is_terminal())
-                    && let Ok(done) = guard.check_health(checker.as_ref())
-                    && done.phase == JobPhase::Succeeded
-                {
-                    return;
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    let guard = updater.lock().await;
-    if guard
-        .job()
-        .ok()
-        .flatten()
-        .is_some_and(|j| j.job_id == job_id && !j.phase.is_terminal())
-    {
-        let _ = guard.check_health(checker.as_ref());
-        let _ = guard
-            .rollback_with_poll(checker, Duration::from_millis(500))
-            .await;
-    }
 }
 
 async fn check_health(
@@ -1447,6 +1391,8 @@ mod tests {
                     cms_state: Some(if motors_on { "standing" } else { "grounded" }.into()),
                     vbus_min_v: Some(52.4),
                     battery_percent: Some(86),
+                    low_voltage_lockout: None,
+                    battery_alert: None,
                 })
             }
         }
@@ -1721,6 +1667,8 @@ mod tests {
                     cms_state: Some(if motors_on { "standing" } else { "grounded" }.into()),
                     vbus_min_v: Some(vbus),
                     battery_percent: Some(80),
+                    low_voltage_lockout: None,
+                    battery_alert: None,
                 })
             }
         }
@@ -2088,5 +2036,234 @@ mod tests {
             .unwrap();
         assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
         srv_tok.abort();
+    }
+
+    #[tokio::test]
+    async fn lan_auto_verify_transitions_to_health_checking_and_auto_rolls_back_on_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRestarter(Arc<AtomicUsize>);
+        impl crate::ServiceRestarter for CountingRestarter {
+            fn restart(&self, _unit: &str) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[97; 32]);
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let restarts_srv = restarts.clone();
+
+        // Mock brainstem :5054/health:
+        // - restart 0 (pre-upgrade): healthy v0.0.3 grounded
+        // - restart 1 (bad v0.0.4): HTTP 503 unhealthy -> forces rollback!
+        // - restart 2 (rolled back v0.0.3): healthy v0.0.3 grounded -> completes RolledBack!
+        let health_app = Router::new().route(
+            "/health",
+            get(move || {
+                let n = restarts_srv.load(Ordering::SeqCst);
+                async move {
+                    if n == 1 {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "ok": false,
+                                "brainstem_ready": false,
+                                "motor_output_enabled": false,
+                                "cms_state": "grounded"
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "boot_id": format!("boot-{n}"),
+                                "version": "0.0.3",
+                                "release_id": "rel-0.0.3",
+                                "brainstem_ready": true,
+                                "strategy_ready": true,
+                                "can_read_only": false,
+                                "motor_output_enabled": false,
+                                "cms_state": "grounded",
+                                "vbus_min_v": 48.2,
+                                "battery_percent": 90
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let h_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_addr = h_listener.local_addr().unwrap();
+        let h_srv = tokio::spawn(async move {
+            let _ = axum::serve(h_listener, health_app).await;
+        });
+
+        let key_path = dir.path().join("pub.pem");
+        std::fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let components_root = dir.path().join("components");
+        let v3_dir = components_root.join("brainstem/releases/0.0.3");
+        std::fs::create_dir_all(v3_dir.join("bin")).unwrap();
+        std::fs::write(v3_dir.join("bin/doso-brainstem"), b"#!/bin/sh\necho v3\n").unwrap();
+        let current_link = components_root.join("brainstem/current");
+        let lkg_link = components_root.join("brainstem/last-known-good");
+        crate::atomic_swap_link(&current_link, &v3_dir).unwrap();
+        crate::atomic_swap_link(&lkg_link, &v3_dir).unwrap();
+
+        let cfg = crate::UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "dev-lan-rb".into(),
+            model: "THUNDER 01".into(),
+            hardware_revision: "rdk-s100p".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "0.0.3".into(),
+            current_version: "0.0.3".into(),
+            battery_percent: 90,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root),
+            keep_history: 3,
+            require_can_read_only: false,
+            min_vbus_v: crate::DEFAULT_MIN_VBUS_V,
+            ota_unit: crate::DEFAULT_OTA_UNIT.into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        let health_checker = SystemHealthCheck::simple_http(format!("http://{h_addr}/health"));
+        let updater = Updater::with_restarter(cfg, Arc::new(CountingRestarter(restarts.clone())))
+            .unwrap()
+            .with_safety_check(Arc::new(health_checker.clone()))
+            .with_health_check(Arc::new(health_checker.clone()));
+        let updater = Arc::new(Mutex::new(updater));
+
+        let app = build_router_with_options(
+            updater.clone(),
+            Some("admin-tok".into()),
+            Some(Arc::new(health_checker)),
+            ServerOptions {
+                lan_signed_only: true,
+                safe_window_poll_interval: Duration::from_millis(20),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Build valid minimal brainstem v0.0.4 tar.gz.
+        let src_dir = dir.path().join("src-v4");
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        let bin_bytes = b"#!/bin/sh\necho bad-v4\n";
+        std::fs::write(src_dir.join("bin/doso-brainstem"), bin_bytes).unwrap();
+        let tar_path = dir.path().join("brainstem-0.0.4.tar.gz");
+        assert!(
+            std::process::Command::new("tar")
+                .args(["-czf"])
+                .arg(&tar_path)
+                .args(["-C"])
+                .arg(&src_dir)
+                .arg("bin/doso-brainstem")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let tar_bytes = std::fs::read(&tar_path).unwrap();
+
+        let mut manifest = make_manifest(
+            "stable",
+            ArtifactType::BrainstemRelease,
+            None,
+            "0.0.4",
+            40,
+            &tar_bytes,
+        );
+        manifest.rollback_policy.health_timeout_ms = 350;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let job: serde_json::Value = client
+            .post(format!("http://{addr}/v1/ota/jobs"))
+            .json(&json!({
+                "manifest": sign_manifest(&manifest, &key),
+                "idempotencyKey": "k-lan-rb"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_id = job["jobId"].as_str().unwrap();
+
+        assert_eq!(
+            client
+                .put(format!("http://{addr}/v1/ota/jobs/{job_id}/upload"))
+                .body(tar_bytes)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let inst: serde_json::Value = client
+            .post(format!("http://{addr}/v1/ota/jobs/{job_id}/install"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inst["phase"], "rebooting");
+
+        let mut saw_health_checking = false;
+        let mut rolled_back = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let st: serde_json::Value = client
+                .get(format!("http://{addr}/v1/ota/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let phase = st["job"]["phase"].as_str().unwrap_or("");
+            if phase == "health_checking" {
+                saw_health_checking = true;
+            }
+            if phase == "rolled_back" {
+                rolled_back = true;
+                break;
+            }
+        }
+        assert!(
+            rolled_back,
+            "LAN auto-verify must automatically roll back on post-upgrade health failure"
+        );
+        assert!(
+            saw_health_checking || restarts.load(Ordering::SeqCst) >= 2,
+            "must transition through health_checking and perform rollback restart"
+        );
+        assert_eq!(crate::read_link_target(&current_link).unwrap(), v3_dir);
+        assert_eq!(restarts.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+        h_srv.abort();
     }
 }

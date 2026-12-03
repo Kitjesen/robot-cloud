@@ -43,11 +43,11 @@ pub struct PolicyPushFailure {
 
 impl PolicyPushFailure {
     /// Returns true if `:5054` explicitly rejected the policy before mutating slot state
-    /// (schema/golden/shadow validation gates in `hot_deploy.rs`).
+    /// (schema/golden/shadow/safety validation gates in `hot_deploy.rs`).
     pub fn is_pre_mutation_gate(&self) -> bool {
         matches!(
             self.stage.as_deref(),
-            Some("golden_or_schema_gate" | "shadow_eval" | "register")
+            Some("golden_or_schema_gate" | "shadow_eval" | "safety_gate" | "register")
         )
     }
 }
