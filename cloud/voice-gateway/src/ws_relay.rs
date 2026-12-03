@@ -165,7 +165,14 @@ fn build_upstream_ws_request(
     client_headers: &HeaderMap,
     query: &HashMap<String, String>,
     channel: Channel,
-) -> Result<(tokio_tungstenite::tungstenite::http::Request<()>, &'static str, String), Box<Response>> {
+) -> Result<
+    (
+        tokio_tungstenite::tungstenite::http::Request<()>,
+        &'static str,
+        String,
+    ),
+    Box<Response>,
+> {
     match channel {
         Channel::Asr => {
             let mut req = state

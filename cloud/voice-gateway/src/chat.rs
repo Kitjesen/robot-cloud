@@ -213,10 +213,7 @@ pub async fn handle_chat_completions(
         if status.is_success() {
             state.circuits.record_success(cand.name);
             if failover_used {
-                state
-                    .metrics
-                    .chat_failovers
-                    .fetch_add(1, Ordering::Relaxed);
+                state.metrics.chat_failovers.fetch_add(1, Ordering::Relaxed);
             }
         } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             state

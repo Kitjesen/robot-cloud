@@ -121,7 +121,12 @@ pub fn verify_signed_token_with_keys(
         .map_err(|_| AuthError::unauthorized("invalid token payload JSON"))?;
 
     // Dual-key smooth rotation: check explicit `kid` first when present; otherwise verify across active keys.
-    let sig_ok = if let Some(kid) = claims.kid.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+    let sig_ok = if let Some(kid) = claims
+        .kid
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
         keys.get(kid)
             .map(|secret| verify_hmac(secret, payload_b64, &sig_bytes))
             .unwrap_or(false)

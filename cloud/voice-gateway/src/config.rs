@@ -24,6 +24,7 @@ pub struct VoiceGatewayConfig {
     pub shared_token: Option<String>,
     pub token_signing_secret: Option<String>,
     pub token_signing_keys: HashMap<String, String>,
+    pub admin_token: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub remote_config_path: Option<PathBuf>,
     pub dashscope_url: String,
@@ -67,15 +68,14 @@ impl VoiceGatewayConfig {
         let device_registry_path = env_opt("DOSO_VOICE_DEVICE_REGISTRY").map(PathBuf::from);
         let shared_token = env_opt("DOSO_VOICE_SHARED_TOKEN");
         let token_signing_secret = env_opt("DOSO_VOICE_TOKEN_SIGNING_SECRET");
-        let mut token_signing_keys = parse_signing_keys(env_opt("DOSO_VOICE_TOKEN_SIGNING_KEYS").as_deref());
+        let mut token_signing_keys =
+            parse_signing_keys(env_opt("DOSO_VOICE_TOKEN_SIGNING_KEYS").as_deref());
         if let Some(secret) = &token_signing_secret {
             token_signing_keys
                 .entry("default".to_string())
                 .or_insert_with(|| secret.clone());
         }
-        if device_registry_path.is_none()
-            && shared_token.is_none()
-            && token_signing_keys.is_empty()
+        if device_registry_path.is_none() && shared_token.is_none() && token_signing_keys.is_empty()
         {
             bail!(
                 "configure at least one of DOSO_VOICE_DEVICE_REGISTRY, DOSO_VOICE_TOKEN_SIGNING_SECRET, DOSO_VOICE_TOKEN_SIGNING_KEYS, or DOSO_VOICE_SHARED_TOKEN"
@@ -104,6 +104,7 @@ impl VoiceGatewayConfig {
             shared_token,
             token_signing_secret,
             token_signing_keys,
+            admin_token: env_opt("DOSO_VOICE_ADMIN_TOKEN"),
             state_dir: env_opt("DOSO_VOICE_STATE_DIR").map(PathBuf::from),
             remote_config_path: env_opt("DOSO_VOICE_REMOTE_CONFIG").map(PathBuf::from),
             dashscope_url: env_opt("DASHSCOPE_BASE_URL")

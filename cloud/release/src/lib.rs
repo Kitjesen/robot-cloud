@@ -4532,17 +4532,32 @@ fn oss_signed_query(
 }
 
 /// Signs an Aliyun OSS GET URL using Unix timestamp in **seconds**.
+///
+/// For local loopback simulation/integration harnesses only (`http://127.0.0.1[:port]` or
+/// `http://localhost[:port]`), emits a path-style loopback HTTP URL so local `doso-ota`
+/// agents with `DOSO_OTA_ALLOW_HTTP=1` can fetch real signed artifacts without external OSS.
+/// Non-loopback endpoints always use virtual-hosted HTTPS.
 pub fn oss_signed_url(config: &Config, object_key: &str, now_secs: i64) -> Result<String> {
     let bucket = config.oss_bucket.trim();
-    let endpoint = config
-        .oss_endpoint
-        .trim()
+    let raw_endpoint = config.oss_endpoint.trim();
+    let key = object_key.trim().trim_start_matches('/');
+    let query = oss_signed_query(config, "GET", key, now_secs)?;
+    if let Ok(parsed) = url::Url::parse(raw_endpoint)
+        && parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+    {
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        return Ok(format!("http://{authority}/{bucket}/{key}?{query}"));
+    }
+    let endpoint = raw_endpoint
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_end_matches('/');
-    let key = object_key.trim().trim_start_matches('/');
     ensure!(!endpoint.is_empty(), "oss_endpoint_empty");
-    let query = oss_signed_query(config, "GET", key, now_secs)?;
     Ok(format!("https://{bucket}.{endpoint}/{key}?{query}"))
 }
 
@@ -4712,6 +4727,28 @@ mod tests {
         );
         assert!(url.contains("Expires=1700000600"));
         assert!(!url.contains("secret"));
+
+        // Loopback HTTP endpoint emits path-style http://127.0.0.1:<port>/<bucket>/<key>?...
+        let mut loopback_cfg = config.clone();
+        loopback_cfg.oss_endpoint = "http://127.0.0.1:19000".into();
+        let local_url =
+            oss_signed_url(&loopback_cfg, "firmware/qa/a.bundle", 1_700_000_000).unwrap();
+        assert!(
+            local_url.starts_with("http://127.0.0.1:19000/doso-ota/firmware/qa/a.bundle?"),
+            "local_url={local_url}"
+        );
+        assert!(local_url.contains("Signature="));
+
+        // Non-loopback http:// endpoints are still strictly forced to HTTPS virtual-hosted style
+        let mut remote_http_cfg = config;
+        remote_http_cfg.oss_endpoint = "http://oss-cn-shanghai.aliyuncs.com".into();
+        let remote_url =
+            oss_signed_url(&remote_http_cfg, "firmware/qa/a.bundle", 1_700_000_000).unwrap();
+        assert!(
+            remote_url
+                .starts_with("https://doso-ota.oss-cn-shanghai.aliyuncs.com/firmware/qa/a.bundle?"),
+            "remote_url={remote_url}"
+        );
     }
 
     struct TestDir(PathBuf);
