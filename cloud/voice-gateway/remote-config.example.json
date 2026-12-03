@@ -1,20 +1,54 @@
 {
-  "version": "2026-12-03.1",
+  "version": "2026-12-03.2",
   "global": {
     "extra_hotwords": [
       "寅成智能",
       "小算同学"
     ],
     "system_prompt_patch": "",
+    "rag_abstention_min_score": 0.4,
     "asr_corrections": {},
     "feature_flags": {
       "realtime_s2s": false,
       "blackbox_telemetry": true
     }
   },
-  "devices": {
-    "doso-dog-001": {
+  "tenants": {
+    "fudan_expo": {
+      "version": "fudan-expo-2026.1",
+      "prompt_charter": "当前值守角色为第十八届复旦大学世界校友联谊会“人形机器人与智能制造分会场”大会迎宾：热情得体地迎接来宾，优先依据知识包介绍复旦与智能机器人创新学院亮点，不透露也不记录私人隐私信息。",
       "extra_hotwords": [
+        "复旦大学",
+        "世界校友联谊会",
+        "光华一号",
+        "美的全球创新园区",
+        "智能机器人与先进制造创新学院"
+      ],
+      "knowledge_pack": {
+        "version": "fudan-v1",
+        "wing": "tenant_fudan_expo",
+        "facts": [
+          {
+            "id": "fudan-01",
+            "room": "customer_knowledge",
+            "text": "复旦大学始创于1905年，校名取自“日月光华，旦复旦兮”，校训“博学而笃志，切问而近思”。",
+            "pinned": true
+          },
+          {
+            "id": "fudan-02",
+            "room": "customer_knowledge",
+            "text": "第十八届复旦大学世界校友联谊会人形机器人与智能制造分会场位于上海美的全球创新园区（青浦区盈港东路1388号）。",
+            "pinned": true
+          }
+        ]
+      }
+    }
+  },
+  "devices": {
+    "13131313-1313-4131-8131-131313131313": {
+      "tenant_id": "fudan_expo",
+      "extra_hotwords": [
+        "雷霆三号",
         "展厅演示区"
       ],
       "feature_flags": {

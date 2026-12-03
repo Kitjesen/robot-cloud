@@ -16,6 +16,8 @@ use crate::auth::{AuthError, AuthenticatedDevice, Channel};
 pub struct DeviceDailyUsage {
     pub chat_requests: u64,
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub asr_sessions: u64,
@@ -45,6 +47,7 @@ pub struct UsageAuditRecord<'a> {
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub bytes_in: u64,
@@ -154,6 +157,7 @@ impl MeteringStore {
         ttft_ms: Option<u64>,
         duration_ms: u64,
         prompt_tokens: u64,
+        cached_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
         bytes_in: u64,
@@ -171,6 +175,7 @@ impl MeteringStore {
             let entry = guard.devices.entry(device_id.to_string()).or_default();
             entry.chat_requests += 1;
             entry.prompt_tokens += prompt_tokens;
+            entry.cached_tokens += cached_tokens;
             entry.completion_tokens += completion_tokens;
             entry.total_tokens += effective_total;
             entry.bytes_in += bytes_in;
@@ -200,6 +205,7 @@ impl MeteringStore {
             ttft_ms,
             duration_ms,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             total_tokens: effective_total,
             bytes_in,
@@ -254,6 +260,7 @@ impl MeteringStore {
             ttft_ms: None,
             duration_ms,
             prompt_tokens: 0,
+            cached_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
             bytes_in,
@@ -287,11 +294,13 @@ impl MeteringStore {
         let mut guard = self.inner.lock().expect("metering mutex poisoned");
         Self::roll_day_locked(&mut guard);
         let mut total_tokens = 0u64;
+        let mut total_cached_tokens = 0u64;
         let mut total_audio_sec = 0u64;
         let mut total_bytes_in = 0u64;
         let mut total_bytes_out = 0u64;
         for u in guard.devices.values() {
             total_tokens += u.total_tokens;
+            total_cached_tokens += u.cached_tokens;
             total_audio_sec += u.audio_seconds;
             total_bytes_in += u.bytes_in;
             total_bytes_out += u.bytes_out;
@@ -301,6 +310,7 @@ impl MeteringStore {
             "day": guard.day,
             "active_devices_today": guard.devices.len(),
             "total_tokens_today": total_tokens,
+            "total_cached_tokens_today": total_cached_tokens,
             "total_audio_seconds_today": total_audio_sec,
             "total_bytes_in_today": total_bytes_in,
             "total_bytes_out_today": total_bytes_out,
@@ -310,15 +320,17 @@ impl MeteringStore {
         })
     }
 
-    pub fn totals_for_prom(&self) -> (u64, u64, u64, u64, u64, u64) {
+    pub fn totals_for_prom(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         let mut guard = self.inner.lock().expect("metering mutex poisoned");
         Self::roll_day_locked(&mut guard);
         let mut total_tokens = 0u64;
+        let mut total_cached_tokens = 0u64;
         let mut total_audio_sec = 0u64;
         let mut total_bytes_in = 0u64;
         let mut total_bytes_out = 0u64;
         for u in guard.devices.values() {
             total_tokens += u.total_tokens;
+            total_cached_tokens += u.cached_tokens;
             total_audio_sec += u.audio_seconds;
             total_bytes_in += u.bytes_in;
             total_bytes_out += u.bytes_out;
@@ -326,6 +338,7 @@ impl MeteringStore {
         let (ttft_avg, ttft_p95) = compute_ttft_stats(&guard.ttft_samples_ms);
         (
             total_tokens,
+            total_cached_tokens,
             total_audio_sec,
             total_bytes_in,
             total_bytes_out,

@@ -79,7 +79,7 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
                         let sse = concat!(
                             "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
                             "data: {\"choices\":[{\"delta\":{\"content\":\"，云网关正常\"}}]}\n\n",
-                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":15,\"total_tokens\":25}}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":15,\"total_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
                             "data: [DONE]\n\n"
                         );
                         Response::builder()
@@ -92,7 +92,12 @@ async fn spawn_mock_upstreams() -> (String, String, Arc<CapturedUpstream>) {
                             "id": "chatcmpl-upstream",
                             "model": model,
                             "choices": [{"message": {"role": "assistant", "content": "upstream-json-ok"}}],
-                            "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+                            "usage": {
+                                "prompt_tokens": 12,
+                                "completion_tokens": 8,
+                                "total_tokens": 20,
+                                "prompt_tokens_details": {"cached_tokens": 6}
+                            }
                         }))
                         .into_response()
                     }
@@ -242,6 +247,7 @@ fn test_config(
         device_registry_path: registry_path,
         shared_token: None,
         token_signing_secret: Some("super-hmac-secret-test".to_string()),
+        token_signing_keys: HashMap::new(),
         state_dir,
         remote_config_path,
         dashscope_url: format!("{up_http}/dashscope/chat/completions"),
@@ -460,6 +466,7 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         &SignedTokenClaims {
             did: "dog-signed-002".to_string(),
             exp: now_sec + 3600,
+            kid: None,
             rpm: Some(10),
             daily_token_limit: Some(1000),
             daily_audio_sec_limit: Some(600),
@@ -474,6 +481,7 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         &SignedTokenClaims {
             did: "dog-signed-002".to_string(),
             exp: now_sec - 10,
+            kid: None,
             rpm: None,
             daily_token_limit: None,
             daily_audio_sec_limit: None,
@@ -488,6 +496,7 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         &SignedTokenClaims {
             did: "dog-disabled".to_string(),
             exp: now_sec + 3600,
+            kid: None,
             rpm: None,
             daily_token_limit: None,
             daily_audio_sec_limit: None,
@@ -544,6 +553,7 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         &SignedTokenClaims {
             did: "dog-tight-003".to_string(),
             exp: now_sec + 3600,
+            kid: None,
             rpm: Some(10),
             daily_token_limit: Some(15),
             daily_audio_sec_limit: None,
@@ -633,6 +643,265 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     assert!(prom_text.contains("doso_voice_rejected_total{reason=\"budget\"} 1"));
     assert!(prom_text.contains("doso_voice_config_polls_total 2"));
     assert!(prom_text.contains("doso_voice_blackbox_events_total 1"));
+    assert!(prom_text.contains("doso_voice_daily_cached_tokens_total 16"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn p0_hardening_dual_kid_rotation_multi_tenant_config_cached_tokens_and_pii_scrubbing() {
+    let (up_http, up_ws, _captured) = spawn_mock_upstreams().await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("doso-vg-p0-{}", uuid::Uuid::new_v4()));
+    let state_dir = tmp_dir.join("state");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let remote_cfg_path = tmp_dir.join("remote-config.json");
+    std::fs::write(
+        &remote_cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "version": "2026-12-03.p0",
+            "global": {
+                "extra_hotwords": ["寅成智能"],
+                "rag_abstention_min_score": 0.45
+            },
+            "tenants": {
+                "expo_a": {
+                    "extra_hotwords": ["复旦新工科"],
+                    "prompt_charter": "你是A展厅接待助手，严格基于知识库回答。",
+                    "rag_abstention_min_score": 0.65,
+                    "knowledge_pack": {
+                        "version": "expo-a-v1",
+                        "items": [
+                            {"id": "a1", "title": "展位", "content": "位于A馆1号门"}
+                        ]
+                    }
+                },
+                "expo_b": {
+                    "extra_hotwords": ["张江科学城"],
+                    "prompt_charter": "你是B展厅接待助手。",
+                    "knowledge_pack": {
+                        "version": "expo-b-v1",
+                        "items": [
+                            {"id": "b1", "title": "展位", "content": "位于B馆2号门"}
+                        ]
+                    }
+                }
+            },
+            "devices": {
+                "dog-tenant-a": {
+                    "tenant_id": "expo_a",
+                    "extra_hotwords": ["一号机"]
+                },
+                "dog-tenant-b": {
+                    "tenant_id": "expo_b"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = test_config(
+        &up_http,
+        &up_ws,
+        None,
+        Some(state_dir.clone()),
+        Some(remote_cfg_path),
+    );
+    cfg.token_signing_secret = None;
+    cfg.token_signing_keys
+        .insert("k1".to_string(), "secret-key-k1-rotation".to_string());
+    cfg.token_signing_keys
+        .insert("k2".to_string(), "secret-key-k2-rotation".to_string());
+
+    let (gw_http, _gw_ws, state) = spawn_gateway(cfg).await;
+    let client = reqwest::Client::new();
+
+    // 1. /voice/healthz reports 2 active signing keys
+    let health: Value = client
+        .get(format!("{gw_http}/voice/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["auth"]["signed_tokens"], true);
+    assert_eq!(health["auth"]["active_signing_keys"], 2);
+
+    // 2. Dual-key HMAC rotation: both k1 and k2 accepted; mismatched or unknown kid rejected
+    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let tok_k1 = mint_signed_token(
+        "secret-key-k1-rotation",
+        &SignedTokenClaims {
+            did: "dog-tenant-a".to_string(),
+            exp: now_sec + 3600,
+            kid: Some("k1".to_string()),
+            rpm: Some(30),
+            daily_token_limit: Some(100_000),
+            daily_audio_sec_limit: Some(3600),
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+    let tok_k2 = mint_signed_token(
+        "secret-key-k2-rotation",
+        &SignedTokenClaims {
+            did: "dog-tenant-b".to_string(),
+            exp: now_sec + 3600,
+            kid: Some("k2".to_string()),
+            rpm: Some(30),
+            daily_token_limit: Some(100_000),
+            daily_audio_sec_limit: Some(3600),
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+    let tok_wrong_kid = mint_signed_token(
+        "secret-key-k2-rotation",
+        &SignedTokenClaims {
+            did: "dog-tenant-a".to_string(),
+            exp: now_sec + 3600,
+            kid: Some("k1".to_string()),
+            rpm: None,
+            daily_token_limit: None,
+            daily_audio_sec_limit: None,
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+    let tok_unknown_kid = mint_signed_token(
+        "secret-key-k2-rotation",
+        &SignedTokenClaims {
+            did: "dog-tenant-a".to_string(),
+            exp: now_sec + 3600,
+            kid: Some("k99".to_string()),
+            rpm: None,
+            daily_token_limit: None,
+            daily_audio_sec_limit: None,
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+
+    let r_k1 = client
+        .post(format!("{gw_http}/voice/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {tok_k1}"))
+        .header("X-Device-Id", "dog-tenant-a")
+        .json(&json!({"model": "qwen3.5-flash", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_k1.status(), StatusCode::OK);
+
+    let r_k2 = client
+        .post(format!("{gw_http}/voice/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {tok_k2}"))
+        .header("X-Device-Id", "dog-tenant-b")
+        .json(&json!({"model": "qwen3.5-flash", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_k2.status(), StatusCode::OK);
+    let _ = r_k2.text().await.unwrap();
+
+    for bad_tok in [&tok_wrong_kid, &tok_unknown_kid] {
+        let bad = client
+            .post(format!("{gw_http}/voice/v1/chat/completions"))
+            .header("Authorization", format!("Bearer {bad_tok}"))
+            .header("X-Device-Id", "dog-tenant-a")
+            .json(&json!({"model": "qwen3.5-flash", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 3. Multi-tenant config merge (global -> tenant -> device) + ETag isolation
+    let cfg_a_resp = client
+        .get(format!("{gw_http}/voice/v1/config"))
+        .header("Authorization", format!("Bearer {tok_k1}"))
+        .header("X-Device-Id", "dog-tenant-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_a_resp.status(), StatusCode::OK);
+    let etag_a = cfg_a_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let cfg_a: Value = cfg_a_resp.json().await.unwrap();
+    assert_eq!(cfg_a["tenant_id"], "expo_a");
+    assert_eq!(cfg_a["prompt_charter"], "你是A展厅接待助手，严格基于知识库回答。");
+    assert_eq!(cfg_a["rag_abstention_min_score"], 0.65);
+    assert_eq!(cfg_a["knowledge_pack"]["version"], "expo-a-v1");
+    assert_eq!(cfg_a["extra_hotwords"], json!(["寅成智能", "复旦新工科", "一号机"]));
+
+    let cfg_b_resp = client
+        .get(format!("{gw_http}/voice/v1/config"))
+        .header("Authorization", format!("Bearer {tok_k2}"))
+        .header("X-Device-Id", "dog-tenant-b")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_b_resp.status(), StatusCode::OK);
+    let etag_b = cfg_b_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let cfg_b: Value = cfg_b_resp.json().await.unwrap();
+    assert_eq!(cfg_b["tenant_id"], "expo_b");
+    assert_eq!(cfg_b["knowledge_pack"]["version"], "expo-b-v1");
+    assert_eq!(cfg_b["rag_abstention_min_score"], 0.45);
+    assert_ne!(etag_a, etag_b);
+
+    // 4. Server-side PIPL PII redaction on /voice/v1/telemetry/event
+    let pii_resp = client
+        .post(format!("{gw_http}/voice/v1/telemetry/event"))
+        .header("Authorization", format!("Bearer {tok_k1}"))
+        .header("X-Device-Id", "dog-tenant-a")
+        .json(&json!({
+            "trigger": "pii_audit",
+            "note": "联系13812345678 身份证31010119900101123X 邮箱alice@example.com",
+            "debug_header": "Bearer topsecret123456 sk-abcdef1234567890 doso1.payload.signature123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pii_resp.status(), StatusCode::ACCEPTED);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    state.metering.flush_now();
+
+    let bb_text = std::fs::read_to_string(state_dir.join("blackbox-events.jsonl")).unwrap();
+    assert!(!bb_text.contains("13812345678"));
+    assert!(!bb_text.contains("31010119900101123X"));
+    assert!(!bb_text.contains("alice@example.com"));
+    assert!(!bb_text.contains("topsecret123456"));
+    assert!(!bb_text.contains("sk-abcdef1234567890"));
+    assert!(!bb_text.contains("doso1.payload.signature123"));
+    assert!(bb_text.contains("[PHONE_REDACTED]"));
+    assert!(bb_text.contains("[ID_REDACTED]"));
+    assert!(bb_text.contains("[EMAIL_REDACTED]"));
+    assert!(bb_text.contains("[REDACTED]"));
+
+    // 5. FinOps cached_tokens metering in audit log + Prometheus (6 JSON + 4 SSE = 10)
+    let audit_text = std::fs::read_to_string(state_dir.join("usage-audit.jsonl")).unwrap();
+    assert!(audit_text.contains("\"cached_tokens\":6"));
+    assert!(audit_text.contains("\"cached_tokens\":4"));
+
+    let prom_text = client
+        .get(format!("{gw_http}/metrics/prom"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom_text.contains("doso_voice_daily_cached_tokens_total 10"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
