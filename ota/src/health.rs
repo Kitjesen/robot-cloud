@@ -49,6 +49,18 @@ pub struct HealthReport {
         skip_serializing_if = "Option::is_none"
     )]
     pub battery_percent: Option<u8>,
+    #[serde(
+        default,
+        alias = "low_voltage_lockout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub low_voltage_lockout: Option<bool>,
+    #[serde(
+        default,
+        alias = "battery_alert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub battery_alert: Option<String>,
 }
 
 pub trait HealthCheck: Send + Sync {
@@ -70,6 +82,18 @@ pub struct SafetyStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub battery_percent: Option<u8>,
+    #[serde(
+        default,
+        alias = "low_voltage_lockout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub low_voltage_lockout: Option<bool>,
+    #[serde(
+        default,
+        alias = "battery_alert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub battery_alert: Option<String>,
 }
 
 impl From<&HealthReport> for SafetyStatus {
@@ -79,6 +103,8 @@ impl From<&HealthReport> for SafetyStatus {
             cms_state: report.cms_state.clone(),
             vbus_min_v: report.vbus_min_v,
             battery_percent: report.battery_percent,
+            low_voltage_lockout: report.low_voltage_lockout,
+            battery_alert: report.battery_alert.clone(),
         }
     }
 }
@@ -140,6 +166,13 @@ impl SafetyPreCheck for HttpSafetyPreCheck {
     }
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
 #[derive(Clone)]
 pub struct SystemHealthCheck {
     pub boot_id_path: Option<PathBuf>,
@@ -148,6 +181,8 @@ pub struct SystemHealthCheck {
     pub can_marker: Option<PathBuf>,
     pub verify_key: Option<VerifyingKey>,
     pub require_can_read_only: bool,
+    pub require_all_motors_online: bool,
+    pub require_imu_fresh: bool,
 }
 
 impl SystemHealthCheck {
@@ -174,13 +209,9 @@ impl SystemHealthCheck {
         let can_marker = std::env::var_os("DOSO_OTA_CAN_MARKER")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let require_can_read_only = matches!(
-            std::env::var("DOSO_OTA_REQUIRE_CAN_READ_ONLY")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "true" | "TRUE" | "yes")
-        );
+        let require_can_read_only = env_flag_enabled("DOSO_OTA_REQUIRE_CAN_READ_ONLY");
+        let require_all_motors_online = env_flag_enabled("DOSO_OTA_REQUIRE_ALL_MOTORS_ONLINE");
+        let require_imu_fresh = env_flag_enabled("DOSO_OTA_REQUIRE_IMU_FRESH");
         Ok(Self {
             boot_id_path,
             brainstem_url,
@@ -188,6 +219,8 @@ impl SystemHealthCheck {
             can_marker,
             verify_key,
             require_can_read_only,
+            require_all_motors_online,
+            require_imu_fresh,
         })
     }
 
@@ -199,11 +232,23 @@ impl SystemHealthCheck {
             can_marker: None,
             verify_key: None,
             require_can_read_only: false,
+            require_all_motors_online: false,
+            require_imu_fresh: false,
         }
     }
 
     pub fn with_require_can_read_only(mut self, require: bool) -> Self {
         self.require_can_read_only = require;
+        self
+    }
+
+    pub fn with_require_all_motors_online(mut self, require: bool) -> Self {
+        self.require_all_motors_online = require;
+        self
+    }
+
+    pub fn with_require_imu_fresh(mut self, require: bool) -> Self {
+        self.require_imu_fresh = require;
         self
     }
 }
@@ -259,6 +304,14 @@ impl HealthCheck for SystemHealthCheck {
                 !report.motor_output_enabled.unwrap_or(false),
                 "motor_output_enabled_during_health_check"
             );
+        }
+        if !report.can_read_only {
+            if self.require_all_motors_online {
+                ensure!(report.online_mask == Some(0xFFFF), "motors_not_all_online");
+            }
+            if self.require_imu_fresh {
+                ensure!(report.imu_fresh == Some(true), "imu_not_fresh");
+            }
         }
         Ok(report)
     }
@@ -341,6 +394,8 @@ impl HealthCheck for ComponentHttpHealthCheck {
             imu_fresh: None,
             vbus_min_v: None,
             battery_percent: None,
+            low_voltage_lockout: None,
+            battery_alert: None,
         })
     }
 }
@@ -425,6 +480,8 @@ pub fn decode_signed_health(body: &[u8], key: &VerifyingKey) -> Result<HealthRep
         imu_fresh: Some(flat.core.imu_fresh),
         vbus_min_v: Some(flat.core.vbus_min_v),
         battery_percent: None,
+        low_voltage_lockout: flat.low_voltage_lockout,
+        battery_alert: flat.battery_alert,
     })
 }
 
@@ -478,6 +535,10 @@ struct FlatSignedHealthResponse {
     #[serde(flatten)]
     core: BrainstemHealthCore,
     #[serde(default)]
+    battery_alert: Option<String>,
+    #[serde(default)]
+    low_voltage_lockout: Option<bool>,
+    #[serde(default)]
     algorithm: Option<String>,
     signature: String,
 }
@@ -506,6 +567,8 @@ mod tests {
             imu_fresh: Some(true),
             vbus_min_v: Some(48.2),
             battery_percent: Some(92),
+            low_voltage_lockout: Some(false),
+            battery_alert: Some("normal".into()),
         };
         let payload = serde_json::to_vec(&report).unwrap();
         let valid = HealthEnvelope {
@@ -897,6 +960,132 @@ mod tests {
                 "path /{path} should fail"
             );
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flat_signed_health_forwards_battery_lockout_and_enforces_hardware_gates() {
+        let key = SigningKey::from_bytes(&[77; 32]);
+        let core_ok = BrainstemHealthCore {
+            ok: true,
+            boot_id: "boot-hw-ok".into(),
+            version: "v0.0.12".into(),
+            release_id: "rel-0.0.12".into(),
+            brainstem_ready: true,
+            strategy_ready: true,
+            can_read_only: false,
+            active_profile: "flat_w5".into(),
+            uptime_s: 30,
+            motor_output_enabled: false,
+            cms_state: "grounded".into(),
+            online_mask: 0xffff,
+            imu_fresh: true,
+            vbus_min_v: 42.5,
+        };
+        let mut signed_lockout = serde_json::to_value(&core_ok).unwrap();
+        let sig_ok =
+            URL_SAFE_NO_PAD.encode(key.sign(&serde_json::to_vec(&core_ok).unwrap()).to_bytes());
+        signed_lockout["battery_alert"] = serde_json::json!("critical");
+        signed_lockout["low_voltage_lockout"] = serde_json::json!(true);
+        signed_lockout["algorithm"] = serde_json::json!("ed25519");
+        signed_lockout["signature"] = serde_json::json!(sig_ok);
+
+        let decoded = decode_signed_health(
+            &serde_json::to_vec(&signed_lockout).unwrap(),
+            &key.verifying_key(),
+        )
+        .unwrap();
+        assert_eq!(decoded.low_voltage_lockout, Some(true));
+        assert_eq!(decoded.battery_alert.as_deref(), Some("critical"));
+        let safety = SafetyStatus::from(&decoded);
+        assert_eq!(safety.low_voltage_lockout, Some(true));
+        assert_eq!(safety.battery_alert.as_deref(), Some("critical"));
+
+        // Real-robot post-boot hardware health gates: partial motors or stale IMU fail when enabled.
+        let app = Router::new()
+            .route(
+                "/health-degraded-motors",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "boot_id": "boot-deg-1",
+                        "version": "v0.0.12",
+                        "release_id": "rel-1",
+                        "brainstem_ready": true,
+                        "strategy_ready": true,
+                        "can_read_only": false,
+                        "motor_output_enabled": false,
+                        "cms_state": "grounded",
+                        "online_mask": 0x7fff,
+                        "imu_fresh": true
+                    }))
+                }),
+            )
+            .route(
+                "/health-stale-imu",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "boot_id": "boot-deg-2",
+                        "version": "v0.0.12",
+                        "release_id": "rel-1",
+                        "brainstem_ready": true,
+                        "strategy_ready": true,
+                        "can_read_only": false,
+                        "motor_output_enabled": false,
+                        "cms_state": "grounded",
+                        "online_mask": 0xffff,
+                        "imu_fresh": false
+                    }))
+                }),
+            )
+            .route(
+                "/health-all-good",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "boot_id": "boot-ok-3",
+                        "version": "v0.0.12",
+                        "release_id": "rel-1",
+                        "brainstem_ready": true,
+                        "strategy_ready": true,
+                        "can_read_only": false,
+                        "motor_output_enabled": false,
+                        "cms_state": "grounded",
+                        "online_mask": 0xffff,
+                        "imu_fresh": true
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let motors_err =
+            SystemHealthCheck::simple_http(format!("http://{addr}/health-degraded-motors"))
+                .with_require_all_motors_online(true)
+                .check()
+                .unwrap_err()
+                .to_string();
+        assert!(motors_err.contains("motors_not_all_online"), "{motors_err}");
+
+        let imu_err = SystemHealthCheck::simple_http(format!("http://{addr}/health-stale-imu"))
+            .with_require_imu_fresh(true)
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(imu_err.contains("imu_not_fresh"), "{imu_err}");
+
+        let ok_rep = SystemHealthCheck::simple_http(format!("http://{addr}/health-all-good"))
+            .with_require_all_motors_online(true)
+            .with_require_imu_fresh(true)
+            .check()
+            .unwrap();
+        assert_eq!(ok_rep.online_mask, Some(0xffff));
+        assert_eq!(ok_rep.imu_fresh, Some(true));
 
         srv.abort();
     }

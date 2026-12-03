@@ -40,8 +40,9 @@ pub use store::{
     DeviceProfile, DownloadItemPlan, DownloadPlan, Job, JobOrigin, JobPhase, LiveSafetySummary,
     LocalUploadTarget, PendingSelfUpgrade, PreparedReleaseInstall, ReleaseIdentity, SafetyDecision,
     SafetyGateInputs, ServiceActiveCheckFn, ServiceRestarter, Slot, SystemdRestarter, Updater,
-    UpdaterConfig, atomic_swap_link, gc_old_releases, is_systemd_unit_active, read_link_target,
-    read_release_identity, read_release_version, resolve_link_target, summarize_live_safety,
+    UpdaterConfig, atomic_swap_link, evaluate_safety_status, gc_old_releases,
+    is_systemd_unit_active, read_link_target, read_release_identity, read_release_version,
+    resolve_link_target, summarize_live_safety,
 };
 pub use wifi::{
     CmdOutput, NmcliRunner, SystemNmcliRunner, WifiConnectRequest, WifiConnectResponse,

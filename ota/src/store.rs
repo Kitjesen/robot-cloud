@@ -172,6 +172,10 @@ pub struct LiveSafetySummary {
     pub vbus_min_v: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_voltage_lockout: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_alert: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +192,7 @@ pub struct ComponentLayout {
     pub releases_dir: PathBuf,
     pub current_link: PathBuf,
     pub last_good_link: PathBuf,
+    pub previous_good_link: PathBuf,
     pub state_dir: PathBuf,
     pub systemd_unit: String,
 }
@@ -988,7 +993,11 @@ impl Updater {
         let current_raw = read_link_target(&layout.current_link);
         let current = resolve_link_target(&layout.current_link);
         let mut target = resolve_link_target(&layout.last_good_link)
-            .filter(|p| p.exists() && current.as_ref() != Some(p));
+            .filter(|p| p.exists() && current.as_ref() != Some(p))
+            .or_else(|| {
+                resolve_link_target(&layout.previous_good_link)
+                    .filter(|p| p.exists() && current.as_ref() != Some(p))
+            });
         if target.is_none() && layout.releases_dir.is_dir() {
             let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
             if let Ok(entries) = fs::read_dir(&layout.releases_dir) {
@@ -1150,11 +1159,14 @@ impl Updater {
             && self.config.components_root.is_none()
             && let Some(releases_dir) = &self.config.releases_dir
         {
+            let last_good_link = self.last_good_link_path();
+            let previous_good_link = last_good_link.with_file_name("previous-good");
             return Ok(ComponentLayout {
                 component: component.to_owned(),
                 releases_dir: releases_dir.clone(),
                 current_link: self.current_link_path(),
-                last_good_link: self.last_good_link_path(),
+                last_good_link,
+                previous_good_link,
                 state_dir,
                 systemd_unit,
             });
@@ -1165,6 +1177,7 @@ impl Updater {
             releases_dir: base.join("releases"),
             current_link: base.join("current"),
             last_good_link: base.join("last-known-good"),
+            previous_good_link: base.join("previous-good"),
             state_dir,
             systemd_unit,
         })
@@ -3400,7 +3413,7 @@ impl Updater {
     fn mark_job_failed(&self, mut job: Job, reason: &str) -> Job {
         self.cleanup_staging(&job.job_id);
         job.phase = JobPhase::Failed;
-        job.error = Some(reason.to_owned());
+        job.error = Some(crate::download::sanitize_url_secrets(reason));
         job.progress_sequence += 1;
         let _ = write_json(&self.config.root.join("job.json"), &job);
         job
@@ -3688,7 +3701,14 @@ impl Updater {
             let comp = job.manifest.component.as_deref().unwrap_or("brainstem");
             let layout = self.component_layout(comp, job.manifest.systemd_unit.as_deref())?;
             if let Some(installed) = &job.installed_release_path {
-                atomic_swap_link(&layout.last_good_link, Path::new(installed))?;
+                let installed_path = Path::new(installed);
+                if let Some(prior_good) = resolve_link_target(&layout.last_good_link)
+                    && prior_good.exists()
+                    && prior_good != installed_path
+                {
+                    let _ = atomic_swap_link(&layout.previous_good_link, &prior_good);
+                }
+                atomic_swap_link(&layout.last_good_link, installed_path)?;
             }
             self.record_component_commit(comp, &job.version, Some(job.manifest.sequence))?;
             let _ = gc_old_releases(
@@ -3701,7 +3721,14 @@ impl Updater {
             let layout =
                 self.component_layout("brainstem", job.manifest.systemd_unit.as_deref())?;
             if let Some(installed) = &job.installed_release_path {
-                atomic_swap_link(&layout.last_good_link, Path::new(installed))?;
+                let installed_path = Path::new(installed);
+                if let Some(prior_good) = resolve_link_target(&layout.last_good_link)
+                    && prior_good.exists()
+                    && prior_good != installed_path
+                {
+                    let _ = atomic_swap_link(&layout.previous_good_link, &prior_good);
+                }
+                atomic_swap_link(&layout.last_good_link, installed_path)?;
             }
             self.record_component_commit("brainstem", &job.version, Some(job.manifest.sequence))?;
             let _ = gc_old_releases(
@@ -3745,6 +3772,8 @@ fn synthetic_component_health(version: String, release_id: String) -> HealthRepo
         imu_fresh: None,
         vbus_min_v: None,
         battery_percent: None,
+        low_voltage_lockout: None,
+        battery_alert: None,
     }
 }
 
@@ -3761,6 +3790,48 @@ impl HealthCheck for SyntheticRollbackHealth {
     }
 }
 
+/// Single authoritative physical-motion & battery safety evaluator shared across
+/// pre-switch safety gates, `/v1/ota/status` live summaries, and the LAN safe-window waiter.
+pub fn evaluate_safety_status(
+    status: &crate::health::SafetyStatus,
+    profile_battery: u8,
+    min_battery_percent: u8,
+    min_vbus_v: f32,
+) -> SafetyDecision {
+    if status.motor_output_enabled {
+        return SafetyDecision::Unsafe("motor_output_enabled".into());
+    }
+    if let Some(state) = status.cms_state.as_deref() {
+        let trimmed = state.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("grounded") {
+            return SafetyDecision::Unsafe(format!("cms_state_not_grounded: {trimmed}"));
+        }
+    }
+    if status.low_voltage_lockout == Some(true) {
+        return SafetyDecision::Unsafe("low_voltage_lockout".into());
+    }
+    if status
+        .battery_alert
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("critical"))
+    {
+        return SafetyDecision::Unsafe("battery_alert_critical".into());
+    }
+    if let Some(vbus) = status.vbus_min_v
+        && vbus > 0.0
+        && vbus < min_vbus_v
+    {
+        return SafetyDecision::Unsafe(format!("vbus_too_low: {vbus:.2}V < {min_vbus_v:.2}V"));
+    }
+    let battery = status.battery_percent.unwrap_or(profile_battery);
+    if battery < min_battery_percent {
+        return SafetyDecision::Unsafe(format!(
+            "battery_too_low: {battery}% < {min_battery_percent}%"
+        ));
+    }
+    SafetyDecision::Safe
+}
+
 pub fn summarize_live_safety(
     query_res: Option<Result<crate::health::SafetyStatus>>,
     profile: &DeviceProfile,
@@ -3774,30 +3845,18 @@ pub fn summarize_live_safety(
             cms_state: None,
             vbus_min_v: None,
             battery_percent: Some(profile.battery_percent),
+            low_voltage_lockout: None,
+            battery_alert: None,
         };
     }
     match query_res {
         Some(Ok(status)) => {
-            let mut reason = None;
-            if status.motor_output_enabled {
-                reason = Some("motor_output_enabled".into());
-            } else if let Some(state) = status.cms_state.as_deref() {
-                let trimmed = state.trim();
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("grounded") {
-                    reason = Some(format!("cms_state_not_grounded: {trimmed}"));
-                }
-            }
-            if reason.is_none()
-                && let Some(vbus) = status.vbus_min_v
-                && vbus > 0.0
-                && vbus < min_vbus_v
-            {
-                reason = Some(format!("vbus_too_low: {vbus:.2}V < {min_vbus_v:.2}V"));
-            }
+            let reason =
+                match evaluate_safety_status(&status, profile.battery_percent, 20, min_vbus_v) {
+                    SafetyDecision::Safe => None,
+                    SafetyDecision::Unsafe(r) => Some(r),
+                };
             let battery = status.battery_percent.unwrap_or(profile.battery_percent);
-            if reason.is_none() && battery < 20 {
-                reason = Some(format!("battery_too_low: {battery}% < 20%"));
-            }
             LiveSafetySummary {
                 ready: reason.is_none(),
                 reason,
@@ -3805,6 +3864,8 @@ pub fn summarize_live_safety(
                 cms_state: status.cms_state,
                 vbus_min_v: status.vbus_min_v,
                 battery_percent: Some(battery),
+                low_voltage_lockout: status.low_voltage_lockout,
+                battery_alert: status.battery_alert,
             }
         }
         Some(Err(error)) => LiveSafetySummary {
@@ -3814,6 +3875,8 @@ pub fn summarize_live_safety(
             cms_state: None,
             vbus_min_v: None,
             battery_percent: Some(profile.battery_percent),
+            low_voltage_lockout: None,
+            battery_alert: None,
         },
         None => {
             let reason = (profile.battery_percent < 20)
@@ -3825,6 +3888,8 @@ pub fn summarize_live_safety(
                 cms_state: None,
                 vbus_min_v: None,
                 battery_percent: Some(profile.battery_percent),
+                low_voltage_lockout: None,
+                battery_alert: None,
             }
         }
     }
@@ -3837,33 +3902,12 @@ fn evaluate_safety_result(
     min_vbus_v: f32,
 ) -> SafetyDecision {
     match query_res {
-        Ok(status) => {
-            if status.motor_output_enabled {
-                return SafetyDecision::Unsafe("motor_output_enabled".into());
-            }
-            if let Some(state) = status.cms_state.as_deref() {
-                let trimmed = state.trim();
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("grounded") {
-                    return SafetyDecision::Unsafe(format!("cms_state_not_grounded: {trimmed}"));
-                }
-            }
-            if let Some(vbus) = status.vbus_min_v
-                && vbus > 0.0
-                && vbus < min_vbus_v
-            {
-                return SafetyDecision::Unsafe(format!(
-                    "vbus_too_low: {vbus:.2}V < {min_vbus_v:.2}V"
-                ));
-            }
-            let battery = status.battery_percent.unwrap_or(profile.battery_percent);
-            if battery < manifest.minimum_battery_percent {
-                return SafetyDecision::Unsafe(format!(
-                    "battery_too_low: {battery}% < {}%",
-                    manifest.minimum_battery_percent
-                ));
-            }
-            SafetyDecision::Safe
-        }
+        Ok(status) => evaluate_safety_status(
+            &status,
+            profile.battery_percent,
+            manifest.minimum_battery_percent,
+            min_vbus_v,
+        ),
         Err(error) => SafetyDecision::Unsafe(format!("safety_check_unreachable: {error}")),
     }
 }
@@ -3871,10 +3915,21 @@ fn evaluate_safety_result(
 fn requires_safety_gate(manifest: &Manifest) -> bool {
     match manifest.artifact_type {
         ArtifactType::BrainstemRelease => true,
-        ArtifactType::ComponentRelease => manifest.component.as_deref() == Some("brainstem"),
+        ArtifactType::ComponentRelease => {
+            matches!(manifest.component.as_deref(), Some("brainstem" | "lingtu"))
+                || manifest
+                    .systemd_unit
+                    .as_deref()
+                    .is_some_and(is_motion_guarded_unit)
+        }
         ArtifactType::PolicyPackage => manifest.effective_activate(),
         ArtifactType::ReleaseBundle => manifest.bundle_items.iter().any(|item| {
-            item.component == "brainstem" || (item.is_policy_package() && item.effective_activate())
+            matches!(item.component.as_str(), "brainstem" | "lingtu")
+                || item
+                    .systemd_unit
+                    .as_deref()
+                    .is_some_and(is_motion_guarded_unit)
+                || (item.is_policy_package() && item.effective_activate())
         }),
     }
 }
@@ -3914,8 +3969,8 @@ where
 }
 
 /// Garbage-collects old release directories in `releases_dir`, always preserving the targets of
-/// `current_link` and `last_good_link` plus at most `keep_history` newest remaining directories.
-/// Returns the list of removed directory paths.
+/// `current_link`, `last_good_link`, and any sibling `previous-good` link plus at most
+/// `keep_history` newest remaining directories. Returns the list of removed directory paths.
 pub fn gc_old_releases(
     releases_dir: &Path,
     current_link: &Path,
@@ -3926,12 +3981,12 @@ pub fn gc_old_releases(
         return Ok(Vec::new());
     }
     let mut protected = HashSet::new();
-    for link in [current_link, last_good_link] {
+    let add_link_targets = |link: &Path, set: &mut HashSet<PathBuf>| {
         if let Ok(canon) = fs::canonicalize(link) {
-            protected.insert(canon);
+            set.insert(canon);
         }
         if let Some(target) = read_link_target(link) {
-            protected.insert(target.clone());
+            set.insert(target.clone());
             let resolved = if target.is_relative()
                 && let Some(parent) = link.parent()
             {
@@ -3939,12 +3994,21 @@ pub fn gc_old_releases(
             } else {
                 target
             };
-            protected.insert(resolved.clone());
+            set.insert(resolved.clone());
             if let Ok(canon) = fs::canonicalize(&resolved) {
-                protected.insert(canon);
+                set.insert(canon);
             }
         }
-    }
+    };
+    add_link_targets(current_link, &mut protected);
+    add_link_targets(last_good_link, &mut protected);
+
+    // Always preserve sibling `previous-good` so rollback never loses its prior confirmed release,
+    // while counting a distinct `previous-good` release toward the `keep_history` budget.
+    let previous_good_link = last_good_link.with_file_name("previous-good");
+    let mut prev_good_protected = HashSet::new();
+    add_link_targets(&previous_good_link, &mut prev_good_protected);
+    let mut prev_good_counted = 0usize;
 
     let mut candidates: Vec<(PathBuf, u128, String)> = Vec::new();
     for entry in fs::read_dir(releases_dir)? {
@@ -3959,6 +4023,10 @@ pub fn gc_old_releases(
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if protected.contains(&path) || protected.contains(&canon) {
+            continue;
+        }
+        if prev_good_protected.contains(&path) || prev_good_protected.contains(&canon) {
+            prev_good_counted += 1;
             continue;
         }
         let mtime_nanos = meta
@@ -3982,8 +4050,9 @@ pub fn gc_old_releases(
             .then_with(|| b.2.cmp(&a.2))
     });
 
+    let remaining_history = keep_history.saturating_sub(prev_good_counted);
     let mut removed = Vec::new();
-    for (path, _, _) in candidates.into_iter().skip(keep_history) {
+    for (path, _, _) in candidates.into_iter().skip(remaining_history) {
         if fs::remove_dir_all(&path).is_ok() {
             removed.push(path);
         }
@@ -4387,6 +4456,8 @@ mod tests {
                 imu_fresh: None,
                 vbus_min_v: Some(48.0),
                 battery_percent: Some(85),
+                low_voltage_lockout: Some(false),
+                battery_alert: Some("normal".into()),
             })
         }
     }
@@ -4576,6 +4647,8 @@ mod tests {
             cms_state: Some("walking".into()),
             vbus_min_v: Some(48.0),
             battery_percent: Some(80),
+            low_voltage_lockout: None,
+            battery_alert: None,
         }));
         updater.set_safety_check(Some(mock_safety.clone()));
 
@@ -4605,6 +4678,8 @@ mod tests {
             cms_state: Some("grounded".into()),
             vbus_min_v: Some(41.5),
             battery_percent: Some(80),
+            low_voltage_lockout: None,
+            battery_alert: None,
         });
         let paused_vbus = updater.install().unwrap();
         assert_eq!(paused_vbus.phase, JobPhase::WaitingSafeWindow);
@@ -4616,12 +4691,39 @@ mod tests {
                 .contains("vbus_too_low")
         );
 
+        // Low-voltage lockout or critical battery alert also keeps job parked in WaitingSafeWindow.
+        mock_safety.set(SafetyStatus {
+            motor_output_enabled: false,
+            cms_state: Some("grounded".into()),
+            vbus_min_v: Some(48.5),
+            battery_percent: Some(80),
+            low_voltage_lockout: Some(true),
+            battery_alert: Some("low".into()),
+        });
+        let paused_lockout = updater.install().unwrap();
+        assert_eq!(paused_lockout.phase, JobPhase::WaitingSafeWindow);
+        assert_eq!(paused_lockout.error.as_deref(), Some("low_voltage_lockout"));
+
+        mock_safety.set(SafetyStatus {
+            motor_output_enabled: false,
+            cms_state: Some("grounded".into()),
+            vbus_min_v: Some(48.5),
+            battery_percent: Some(80),
+            low_voltage_lockout: Some(false),
+            battery_alert: Some("critical".into()),
+        });
+        let paused_crit = updater.install().unwrap();
+        assert_eq!(paused_crit.phase, JobPhase::WaitingSafeWindow);
+        assert_eq!(paused_crit.error.as_deref(), Some("battery_alert_critical"));
+
         // Once robot is grounded, motors disabled, and voltage nominal -> proceeds to Rebooting!
         mock_safety.set(SafetyStatus {
             motor_output_enabled: false,
             cms_state: Some("grounded".into()),
             vbus_min_v: Some(48.5),
             battery_percent: Some(80),
+            low_voltage_lockout: Some(false),
+            battery_alert: Some("normal".into()),
         });
         let resumed = updater.install().unwrap();
         assert_eq!(resumed.phase, JobPhase::Rebooting);
@@ -5278,6 +5380,8 @@ mod tests {
             imu_fresh: Some(true),
             vbus_min_v: Some(48.5),
             battery_percent: Some(90),
+            low_voltage_lockout: Some(false),
+            battery_alert: Some("normal".into()),
         }
     }
 
@@ -6332,5 +6436,147 @@ mod tests {
             restarter.restarted_units(),
             vec!["doso-voice.service", "lt-stack.target"]
         );
+    }
+
+    #[test]
+    fn requires_safety_gate_covers_lingtu_and_motion_guarded_units() {
+        let mut lt = base_manifest();
+        lt.artifact_type = ArtifactType::ComponentRelease;
+        lt.component = Some("lingtu".into());
+        assert!(requires_safety_gate(&lt));
+
+        let mut nav_unit = base_manifest();
+        nav_unit.artifact_type = ArtifactType::ComponentRelease;
+        nav_unit.component = Some("custom".into());
+        nav_unit.systemd_unit = Some("lt-nav.service".into());
+        assert!(requires_safety_gate(&nav_unit));
+
+        let mut voice = base_manifest();
+        voice.artifact_type = ArtifactType::ComponentRelease;
+        voice.component = Some("voice".into());
+        voice.systemd_unit = Some("doso-voice.service".into());
+        assert!(!requires_safety_gate(&voice));
+
+        let mut pol_stage = base_manifest();
+        pol_stage.artifact_type = ArtifactType::PolicyPackage;
+        pol_stage.activate = Some(false);
+        assert!(!requires_safety_gate(&pol_stage));
+
+        let mut pol_act = base_manifest();
+        pol_act.artifact_type = ArtifactType::PolicyPackage;
+        pol_act.activate = Some(true);
+        assert!(requires_safety_gate(&pol_act));
+    }
+
+    #[test]
+    fn previous_good_symlink_preserved_across_upgrades_and_used_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[19; 32]);
+        let components_root = dir.path().join("components");
+        let bs_releases = components_root.join("brainstem/releases");
+        let v1_dir = bs_releases.join("1.0.0");
+        let v2_dir = bs_releases.join("1.1.0");
+        fs::create_dir_all(v1_dir.join("bin")).unwrap();
+        fs::create_dir_all(v2_dir.join("bin")).unwrap();
+        fs::write(v1_dir.join("bin/doso-brainstem"), b"v1").unwrap();
+        fs::write(v2_dir.join("bin/doso-brainstem"), b"v2").unwrap();
+        let current_link = components_root.join("brainstem/current");
+        let lkg_link = components_root.join("brainstem/last-known-good");
+        let prev_link = components_root.join("brainstem/previous-good");
+        atomic_swap_link(&current_link, &v1_dir).unwrap();
+        atomic_swap_link(&lkg_link, &v1_dir).unwrap();
+
+        let key_path = dir.path().join("pub.pem");
+        fs::write(
+            &key_path,
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let cfg = UpdaterConfig {
+            root: dir.path().join("state"),
+            device_id: "d-prev".into(),
+            model: "m1".into(),
+            hardware_revision: "h1".into(),
+            bootloader_version: "1.0.0".into(),
+            brainstem_version: "1.0.0".into(),
+            current_version: "1.0.0".into(),
+            battery_percent: 90,
+            online: true,
+            task_running: false,
+            boot_id_path: dir.path().join("boot_id"),
+            verify_key_path: key_path,
+            brainstem_unit: "doso-brainstem.service".into(),
+            staging_dir: None,
+            releases_dir: None,
+            current_link: None,
+            last_good_link: None,
+            components_root: Some(components_root.clone()),
+            keep_history: 0, // aggressive GC must still keep previous-good!
+            require_can_read_only: false,
+            min_vbus_v: DEFAULT_MIN_VBUS_V,
+            ota_unit: DEFAULT_OTA_UNIT.into(),
+            policy_admin_url: None,
+            policy_admin_token: None,
+            allow_insecure_http_loopback: true,
+        };
+        let restarter = Arc::new(RecordingRestarter::new());
+        let dyn_health = Arc::new(DynamicHealth::ok(make_health_report(
+            "b-v1", "1.0.0", true, false, "grounded",
+        )));
+        let updater = Updater::with_restarter(cfg, restarter.clone())
+            .unwrap()
+            .with_safety_check(dyn_health.clone())
+            .with_health_check(dyn_health.clone());
+
+        // Schedule upgrade from 1.0.0 -> 1.1.0, then simulate completed switch to v2 and finish_health.
+        let manifest = base_manifest();
+        let mut job = updater
+            .schedule(&sign(&manifest, &key), "k-prev-good")
+            .unwrap();
+        atomic_swap_link(&current_link, &v2_dir).unwrap();
+        dyn_health.set(Ok(make_health_report(
+            "b-v2", "1.1.0", true, false, "grounded",
+        )));
+        job.phase = JobPhase::HealthChecking;
+        job.boot_id_before = Some("b-v1".into());
+        job.installed_release_path = Some(v2_dir.to_string_lossy().into_owned());
+        job.previous_release_path = Some(v1_dir.to_string_lossy().into_owned());
+        write_json(&updater.config.root.join("job.json"), &job).unwrap();
+
+        let report = HealthReport {
+            boot_id: "b-v2".into(),
+            version: "1.1.0".into(),
+            release_id: "r1".into(),
+            brainstem_ready: true,
+            strategy_ready: true,
+            can_read_only: false,
+            ok: true,
+            motor_output_enabled: Some(false),
+            cms_state: Some("grounded".into()),
+            online_mask: Some(0xffff),
+            imu_fresh: Some(true),
+            vbus_min_v: Some(48.5),
+            battery_percent: Some(90),
+            low_voltage_lockout: Some(false),
+            battery_alert: Some("normal".into()),
+        };
+        let done = updater.finish_health(job, report, true).unwrap();
+        assert_eq!(done.phase, JobPhase::Succeeded);
+        assert_eq!(read_link_target(&lkg_link).unwrap(), v2_dir);
+        assert_eq!(read_link_target(&prev_link).unwrap(), v1_dir);
+        assert!(
+            v1_dir.exists(),
+            "GC with keep_history=0 must preserve previous-good"
+        );
+
+        // Now `current == last-known-good == 1.1.0`. Manual rollback must seamlessly use `previous-good` (`1.0.0`)!
+        dyn_health.set(Ok(make_health_report(
+            "b-v1-rb", "1.0.0", true, false, "grounded",
+        )));
+        let restored = updater.rollback_to_last_known_good("brainstem").unwrap();
+        assert_eq!(restored, "1.0.0");
+        assert_eq!(read_link_target(&current_link).unwrap(), v1_dir);
     }
 }

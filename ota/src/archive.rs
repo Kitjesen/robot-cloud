@@ -270,19 +270,59 @@ pub fn verify_sha256sums_if_present(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates ELF binary architecture against `expected_e_machine` when `header` starts with
+/// `\x7fELF`. Non-ELF payloads (scripts or unit-test stubs) pass untouched.
+pub fn validate_elf_header_for_arch(header: &[u8], expected_e_machine: u16) -> Result<()> {
+    if !header.starts_with(b"\x7fELF") {
+        return Ok(());
+    }
+    ensure!(header.len() >= 20, "elf_header_truncated");
+    ensure!(header[4] == 2, "elf_not_64bit: class={}", header[4]);
+    ensure!(header[5] == 1, "elf_not_little_endian: data={}", header[5]);
+    let e_machine = u16::from_le_bytes([header[18], header[19]]);
+    ensure!(
+        e_machine == expected_e_machine,
+        "elf_arch_mismatch: expected e_machine={expected_e_machine}, got {e_machine}"
+    );
+    Ok(())
+}
+
+/// Validates an extracted binary's ELF architecture matches the running host when it is an ELF.
+pub fn validate_elf_architecture_if_elf(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut header = [0u8; 20];
+    let n = file.read(&mut header)?;
+    if n < 4 || &header[..4] != b"\x7fELF" {
+        return Ok(());
+    }
+    #[cfg(target_arch = "aarch64")]
+    const HOST_ELF_MACHINE: u16 = 183; // EM_AARCH64
+    #[cfg(target_arch = "x86_64")]
+    const HOST_ELF_MACHINE: u16 = 62; // EM_X86_64
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return Ok(());
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    validate_elf_header_for_arch(&header[..n], HOST_ELF_MACHINE)
+        .with_context(|| format!("invalid_elf_binary: {}", path.display()))
+}
+
 /// Safely unpacks a Channel A `brainstem_release` `.tar.gz` into `release_dir` atomically,
-/// verifying `bin/doso-brainstem` and optional `SHA256SUMS`.
+/// verifying `bin/doso-brainstem`, ELF architecture, and optional `SHA256SUMS`.
 pub fn extract_release_tar_gz(archive: &Path, release_dir: &Path) -> Result<()> {
     let temp_dir = extract_to_temp(archive, release_dir)?;
     let result = (|| -> Result<()> {
         let payload = resolve_payload_root(&temp_dir, |dir| {
             dir.join("bin/doso-brainstem").is_file() || dir.join("bin/doso-brainstem.exe").is_file()
         });
+        let bin_path = payload.join("bin/doso-brainstem");
         ensure!(
-            payload.join("bin/doso-brainstem").is_file()
-                || payload.join("bin/doso-brainstem.exe").is_file(),
+            bin_path.is_file() || payload.join("bin/doso-brainstem.exe").is_file(),
             "release_missing_doso_brainstem_binary"
         );
+        if bin_path.is_file() {
+            validate_elf_architecture_if_elf(&bin_path)?;
+        }
         verify_sha256sums_if_present(&payload)?;
         swap_extracted_dir(&payload, release_dir)
     })();
@@ -305,6 +345,14 @@ pub fn extract_component_tar_gz(archive: &Path, release_dir: &Path, component: &
         });
         let has_entries = fs::read_dir(&payload)?.next().is_some();
         ensure!(has_entries, "component_release_empty");
+        if component == "ota" {
+            for candidate in ["bin/doso-ota", "doso-ota"] {
+                let p = payload.join(candidate);
+                if p.is_file() {
+                    validate_elf_architecture_if_elf(&p)?;
+                }
+            }
+        }
         verify_sha256sums_if_present(&payload)?;
         swap_extracted_dir(&payload, release_dir)
     })();
@@ -444,5 +492,44 @@ mod tests {
         let dest = dir.path().join("releases/1.0.1");
         assert!(extract_release_tar_gz(&archive, &dest).is_err());
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn validate_elf_header_accepts_matching_arch_and_rejects_wrong_arch_or_truncated() {
+        // Non-ELF script passes untouched.
+        assert!(validate_elf_header_for_arch(b"#!/bin/sh\necho ok\n", 183).is_ok());
+
+        // Valid 64-bit little-endian AArch64 ELF (e_machine = 183).
+        let mut aarch64_hdr = [0u8; 20];
+        aarch64_hdr[..4].copy_from_slice(b"\x7fELF");
+        aarch64_hdr[4] = 2; // ELFCLASS64
+        aarch64_hdr[5] = 1; // ELFDATA2LSB
+        aarch64_hdr[18..20].copy_from_slice(&183u16.to_le_bytes());
+        assert!(validate_elf_header_for_arch(&aarch64_hdr, 183).is_ok());
+        assert!(
+            validate_elf_header_for_arch(&aarch64_hdr, 62)
+                .unwrap_err()
+                .to_string()
+                .contains("elf_arch_mismatch")
+        );
+
+        // Valid 64-bit little-endian x86_64 ELF (e_machine = 62) rejected when expecting AArch64.
+        let mut x86_hdr = aarch64_hdr;
+        x86_hdr[18..20].copy_from_slice(&62u16.to_le_bytes());
+        assert!(validate_elf_header_for_arch(&x86_hdr, 62).is_ok());
+        assert!(
+            validate_elf_header_for_arch(&x86_hdr, 183)
+                .unwrap_err()
+                .to_string()
+                .contains("elf_arch_mismatch")
+        );
+
+        // Truncated ELF rejected.
+        assert!(
+            validate_elf_header_for_arch(b"\x7fELF\x02\x01", 183)
+                .unwrap_err()
+                .to_string()
+                .contains("elf_header_truncated")
+        );
     }
 }

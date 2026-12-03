@@ -190,6 +190,37 @@ pub fn copy_verified(source: &Path, destination: &Path, size: u64, hash: &str) -
     Ok(())
 }
 
+/// Strips query parameters and fragments from any `http://` or `https://` URLs in `input`
+/// so presigned OSS credentials (`OSSAccessKeyId`, `Signature`, `token`, etc.) never leak
+/// into persisted `job.json` errors, journals, or cloud status reports.
+pub fn sanitize_url_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        // Pick whichever scheme appears earliest in `rest`.
+        let pos = match (rest.find("http://"), rest.find("https://")) {
+            (Some(a), Some(b)) => a.min(b),
+            _ => pos,
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '<' | '>' | ',')
+            })
+            .unwrap_or(after.len());
+        let raw_url = &after[..end];
+        let stripped = raw_url
+            .split_once(['?', '#'])
+            .map(|(base, _)| base)
+            .unwrap_or(raw_url);
+        out.push_str(stripped);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Returns true if a download error indicates an expired/forbidden presigned URL (`403` / `410`
 /// or local `artifact_url_expired` pre-check).
 pub fn is_url_expiry_error(err: &anyhow::Error) -> bool {
@@ -425,5 +456,17 @@ mod tests {
         assert_eq!(progress.last().copied(), Some(total_size as u64));
         assert!(progress.windows(2).all(|w| w[0] < w[1]));
         server.abort();
+    }
+
+    #[test]
+    fn sanitize_url_secrets_strips_oss_presigned_query_params() {
+        let raw = "HTTP status client error (403 Forbidden) for url (https://doso-ota.oss-cn-shanghai.aliyuncs.com/brainstem/v0.0.12.tar.gz?OSSAccessKeyId=LTAI5tSECRET&Expires=1799999999&Signature=abc%2Bdef%3D)";
+        let clean = sanitize_url_secrets(raw);
+        assert_eq!(
+            clean,
+            "HTTP status client error (403 Forbidden) for url (https://doso-ota.oss-cn-shanghai.aliyuncs.com/brainstem/v0.0.12.tar.gz)"
+        );
+        assert!(!clean.contains("OSSAccessKeyId"));
+        assert!(!clean.contains("Signature"));
     }
 }
