@@ -97,6 +97,8 @@ pub struct RolloutCampaign {
     pub target_hardware_revision: Option<String>,
     #[serde(default)]
     pub target_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_device_ids: Vec<String>,
     pub stages: Vec<RolloutStage>,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
@@ -123,6 +125,8 @@ pub struct CreateRolloutRequest {
     pub target_hardware_revision: Option<String>,
     #[serde(default)]
     pub target_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_device_ids: Vec<String>,
     pub stages: Vec<RolloutStage>,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
@@ -198,10 +202,22 @@ pub fn validate_rollout_id(rollout_id: &str) -> Result<&str> {
     Ok(id)
 }
 
+pub fn channel_allows_ring(channel: &str, ring: &str) -> bool {
+    match channel {
+        "stable" => matches!(ring, "dev" | "canary" | "prod"),
+        "qa" => matches!(ring, "dev" | "canary"),
+        "dev" => ring == "dev",
+        _ => false,
+    }
+}
+
 pub fn validate_rollout_request(req: &CreateRolloutRequest) -> Result<()> {
     ensure!(!req.release_id.trim().is_empty(), "release_id_required");
     if let Some(ref rid) = req.rollout_id {
         validate_rollout_id(rid)?;
+    }
+    for dev_id in &req.target_device_ids {
+        crate::validate_device_id(dev_id)?;
     }
     ensure!(!req.stages.is_empty(), "rollout_stages_empty");
     for stage in &req.stages {
@@ -226,7 +242,16 @@ pub fn validate_rollout_request(req: &CreateRolloutRequest) -> Result<()> {
     Ok(())
 }
 
-pub fn device_matches_rollout_target(rollout: &RolloutCampaign, device: &DeviceRecord) -> bool {
+pub fn device_matches_rollout_target(
+    rollout: &RolloutCampaign,
+    device_id: &str,
+    device: &DeviceRecord,
+) -> bool {
+    if !rollout.target_device_ids.is_empty()
+        && !rollout.target_device_ids.iter().any(|id| id == device_id)
+    {
+        return false;
+    }
     if device.model != rollout.target_model {
         return false;
     }
@@ -242,8 +267,8 @@ pub fn device_matches_rollout_target(rollout: &RolloutCampaign, device: &DeviceR
 }
 
 /// Returns `Some(stage_index)` if `device_id` is eligible to be assigned a job right now
-/// under `rollout` (must be `Active`, not yet assigned, matching model/hw/tags/ring, bucket,
-/// and stage `max_devices`).
+/// under `rollout` (must be `Active`, not yet assigned, matching model/hw/tags/allowlist/ring,
+/// bucket, and stage `max_devices`).
 pub fn eligible_stage_for_device(
     rollout: &RolloutCampaign,
     device_id: &str,
@@ -255,7 +280,7 @@ pub fn eligible_stage_for_device(
     if rollout.device_states.contains_key(device_id) {
         return None;
     }
-    if !device_matches_rollout_target(rollout, device) {
+    if !device_matches_rollout_target(rollout, device_id, device) {
         return None;
     }
     let max_idx = rollout
@@ -347,7 +372,7 @@ pub fn maybe_auto_promote(
         .iter()
         .filter(|(dev_id, rec)| {
             rec.enabled
-                && device_matches_rollout_target(rollout, rec)
+                && device_matches_rollout_target(rollout, dev_id, rec)
                 && rec.ring == stage.ring
                 && device_bucket(&rollout.rollout_id, dev_id) <= stage.percent
         })

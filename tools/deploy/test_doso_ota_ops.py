@@ -14,7 +14,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 
 MODULE_PATH = Path(__file__).with_name("doso-ota-ops.py")
 SPEC = importlib.util.spec_from_file_location("doso_ota_ops", MODULE_PATH)
@@ -74,6 +79,35 @@ class MockReleaseHandler(BaseHTTPRequestHandler):
                     "releaseId": manifest["releaseId"],
                     "version": manifest["version"],
                     "sequence": manifest["sequence"],
+                },
+            )
+        elif self.path == "/ota/v1/releases/bundle":
+            self._send_json(
+                201,
+                {
+                    "releaseId": body["releaseId"],
+                    "version": body["version"],
+                    "sequence": body["sequence"],
+                    "artifactType": "release_bundle",
+                    "bundleItems": [{"component": cid} for cid in body.get("sourceReleaseIds", [])],
+                },
+            )
+        elif (
+            self.path.startswith("/ota/v1/releases/")
+            and self.path.rsplit("/", 1)[-1] in ("pause", "resume", "revoke")
+        ):
+            parts = self.path.split("/")
+            rel_id = parts[4]
+            act = parts[5]
+            status_map = {"pause": "paused", "resume": "active", "revoke": "revoked"}
+            self._send_json(
+                200,
+                {
+                    "releaseId": rel_id,
+                    "status": status_map[act],
+                    "statusReason": (body or {}).get("reason"),
+                    "affectedRollouts": [],
+                    "cancelledJobs": [],
                 },
             )
         elif self.path == "/ota/v1/apps/android/releases":
@@ -1087,6 +1121,225 @@ class DosoOtaOpsTests(unittest.TestCase):
         self.assertEqual(saved["objectKey"], "components/ota/qa/ota-v0.1.1/ota.tar.gz")
         self.assertEqual(saved["manifest"]["component"], "ota")
         self.assertEqual(saved["manifest"]["systemdUnit"], "doso-ota.service")
+
+    def test_sign_manifest_and_verify_roundtrip_for_bare_and_template(self) -> None:
+        priv = Ed25519PrivateKey.generate()
+        priv_pem = priv.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+        pub_pem = priv.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        priv_path = self.root / "priv.pem"
+        pub_path = self.root / "pub.pem"
+        priv_path.write_bytes(priv_pem)
+        pub_path.write_bytes(pub_pem)
+
+        artifact = self.root / "bs.tar.gz"
+        artifact.write_bytes(b"brainstem-tarball")
+        parser = ops.build_parser()
+        tpl_args = parser.parse_args(
+            [
+                "render-template",
+                "--release-id",
+                "bs-v0.1.0",
+                "--version",
+                "0.1.0",
+                "--sequence",
+                "12",
+                "--channel",
+                "stable",
+                "--type",
+                "brainstem_release",
+                "--object-key",
+                "firmware/stable/bs-v0.1.0/brainstem.tar.gz",
+                "--artifact",
+                str(artifact),
+            ]
+        )
+        tpl = ops.render_template(tpl_args)
+        tpl_path = self.root / "manifest.template.json"
+        tpl_path.write_text(json.dumps(tpl), encoding="utf-8")
+
+        env_out = self.root / "signed-envelope.json"
+        rc = ops.main(
+            [
+                "sign-manifest",
+                "--manifest",
+                str(tpl_path),
+                "--private-key",
+                str(priv_path),
+                "--ttl-seconds",
+                "900",
+                "--key-id",
+                "key-prod-2026",
+                "--hardware-revision",
+                "rdk-s100p",
+                "--artifact-url",
+                "https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=bs-v0.1.0",
+                "--output",
+                str(env_out),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        decoded = ops.verify_manifest_envelope(env_out, pub_path)
+        self.assertEqual(decoded["releaseId"], "bs-v0.1.0")
+        self.assertEqual(decoded["keyId"], "key-prod-2026")
+        self.assertEqual(decoded["hardwareRevision"], "rdk-s100p")
+        self.assertEqual(
+            decoded["artifactUrl"],
+            "https://api.dosorobotics.com/ota/v1/public/firmware/download?release_id=bs-v0.1.0",
+        )
+        self.assertGreater(decoded["expiresAtMs"], decoded["issuedAtMs"])
+
+        # Also works when given a bare Manifest JSON directly (not wrapped in template).
+        bare_path = self.root / "bare-manifest.json"
+        bare_path.write_text(json.dumps(tpl["manifest"]), encoding="utf-8")
+        bare_env = ops.sign_manifest_envelope(bare_path, priv_path, ttl_seconds=600)
+        bare_env_path = self.root / "bare-env.json"
+        bare_env_path.write_text(json.dumps(bare_env), encoding="utf-8")
+        self.assertEqual(ops.verify_manifest_envelope(bare_env_path, pub_path)["releaseId"], "bs-v0.1.0")
+
+        # Tampering fails verification.
+        tampered = json.loads(env_out.read_text(encoding="utf-8"))
+        tampered_payload = json.loads(ops.b64url_decode_nopad(tampered["payload"]).decode("utf-8"))
+        tampered_payload["sequence"] = 999
+        tampered["payload"] = ops.b64url_encode_nopad(
+            json.dumps(tampered_payload, separators=(",", ":")).encode("utf-8")
+        )
+        tampered_path = self.root / "tampered-env.json"
+        tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with self.assertRaises(ops.OpsError):
+            ops.verify_manifest_envelope(tampered_path, pub_path)
+
+    def test_release_kill_switch_bundle_create_and_channel_rollout_allowlist(self) -> None:
+        # Channel-aware stage layouts enforce dev->dev, qa->canary, stable->canary+prod.
+        self.assertEqual([s["ring"] for s in ops.default_rollout_stages("dev")], ["dev"])
+        self.assertEqual([s["ring"] for s in ops.default_rollout_stages("qa")], ["canary"])
+        self.assertEqual(
+            [s["ring"] for s in ops.default_rollout_stages("stable")],
+            ["canary", "prod", "prod"],
+        )
+
+        old_tok = os.environ.get("DOSO_RELEASE_API_TOKEN")
+        os.environ["DOSO_RELEASE_API_TOKEN"] = "tok-kill-switch"
+        MockReleaseHandler.requests_log = []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockReleaseHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}/ota"
+            self.assertEqual(
+                ops.main(
+                    ["--base-url", base, "release", "pause", "bs-v0.1.0", "--reason", "canary_check"]
+                ),
+                0,
+            )
+            self.assertEqual(
+                ops.main(["--base-url", base, "release", "resume", "bs-v0.1.0"]),
+                0,
+            )
+            self.assertEqual(
+                ops.main(
+                    ["--base-url", base, "release", "revoke", "bs-v0.1.0", "--reason", "critical_bug"]
+                ),
+                0,
+            )
+            self.assertEqual(
+                ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "bundle",
+                        "create",
+                        "--release-id",
+                        "motion-bundle-0.1.0",
+                        "--version",
+                        "0.1.0",
+                        "--sequence",
+                        "225",
+                        "--channel",
+                        "stable",
+                        "--source-release-id",
+                        "bs-v0.1.0",
+                        "--source-release-id",
+                        "pol-stand-v1",
+                        "--min-app-version",
+                        "0.0.2",
+                        "--changelog",
+                        "motion bundle",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                ops.main(
+                    [
+                        "--base-url",
+                        base,
+                        "rollout",
+                        "create",
+                        "--rollout-id",
+                        "ro-qa-1",
+                        "--release-id",
+                        "bs-v0.1.0-qa",
+                        "--channel",
+                        "qa",
+                        "--allow-device",
+                        "dog-canary-1",
+                        "--allow-device",
+                        "dog-canary-2",
+                    ]
+                ),
+                0,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            if old_tok is None:
+                os.environ.pop("DOSO_RELEASE_API_TOKEN", None)
+            else:
+                os.environ["DOSO_RELEASE_API_TOKEN"] = old_tok
+
+        by_path = {(m, p): body for m, p, _, body in MockReleaseHandler.requests_log}
+        self.assertEqual(by_path[("POST", "/ota/v1/releases/bs-v0.1.0/pause")], {"reason": "canary_check"})
+        self.assertIn(("POST", "/ota/v1/releases/bs-v0.1.0/resume"), by_path)
+        self.assertEqual(by_path[("POST", "/ota/v1/releases/bs-v0.1.0/revoke")], {"reason": "critical_bug"})
+
+        bundle_body = by_path[("POST", "/ota/v1/releases/bundle")]
+        self.assertEqual(bundle_body["releaseId"], "motion-bundle-0.1.0")
+        self.assertEqual(bundle_body["sourceReleaseIds"], ["bs-v0.1.0", "pol-stand-v1"])
+        self.assertEqual(bundle_body["minAppVersion"], "0.0.2")
+
+        rollout_body = by_path[("POST", "/ota/v1/rollouts")]
+        self.assertEqual(rollout_body["targetDeviceIds"], ["dog-canary-1", "dog-canary-2"])
+        self.assertEqual([s["ring"] for s in rollout_body["stages"]], ["canary"])
+
+    def test_render_robot_env_production_safety_flags(self) -> None:
+        out_env = self.root / "ota.env"
+        rc = ops.main(
+            [
+                "render-robot-env",
+                "--device-id",
+                "dog-prod-1",
+                "--brainstem-version",
+                "0.1.0",
+                "--brainstem-release",
+                "v0.1.0",
+                "--health-verify-key",
+                "/etc/doso/robot-cloud/ota/health-signing.pub.pem",
+                "--lan-signed-only",
+                "--require-all-motors-online",
+                "--require-imu-fresh",
+                "--require-can-read-only",
+                "--output",
+                str(out_env),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        text = out_env.read_text(encoding="utf-8")
+        self.assertIn("DOSO_OTA_HEALTH_VERIFY_KEY=/etc/doso/robot-cloud/ota/health-signing.pub.pem", text)
+        self.assertIn("DOSO_OTA_LAN_SIGNED_ONLY=true", text)
+        self.assertIn("DOSO_OTA_REQUIRE_ALL_MOTORS_ONLINE=1", text)
+        self.assertIn("DOSO_OTA_REQUIRE_IMU_FRESH=1", text)
+        self.assertIn("DOSO_OTA_REQUIRE_CAN_READ_ONLY=true", text)
+        self.assertNotIn("\r\n", text)
 
 
 if __name__ == "__main__":

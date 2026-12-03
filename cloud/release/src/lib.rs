@@ -8,7 +8,7 @@ pub use command::{
 pub use rollout::{
     CircuitBreakerConfig, CircuitBreakerState, CreateRolloutRequest, RolloutCampaign,
     RolloutDeviceState, RolloutStage, RolloutStageCounts, RolloutStatus, RolloutView,
-    device_bucket,
+    channel_allows_ring, device_bucket,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -49,6 +49,10 @@ use uuid::Uuid;
 
 type HmacSha1 = Hmac<Sha1>;
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const MAX_JOB_MESSAGE_BYTES: usize = 4096;
+const MAX_PHASE_HISTORY_EVENTS: usize = 64;
+const MAX_PHASE_EVENT_MESSAGE_BYTES: usize = 512;
+const MAX_RELEASE_REASON_BYTES: usize = 512;
 /// Backdate signed manifest `issuedAtMs` slightly so robots whose clocks lag the cloud
 /// server by small NTP drift do not reject freshly dispatched manifests as not-yet-valid.
 const MANIFEST_CLOCK_SKEW_LEEWAY_MS: i64 = 60_000;
@@ -196,6 +200,46 @@ pub struct ReleaseBundleItemSummary {
     pub requires: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseStatus {
+    #[default]
+    Active,
+    Paused,
+    Revoked,
+}
+
+impl ReleaseStatus {
+    pub fn is_active(self) -> bool {
+        self == Self::Active
+    }
+
+    pub fn error_code(self) -> &'static str {
+        match self {
+            Self::Active => "release_active",
+            Self::Paused => "release_paused",
+            Self::Revoked => "release_revoked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReleaseLifecycleRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseLifecycleResponse {
+    pub release: ReleaseSummary,
+    #[serde(default)]
+    pub affected_rollout_ids: Vec<String>,
+    #[serde(default)]
+    pub cancelled_job_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReleaseTemplate {
@@ -210,6 +254,12 @@ struct ReleaseTemplate {
     pub changelog: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at_ms: Option<i64>,
+    #[serde(default)]
+    pub status: ReleaseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,10 +289,29 @@ pub struct ReleaseSummary {
     pub changelog: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at_ms: Option<i64>,
+    #[serde(default)]
+    pub status: ReleaseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_updated_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bundle_object_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobPhaseEvent {
+    pub phase: String,
+    pub at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_downloaded: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,6 +353,8 @@ pub struct Job {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phase_history: Vec<JobPhaseEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +374,8 @@ pub struct JobSummary {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phase_history: Vec<JobPhaseEvent>,
 }
 
 impl From<&Job> for JobSummary {
@@ -319,6 +392,7 @@ impl From<&Job> for JobSummary {
             current_version: job.current_version.clone(),
             message: job.message.clone(),
             rollout_id: job.rollout_id.clone(),
+            phase_history: job.phase_history.clone(),
         }
     }
 }
@@ -560,6 +634,18 @@ pub struct DeviceSafetySnapshot {
     pub online_mask: Option<u16>,
     #[serde(default, alias = "imu_fresh", skip_serializing_if = "Option::is_none")]
     pub imu_fresh: Option<bool>,
+    #[serde(
+        default,
+        alias = "low_voltage_lockout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub low_voltage_lockout: Option<bool>,
+    #[serde(
+        default,
+        alias = "battery_alert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub battery_alert: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -702,6 +788,9 @@ pub fn build_router(config: Config) -> Result<Router> {
             post(register_release).get(list_all_releases),
         )
         .route("/v1/releases/bundle", post(create_bundle_release))
+        .route("/v1/releases/{release_id}/pause", post(pause_release))
+        .route("/v1/releases/{release_id}/resume", post(resume_release))
+        .route("/v1/releases/{release_id}/revoke", post(revoke_release))
         .route(
             "/v1/apps/android/releases",
             post(publish_android_app_release).get(list_android_app_releases),
@@ -1291,7 +1380,8 @@ fn load_public_eligible_templates(
             continue;
         }
         let template: ReleaseTemplate = serde_json::from_slice(&fs::read(path)?)?;
-        if doso_ota::is_public_direct_ota_allowed(&template.manifest)
+        if template.status.is_active()
+            && doso_ota::is_public_direct_ota_allowed(&template.manifest)
             && template.manifest.model == model
             && doso_ota::hardware_revision_matches(
                 &template.manifest.hardware_revision,
@@ -1359,6 +1449,21 @@ async fn public_firmware_latest(
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
             }
         };
+    if let Some(ref target_id) = requested_release_id
+        && !eligible
+            .iter()
+            .any(|tpl| tpl.manifest.release_id == *target_id)
+        && let Ok(tpl) = load_release_template(&state.config.root, target_id)
+        && doso_ota::is_public_direct_ota_allowed(&tpl.manifest)
+        && !tpl.status.is_active()
+    {
+        let status = if tpl.status == ReleaseStatus::Revoked {
+            StatusCode::GONE
+        } else {
+            StatusCode::CONFLICT
+        };
+        return error_response(status, tpl.status.error_code());
+    }
     if eligible.is_empty() {
         return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
     }
@@ -1534,6 +1639,14 @@ async fn public_firmware_download(
     if !doso_ota::is_public_direct_ota_allowed(&template.manifest) {
         return error_response(StatusCode::NOT_FOUND, "public_firmware_not_found");
     }
+    if !template.status.is_active() {
+        let status = if template.status == ReleaseStatus::Revoked {
+            StatusCode::GONE
+        } else {
+            StatusCode::CONFLICT
+        };
+        return error_response(status, template.status.error_code());
+    }
 
     let object_key = if template.manifest.artifact_type == ArtifactType::ReleaseBundle {
         let Some(ref comp) = component else {
@@ -1703,7 +1816,7 @@ async fn public_firmware_bootstrap_agent(
         .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
-fn validate_device_id(device_id: &str) -> Result<&str> {
+pub(crate) fn validate_device_id(device_id: &str) -> Result<&str> {
     let id = device_id.trim();
     ensure!(
         !id.is_empty()
@@ -1750,6 +1863,14 @@ async fn agent_report_device_status(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "device_not_found"),
         Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
+    let local_job = report.local_job.map(|mut lj| {
+        lj.error = lj
+            .error
+            .as_deref()
+            .map(|err| redact_and_truncate_text(err, MAX_PHASE_EVENT_MESSAGE_BYTES))
+            .filter(|s| !s.is_empty());
+        lj
+    });
     let record = DeviceStatusRecord {
         device_id: clean_id,
         reported_at_ms: now_ms(),
@@ -1767,7 +1888,7 @@ async fn agent_report_device_status(
         agent_version: report.agent_version,
         agent_git_sha: report.agent_git_sha,
         safety: report.safety,
-        local_job: report.local_job,
+        local_job,
     };
     if let Err(error) = persist_device_status(&state.config.root, &record) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
@@ -1868,6 +1989,9 @@ fn summary_from_template(template: &ReleaseTemplate) -> ReleaseSummary {
         bundle_items,
         changelog: template.changelog.clone(),
         published_at_ms: template.published_at_ms,
+        status: template.status,
+        status_reason: template.status_reason.clone(),
+        status_updated_at_ms: template.status_updated_at_ms,
         object_key: None,
         bundle_object_keys: Vec::new(),
     }
@@ -2155,7 +2279,207 @@ fn validate_and_normalize_release_template(
         }
     }
 
+    ensure!(template.status.is_active(), "release_status_invalid");
+    template.status_reason = None;
+    template.status_updated_at_ms = None;
+
     Ok(template)
+}
+
+fn release_track_key(manifest: &Manifest) -> String {
+    let model = manifest.model.trim();
+    let channel = manifest.channel.trim().to_ascii_lowercase();
+    match manifest.artifact_type {
+        ArtifactType::BrainstemRelease => format!("{model}::{channel}::brainstem"),
+        ArtifactType::ComponentRelease => format!(
+            "{model}::{channel}::component:{}",
+            manifest
+                .component
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        ),
+        ArtifactType::PolicyPackage => format!(
+            "{model}::{channel}::policy:{}",
+            manifest
+                .policy_slot
+                .as_deref()
+                .unwrap_or("default")
+                .trim()
+                .to_ascii_lowercase()
+        ),
+        ArtifactType::ReleaseBundle => format!("{model}::{channel}::bundle"),
+    }
+}
+
+fn max_sequence_for_track(root: &FsPath, track_key: &str) -> Result<u64> {
+    let releases_dir = root.join("releases");
+    if !releases_dir.exists() {
+        return Ok(0);
+    }
+    let mut max_seq = 0u64;
+    for entry in fs::read_dir(releases_dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path().join("manifest.template.json");
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(existing) = serde_json::from_slice::<ReleaseTemplate>(&bytes)
+            && release_track_key(&existing.manifest) == track_key
+        {
+            max_seq = max_seq.max(existing.manifest.sequence);
+        }
+    }
+    Ok(max_seq)
+}
+
+fn sanitize_release_reason(raw: Option<String>) -> Result<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    ensure!(!trimmed.contains('\0'), "release_reason_invalid");
+    Ok(Some(redact_and_truncate_text(
+        trimmed,
+        MAX_RELEASE_REASON_BYTES,
+    )))
+}
+
+/// Scrubs query parameters from HTTP(S) URLs (which may contain signed OSS credentials such as
+/// `OSSAccessKeyId`/`Signature`), as well as `Bearer <tok>` and `OSS <ak>:<sig>` auth headers.
+pub fn redact_sensitive_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        let lower_prefix_http = rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://");
+        let lower_prefix_https = rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://");
+        if lower_prefix_http || lower_prefix_https {
+            let mut end = i;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'"' | b'\'' | b'<' | b'>' | b','
+                )
+            {
+                end += 1;
+            }
+            let url_slice = &raw[i..end];
+            if let Some(q_idx) = url_slice.find('?') {
+                out.push_str(&url_slice[..q_idx]);
+                out.push_str("?<redacted>");
+            } else {
+                out.push_str(url_slice);
+            }
+            i = end;
+            continue;
+        }
+        if rest.len() >= 7
+            && rest[..7].eq_ignore_ascii_case("bearer ")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            out.push_str("Bearer <redacted>");
+            let mut end = i + 7;
+            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'"' | b'\'' | b',' | b';'
+                )
+            {
+                end += 1;
+            }
+            i = end;
+            continue;
+        }
+        if rest.len() >= 4
+            && rest[..4].eq_ignore_ascii_case("oss ")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut token_start = i + 4;
+            while token_start < bytes.len() && bytes[token_start] == b' ' {
+                token_start += 1;
+            }
+            let mut end = token_start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'"' | b'\'' | b',' | b';'
+                )
+            {
+                end += 1;
+            }
+            if raw[token_start..end].contains(':') {
+                out.push_str("OSS <redacted>");
+                i = end;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_and_truncate_text(raw: &str, max_bytes: usize) -> String {
+    let redacted = redact_sensitive_text(raw);
+    let trimmed = redacted.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    command::truncate_utf8(trimmed, max_bytes)
+}
+
+fn record_job_phase_event(
+    job: &mut Job,
+    at_ms: i64,
+    bytes_downloaded: Option<u64>,
+    current_version: Option<String>,
+    message: Option<String>,
+) {
+    let event_msg = message
+        .as_deref()
+        .map(|m| redact_and_truncate_text(m, MAX_PHASE_EVENT_MESSAGE_BYTES))
+        .filter(|m| !m.is_empty());
+    let is_dup = job
+        .phase_history
+        .last()
+        .is_some_and(|prev| prev.phase == job.phase && prev.message == event_msg);
+    if is_dup {
+        if let Some(last) = job.phase_history.last_mut() {
+            last.at_ms = at_ms;
+            if bytes_downloaded.is_some() {
+                last.bytes_downloaded = bytes_downloaded;
+            }
+            if current_version.is_some() {
+                last.current_version = current_version;
+            }
+        }
+        return;
+    }
+    job.phase_history.push(JobPhaseEvent {
+        phase: job.phase.clone(),
+        at_ms,
+        bytes_downloaded,
+        current_version,
+        message: event_msg,
+    });
+    if job.phase_history.len() > MAX_PHASE_HISTORY_EVENTS {
+        let excess = job.phase_history.len() - MAX_PHASE_HISTORY_EVENTS;
+        job.phase_history.drain(0..excess);
+    }
 }
 
 async fn register_release(
@@ -2181,10 +2505,15 @@ async fn register_release(
             .and_then(|bytes| serde_json::from_slice::<ReleaseTemplate>(&bytes).ok())
         {
             Some(existing) => {
+                if !existing.status.is_active() {
+                    return error_response(StatusCode::CONFLICT, existing.status.error_code());
+                }
                 let mut existing_cmp = existing.clone();
                 let mut normalized_cmp = normalized.clone();
                 existing_cmp.published_at_ms = None;
+                existing_cmp.status_updated_at_ms = None;
                 normalized_cmp.published_at_ms = None;
+                normalized_cmp.status_updated_at_ms = None;
                 if serde_json::to_value(&existing_cmp).ok()
                     == serde_json::to_value(&normalized_cmp).ok()
                 {
@@ -2196,6 +2525,14 @@ async fn register_release(
             None => return error_response(StatusCode::CONFLICT, "release_already_exists"),
         }
     }
+    let track_key = release_track_key(&normalized.manifest);
+    match max_sequence_for_track(&state.config.root, &track_key) {
+        Ok(max_seq) if normalized.manifest.sequence <= max_seq => {
+            return error_response(StatusCode::CONFLICT, "release_sequence_not_monotonic");
+        }
+        Ok(_) => {}
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
     if normalized.published_at_ms.is_none() {
         normalized.published_at_ms = Some(now_ms());
     }
@@ -2205,6 +2542,218 @@ async fn register_release(
     (
         StatusCode::CREATED,
         Json(summary_from_template(&normalized)),
+    )
+        .into_response()
+}
+
+async fn pause_release(
+    State(state): State<AppState>,
+    Path(release_id): Path<String>,
+    body: Option<Json<ReleaseLifecycleRequest>>,
+) -> Response {
+    let clean_id = match validate_release_id(&release_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let reason = match sanitize_release_reason(body.and_then(|Json(req)| req.reason)) {
+        Ok(r) => r,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let template_path = state
+        .config
+        .root
+        .join("releases")
+        .join(&clean_id)
+        .join("manifest.template.json");
+
+    let _rel_guard = state.releases_lock.lock().await;
+    let mut template = match load_release_template(&state.config.root, &clean_id) {
+        Ok(t) => t,
+        Err(_) => return error_response(StatusCode::NOT_FOUND, "release_not_found"),
+    };
+    if template.status == ReleaseStatus::Revoked {
+        return error_response(StatusCode::CONFLICT, "release_revoked");
+    }
+    let now = now_ms();
+    template.status = ReleaseStatus::Paused;
+    template.status_reason = reason.clone();
+    template.status_updated_at_ms = Some(now);
+    if let Err(error) = atomic_write_json(&template_path, &template) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+
+    let pause_note = match reason {
+        Some(ref r) => format!("release_paused: {r}"),
+        None => "release_paused".to_string(),
+    };
+    let mut affected_rollout_ids = Vec::new();
+    let mut rollouts = state.rollouts.lock().await;
+    for rollout in rollouts.values_mut() {
+        if rollout.release_id == clean_id && rollout.status == RolloutStatus::Active {
+            rollout.status = RolloutStatus::PausedManual;
+            rollout.circuit_open_reason = Some(pause_note.clone());
+            rollout.updated_at_ms = now;
+            if let Err(error) = persist_rollout(&state.config.root, rollout) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            affected_rollout_ids.push(rollout.rollout_id.clone());
+        }
+    }
+    affected_rollout_ids.sort();
+    (
+        StatusCode::OK,
+        Json(ReleaseLifecycleResponse {
+            release: summary_with_object_keys(&template),
+            affected_rollout_ids,
+            cancelled_job_ids: Vec::new(),
+        }),
+    )
+        .into_response()
+}
+
+async fn resume_release(State(state): State<AppState>, Path(release_id): Path<String>) -> Response {
+    let clean_id = match validate_release_id(&release_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let template_path = state
+        .config
+        .root
+        .join("releases")
+        .join(&clean_id)
+        .join("manifest.template.json");
+
+    let _rel_guard = state.releases_lock.lock().await;
+    let mut template = match load_release_template(&state.config.root, &clean_id) {
+        Ok(t) => t,
+        Err(_) => return error_response(StatusCode::NOT_FOUND, "release_not_found"),
+    };
+    if template.status == ReleaseStatus::Revoked {
+        return error_response(StatusCode::CONFLICT, "release_revoked");
+    }
+    let now = now_ms();
+    template.status = ReleaseStatus::Active;
+    template.status_reason = None;
+    template.status_updated_at_ms = Some(now);
+    if let Err(error) = atomic_write_json(&template_path, &template) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    (
+        StatusCode::OK,
+        Json(ReleaseLifecycleResponse {
+            release: summary_with_object_keys(&template),
+            affected_rollout_ids: Vec::new(),
+            cancelled_job_ids: Vec::new(),
+        }),
+    )
+        .into_response()
+}
+
+async fn revoke_release(
+    State(state): State<AppState>,
+    Path(release_id): Path<String>,
+    body: Option<Json<ReleaseLifecycleRequest>>,
+) -> Response {
+    let clean_id = match validate_release_id(&release_id) {
+        Ok(id) => id.to_string(),
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let reason = match sanitize_release_reason(body.and_then(|Json(req)| req.reason)) {
+        Ok(r) => r,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let template_path = state
+        .config
+        .root
+        .join("releases")
+        .join(&clean_id)
+        .join("manifest.template.json");
+
+    let _rel_guard = state.releases_lock.lock().await;
+    let mut template = match load_release_template(&state.config.root, &clean_id) {
+        Ok(t) => t,
+        Err(_) => return error_response(StatusCode::NOT_FOUND, "release_not_found"),
+    };
+    let now = now_ms();
+    template.status = ReleaseStatus::Revoked;
+    if reason.is_some() {
+        template.status_reason = reason.clone();
+    }
+    template.status_updated_at_ms = Some(now);
+    if let Err(error) = atomic_write_json(&template_path, &template) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+
+    let revoke_note = match template.status_reason {
+        Some(ref r) => format!("release_revoked: {r}"),
+        None => "release_revoked".to_string(),
+    };
+
+    let mut cancelled_job_ids = Vec::new();
+    let mut affected_rollout_ids = Vec::new();
+    let mut jobs = state.jobs.lock().await;
+    let mut rollouts = state.rollouts.lock().await;
+
+    for job in jobs.values_mut() {
+        if job.release_id == clean_id && is_pre_switch_phase(&job.phase) {
+            job.phase = "cancelled".into();
+            job.message = Some(revoke_note.clone());
+            job.updated_at_ms = now;
+            record_job_phase_event(
+                job,
+                now,
+                Some(job.bytes_downloaded),
+                job.current_version.clone(),
+                job.message.clone(),
+            );
+            if let Err(error) = persist_job(&state.config.root, job) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            if let Some(ref rid) = job.rollout_id
+                && let Some(rollout) = rollouts.get_mut(rid)
+                && let Some(dev_state) = rollout.device_states.get_mut(&job.device_id)
+                && dev_state.job_id == job.job_id
+            {
+                dev_state.phase = "cancelled".into();
+                dev_state.message = Some(revoke_note.clone());
+                dev_state.updated_at_ms = now;
+            }
+            cancelled_job_ids.push(job.job_id.clone());
+        }
+    }
+
+    for rollout in rollouts.values_mut() {
+        if rollout.release_id == clean_id {
+            let mut changed = false;
+            if !rollout.status.is_terminal() {
+                rollout.status = RolloutStatus::Aborted;
+                rollout.circuit_open_reason = Some(revoke_note.clone());
+                rollout.updated_at_ms = now;
+                affected_rollout_ids.push(rollout.rollout_id.clone());
+                changed = true;
+            } else if rollout
+                .device_states
+                .values()
+                .any(|st| st.updated_at_ms == now && st.phase == "cancelled")
+            {
+                rollout.updated_at_ms = now;
+                changed = true;
+            }
+            if changed && let Err(error) = persist_rollout(&state.config.root, rollout) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        }
+    }
+
+    cancelled_job_ids.sort();
+    affected_rollout_ids.sort();
+    (
+        StatusCode::OK,
+        Json(ReleaseLifecycleResponse {
+            release: summary_with_object_keys(&template),
+            affected_rollout_ids,
+            cancelled_job_ids,
+        }),
     )
         .into_response()
 }
@@ -2345,6 +2894,9 @@ async fn create_bundle_release(
             Ok(tpl) => tpl,
             Err(_) => return error_response(StatusCode::NOT_FOUND, "source_release_not_found"),
         };
+        if !src_template.status.is_active() {
+            return error_response(StatusCode::CONFLICT, src_template.status.error_code());
+        }
         let (comp, item_artifact_type, policy_slot, shadow_frames, activate) = match src_template
             .manifest
             .artifact_type
@@ -2495,6 +3047,9 @@ async fn create_bundle_release(
         delta_object_key: None,
         changelog: req.changelog,
         published_at_ms: Some(now_ms()),
+        status: ReleaseStatus::Active,
+        status_reason: None,
+        status_updated_at_ms: None,
     };
     register_release(State(state), Json(template)).await
 }
@@ -2567,6 +3122,9 @@ async fn start_job(
         Ok(template) => template,
         Err(error) => return error_response(StatusCode::NOT_FOUND, &error.to_string()),
     };
+    if !template.status.is_active() {
+        return error_response(StatusCode::CONFLICT, template.status.error_code());
+    }
     if template.manifest.model != device.model
         || !doso_ota::hardware_revision_matches(
             &template.manifest.hardware_revision,
@@ -2586,7 +3144,7 @@ async fn start_job(
         Ok(envelope) => envelope,
         Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     };
-    let job = Job {
+    let mut job = Job {
         job_id: Uuid::new_v4().to_string(),
         device_id: clean_id,
         release_id,
@@ -2599,7 +3157,9 @@ async fn start_job(
         current_version: None,
         message: None,
         rollout_id: None,
+        phase_history: Vec::new(),
     };
+    record_job_phase_event(&mut job, now, Some(0), None, None);
     if let Err(error) = persist_job(&state.config.root, &job) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
@@ -2706,6 +3266,13 @@ async fn cancel_job(
     let now = now_ms();
     job.phase = "cancelled".into();
     job.updated_at_ms = now;
+    record_job_phase_event(
+        job,
+        now,
+        Some(job.bytes_downloaded),
+        job.current_version.clone(),
+        job.message.clone(),
+    );
     if let Err(error) = persist_job(&state.config.root, job) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
@@ -2748,6 +3315,7 @@ async fn agent_read_job(
 
     let want_refresh = parse_truthy_flag(query.refresh.as_deref());
     let mut jobs = state.jobs.lock().await;
+    let mut rollouts = state.rollouts.lock().await;
     let Some(job) = jobs
         .get_mut(&job_id)
         .filter(|job| job.device_id == clean_id)
@@ -2755,37 +3323,108 @@ async fn agent_read_job(
         return error_response(StatusCode::NOT_FOUND, "job_not_found");
     };
 
-    let terminal = is_terminal_phase(&job.phase);
-    let manifest = if want_refresh && !terminal && is_pre_switch_phase(&job.phase) {
-        let now = now_ms();
-        let template = match load_release_template(&state.config.root, &job.release_id) {
-            Ok(template) => template,
-            Err(error) => {
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-            }
-        };
-        let envelope = match build_signed_envelope(
-            &state.config,
-            &state.signing_key,
-            template,
-            now,
-            Some(&device.hardware_revision),
-        ) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-            }
-        };
-        job.manifest = envelope.clone();
-        job.updated_at_ms = now;
-        if let Err(error) = persist_job(&state.config.root, job) {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-        }
-        Some(envelope)
-    } else {
-        None
-    };
+    let now = now_ms();
+    if is_pre_switch_phase(&job.phase) {
+        let mut cancel_reason: Option<String> = None;
+        let mut allow_refresh = true;
 
+        match load_release_template(&state.config.root, &job.release_id) {
+            Ok(tpl) => match tpl.status {
+                ReleaseStatus::Active => {}
+                ReleaseStatus::Paused => allow_refresh = false,
+                ReleaseStatus::Revoked => {
+                    cancel_reason = Some(match tpl.status_reason {
+                        Some(ref r) => format!("release_revoked: {r}"),
+                        None => "release_revoked".to_string(),
+                    });
+                }
+            },
+            Err(_) => {
+                allow_refresh = false;
+            }
+        }
+
+        if cancel_reason.is_none()
+            && let Some(ref rid) = job.rollout_id
+            && let Some(rollout) = rollouts.get(rid)
+        {
+            match rollout.status {
+                RolloutStatus::Active => {}
+                RolloutStatus::Aborted => {
+                    cancel_reason = Some("rollout_aborted".to_string());
+                }
+                _ => {
+                    allow_refresh = false;
+                }
+            }
+        }
+
+        if let Some(reason) = cancel_reason {
+            job.phase = "cancelled".into();
+            job.message = Some(reason.clone());
+            job.updated_at_ms = now;
+            record_job_phase_event(
+                job,
+                now,
+                Some(job.bytes_downloaded),
+                job.current_version.clone(),
+                job.message.clone(),
+            );
+            if let Err(error) = persist_job(&state.config.root, job) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            if let Some(ref rid) = job.rollout_id
+                && let Some(rollout) = rollouts.get_mut(rid)
+            {
+                if let Some(dev_state) = rollout.device_states.get_mut(&clean_id)
+                    && dev_state.job_id == job.job_id
+                {
+                    dev_state.phase = "cancelled".into();
+                    dev_state.message = Some(reason);
+                    dev_state.updated_at_ms = now;
+                }
+                rollout.updated_at_ms = now;
+                let _ = persist_rollout(&state.config.root, rollout);
+            }
+        } else if want_refresh && allow_refresh {
+            let template = match load_release_template(&state.config.root, &job.release_id) {
+                Ok(template) => template,
+                Err(error) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+                }
+            };
+            let envelope = match build_signed_envelope(
+                &state.config,
+                &state.signing_key,
+                template,
+                now,
+                Some(&device.hardware_revision),
+            ) {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+                }
+            };
+            job.manifest = envelope.clone();
+            job.updated_at_ms = now;
+            if let Err(error) = persist_job(&state.config.root, job) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            return (
+                StatusCode::OK,
+                Json(AgentJobStatusResponse {
+                    job_id: job.job_id.clone(),
+                    device_id: job.device_id.clone(),
+                    phase: job.phase.clone(),
+                    terminal: false,
+                    manifest: Some(envelope),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    let terminal = is_terminal_phase(&job.phase);
     (
         StatusCode::OK,
         Json(AgentJobStatusResponse {
@@ -2793,7 +3432,7 @@ async fn agent_read_job(
             device_id: job.device_id.clone(),
             phase: job.phase.clone(),
             terminal,
-            manifest,
+            manifest: None,
         }),
     )
         .into_response()
@@ -2814,24 +3453,92 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
     };
 
     let mut jobs = state.jobs.lock().await;
-    if let Some(next_id) = jobs
+    let mut rollouts = state.rollouts.lock().await;
+    let now = now_ms();
+
+    let mut candidate_ids: Vec<(i64, String)> = jobs
         .values()
         .filter(|job| {
             job.device_id == clean_id
                 && matches!(job.phase.as_str(), "scheduled" | "downloading")
                 && (state.config.rollout_auto_dispatch || job.rollout_id.is_none())
         })
-        .min_by_key(|job| job.created_at_ms)
-        .map(|job| job.job_id.clone())
-    {
-        let job = jobs.get_mut(&next_id).expect("selected job exists");
-        let now = now_ms();
+        .map(|job| (job.created_at_ms, job.job_id.clone()))
+        .collect();
+    candidate_ids.sort();
+
+    for (_, next_id) in candidate_ids {
+        let Some(job) = jobs.get_mut(&next_id) else {
+            continue;
+        };
         let template = match load_release_template(&state.config.root, &job.release_id) {
             Ok(template) => template,
             Err(error) => {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
             }
         };
+        if template.status == ReleaseStatus::Revoked {
+            let reason = match template.status_reason {
+                Some(ref r) => format!("release_revoked: {r}"),
+                None => "release_revoked".to_string(),
+            };
+            job.phase = "cancelled".into();
+            job.message = Some(reason.clone());
+            job.updated_at_ms = now;
+            record_job_phase_event(
+                job,
+                now,
+                Some(job.bytes_downloaded),
+                job.current_version.clone(),
+                job.message.clone(),
+            );
+            let _ = persist_job(&state.config.root, job);
+            if let Some(ref rid) = job.rollout_id
+                && let Some(rollout) = rollouts.get_mut(rid)
+                && let Some(dev_state) = rollout.device_states.get_mut(&clean_id)
+                && dev_state.job_id == job.job_id
+            {
+                dev_state.phase = "cancelled".into();
+                dev_state.message = Some(reason);
+                dev_state.updated_at_ms = now;
+                rollout.updated_at_ms = now;
+                let _ = persist_rollout(&state.config.root, rollout);
+            }
+            continue;
+        }
+        if template.status == ReleaseStatus::Paused {
+            continue;
+        }
+        if let Some(ref rid) = job.rollout_id
+            && let Some(rollout) = rollouts.get_mut(rid)
+        {
+            if rollout.status == RolloutStatus::Aborted {
+                job.phase = "cancelled".into();
+                job.message = Some("rollout_aborted".into());
+                job.updated_at_ms = now;
+                record_job_phase_event(
+                    job,
+                    now,
+                    Some(job.bytes_downloaded),
+                    job.current_version.clone(),
+                    job.message.clone(),
+                );
+                let _ = persist_job(&state.config.root, job);
+                if let Some(dev_state) = rollout.device_states.get_mut(&clean_id)
+                    && dev_state.job_id == job.job_id
+                {
+                    dev_state.phase = "cancelled".into();
+                    dev_state.message = Some("rollout_aborted".into());
+                    dev_state.updated_at_ms = now;
+                    rollout.updated_at_ms = now;
+                    let _ = persist_rollout(&state.config.root, rollout);
+                }
+                continue;
+            }
+            if rollout.status != RolloutStatus::Active {
+                continue;
+            }
+        }
         match build_signed_envelope(
             &state.config,
             &state.signing_key,
@@ -2867,8 +3574,6 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
     }
 
     // Evaluate active canary rollouts in deterministic creation order.
-    let now = now_ms();
-    let mut rollouts = state.rollouts.lock().await;
     let mut rollout_ids: Vec<(i64, String)> = rollouts
         .values()
         .map(|r| (r.created_at_ms, r.rollout_id.clone()))
@@ -2891,6 +3596,9 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
             Ok(t) => t,
             Err(_) => continue,
         };
+        if !template.status.is_active() {
+            continue;
+        }
         if template.manifest.model != device.model
             || !doso_ota::hardware_revision_matches(
                 &template.manifest.hardware_revision,
@@ -2911,7 +3619,7 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
             }
         };
-        let job = Job {
+        let mut job = Job {
             job_id: Uuid::new_v4().to_string(),
             device_id: clean_id.clone(),
             release_id: rollout.release_id.clone(),
@@ -2924,7 +3632,9 @@ async fn agent_next_job(State(state): State<AppState>, Path(device_id): Path<Str
             current_version: None,
             message: None,
             rollout_id: Some(rid.clone()),
+            phase_history: Vec::new(),
         };
+        record_job_phase_event(&mut job, now, Some(0), None, None);
         if let Err(error) = persist_job(&state.config.root, &job) {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
         }
@@ -3001,6 +3711,11 @@ async fn agent_report_job(
             .into_response();
     }
     let now = now_ms();
+    let phase_changed = job.phase != report.phase;
+    let is_error_phase = matches!(
+        report.phase.as_str(),
+        "failed" | "rolled_back" | "recovery_required" | "rollback_pending" | "rolling_back"
+    );
     job.phase = report.phase;
     if let Some(bytes) = report.bytes_downloaded {
         job.bytes_downloaded = bytes;
@@ -3009,9 +3724,20 @@ async fn agent_report_job(
         job.current_version = Some(version);
     }
     if let Some(message) = report.message {
-        job.message = Some(message);
+        let scrubbed = redact_and_truncate_text(&message, MAX_JOB_MESSAGE_BYTES);
+        job.message = (!scrubbed.is_empty()).then_some(scrubbed);
+    } else if phase_changed && !is_error_phase {
+        // Clear stale error/waiting_safe_window messages once the job advances cleanly.
+        job.message = None;
     }
     job.updated_at_ms = now;
+    record_job_phase_event(
+        job,
+        now,
+        Some(job.bytes_downloaded),
+        job.current_version.clone(),
+        job.message.clone(),
+    );
     if let Err(error) = persist_job(&state.config.root, job) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
@@ -3050,6 +3776,14 @@ async fn create_rollout(
         Ok(t) => t,
         Err(error) => return error_response(StatusCode::NOT_FOUND, &error.to_string()),
     };
+    if !template.status.is_active() {
+        return error_response(StatusCode::CONFLICT, template.status.error_code());
+    }
+    for stage in &req.stages {
+        if !channel_allows_ring(&template.manifest.channel, &stage.ring) {
+            return error_response(StatusCode::CONFLICT, "rollout_channel_ring_mismatch");
+        }
+    }
     if template.manifest.artifact_type == ArtifactType::ReleaseBundle {
         if template.manifest.bundle_items.is_empty() {
             return error_response(StatusCode::CONFLICT, "bundle_items_empty");
@@ -3077,6 +3811,15 @@ async fn create_rollout(
         return error_response(StatusCode::CONFLICT, "rollout_hardware_mismatch");
     }
 
+    let mut seen_devices = BTreeSet::new();
+    let mut target_device_ids = Vec::new();
+    for raw_dev in req.target_device_ids {
+        let clean_dev = raw_dev.trim().to_string();
+        if !clean_dev.is_empty() && seen_devices.insert(clean_dev.clone()) {
+            target_device_ids.push(clean_dev);
+        }
+    }
+
     let rollout_id = match req.rollout_id {
         Some(id) => id.trim().to_owned(),
         None => format!("ro-{}", Uuid::new_v4()),
@@ -3092,6 +3835,7 @@ async fn create_rollout(
         target_model,
         target_hardware_revision,
         target_tags: req.target_tags,
+        target_device_ids,
         stages: req.stages,
         circuit_breaker: req.circuit_breaker,
         status: if state.config.rollout_auto_dispatch {
@@ -3185,6 +3929,11 @@ async fn promote_rollout(
     if campaign.status != RolloutStatus::Active {
         return error_response(StatusCode::CONFLICT, "rollout_not_active");
     }
+    if let Ok(tpl) = load_release_template(&state.config.root, &campaign.release_id)
+        && !tpl.status.is_active()
+    {
+        return error_response(StatusCode::CONFLICT, tpl.status.error_code());
+    }
     let now = now_ms();
     if campaign.current_stage_index + 1 < campaign.stages.len() {
         campaign.current_stage_index += 1;
@@ -3234,6 +3983,11 @@ async fn resume_rollout(State(state): State<AppState>, Path(rollout_id): Path<St
     ) {
         return error_response(StatusCode::CONFLICT, "rollout_not_paused");
     }
+    if let Ok(tpl) = load_release_template(&state.config.root, &campaign.release_id)
+        && !tpl.status.is_active()
+    {
+        return error_response(StatusCode::CONFLICT, tpl.status.error_code());
+    }
     let now = now_ms();
     campaign.status = RolloutStatus::Active;
     campaign.circuit_open_reason = None;
@@ -3250,6 +4004,7 @@ async fn abort_rollout(State(state): State<AppState>, Path(rollout_id): Path<Str
         Ok(id) => id.to_string(),
         Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
     };
+    let mut jobs = state.jobs.lock().await;
     let mut rollouts = state.rollouts.lock().await;
     let Some(campaign) = rollouts.get_mut(&clean_id) else {
         return error_response(StatusCode::NOT_FOUND, "rollout_not_found");
@@ -3257,8 +4012,33 @@ async fn abort_rollout(State(state): State<AppState>, Path(rollout_id): Path<Str
     if campaign.status.is_terminal() {
         return error_response(StatusCode::CONFLICT, "rollout_already_terminal");
     }
+    let now = now_ms();
     campaign.status = RolloutStatus::Aborted;
-    campaign.updated_at_ms = now_ms();
+    campaign.updated_at_ms = now;
+    for job in jobs.values_mut() {
+        if job.rollout_id.as_deref() == Some(clean_id.as_str()) && is_pre_switch_phase(&job.phase) {
+            job.phase = "cancelled".into();
+            job.message = Some("rollout_aborted".into());
+            job.updated_at_ms = now;
+            record_job_phase_event(
+                job,
+                now,
+                Some(job.bytes_downloaded),
+                job.current_version.clone(),
+                job.message.clone(),
+            );
+            if let Err(error) = persist_job(&state.config.root, job) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            if let Some(dev_state) = campaign.device_states.get_mut(&job.device_id)
+                && dev_state.job_id == job.job_id
+            {
+                dev_state.phase = "cancelled".into();
+                dev_state.message = Some("rollout_aborted".into());
+                dev_state.updated_at_ms = now;
+            }
+        }
+    }
     if let Err(error) = persist_rollout(&state.config.root, campaign) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
@@ -3702,7 +4482,8 @@ fn load_releases(root: &FsPath, device: &DeviceRecord) -> Result<Vec<ReleaseSumm
             continue;
         }
         let template: ReleaseTemplate = serde_json::from_slice(&fs::read(path)?)?;
-        if template.manifest.model == device.model
+        if template.status.is_active()
+            && template.manifest.model == device.model
             && doso_ota::hardware_revision_matches(
                 &template.manifest.hardware_revision,
                 &device.hardware_revision,
@@ -4517,11 +5298,13 @@ mod tests {
             "prod-2": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod", "tags": ["dog3"] },
             "prod-legacy": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
         });
+        let mut stable_m = base_template_manifest("rel-canary-1", 0, 0);
+        stable_m["channel"] = serde_json::json!("stable");
         let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
-            base_template_manifest("rel-canary-1", 0, 0),
-            "firmware/qa/rel-canary-1/brainstem.tar.gz",
+            stable_m,
+            "firmware/stable/rel-canary-1/brainstem.tar.gz",
             "rel-canary-1",
         );
         config.rollout_auto_dispatch = true;
@@ -4883,11 +5666,13 @@ mod tests {
             "canary-a": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary", "tags": [] },
             "prod-a": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod", "tags": [] }
         });
+        let mut stable_m = base_template_manifest("rel-auto-1", 0, 0);
+        stable_m["channel"] = serde_json::json!("stable");
         let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
-            base_template_manifest("rel-auto-1", 0, 0),
-            "firmware/qa/rel-auto-1/brainstem.tar.gz",
+            stable_m,
+            "firmware/stable/rel-auto-1/brainstem.tar.gz",
             "rel-auto-1",
         );
         config.rollout_auto_dispatch = true;
@@ -5173,11 +5958,13 @@ mod tests {
         let devices = serde_json::json!({
             "prod-only": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod" }
         });
+        let mut stable_m = base_template_manifest("rel-empty-stage", 0, 0);
+        stable_m["channel"] = serde_json::json!("stable");
         let (mut config, _key) = write_test_env(
             dir.path(),
             devices,
-            base_template_manifest("rel-empty-stage", 0, 0),
-            "firmware/qa/rel-empty-stage/brainstem.tar.gz",
+            stable_m,
+            "firmware/stable/rel-empty-stage/brainstem.tar.gz",
             "rel-empty-stage",
         );
         config.rollout_auto_dispatch = true;
@@ -5576,8 +6363,10 @@ mod tests {
         let token = config.verify_api_token.clone();
         let app = build_router(config).unwrap();
 
+        let mut next_manifest = base_template_manifest("rel-http-004", 0, 1_800_000);
+        next_manifest["sequence"] = serde_json::json!(8);
         let body_json = serde_json::json!({
-            "manifest": base_template_manifest("rel-http-004", 0, 1_800_000),
+            "manifest": next_manifest,
             "objectKey": "/firmware/qa/rel-http-004/brainstem.tar.gz"
         });
 
@@ -5603,7 +6392,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.release_id, "rel-http-004");
-        assert_eq!(created.sequence, 7);
+        assert_eq!(created.sequence, 8);
 
         // 2. Idempotent retry with identical payload -> 200 OK.
         let r_retry = app
@@ -8642,5 +9431,762 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bundle_default.release.release_id, "bundle-stable-0-1");
+    }
+
+    #[tokio::test]
+    async fn release_pause_resume_and_revoke_kill_switch_stops_public_rollout_and_agent_immediately()
+     {
+        let dir = TestDir::new();
+        let mut v10 = base_template_manifest("bs-v0.0.10", 0, 1_800_000);
+        v10["channel"] = serde_json::json!("stable");
+        v10["sequence"] = serde_json::json!(10);
+        v10["version"] = serde_json::json!("0.0.10");
+        let (mut cfg, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "canary-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary" },
+                "manual-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "prod" }
+            }),
+            v10,
+            "firmware/stable/bs-v0.0.10/brainstem.tar.gz",
+            "bs-v0.0.10",
+        );
+        cfg.rollout_auto_dispatch = true;
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        let mut v11 = base_template_manifest("bs-v0.0.11", 0, 1_800_000);
+        v11["channel"] = serde_json::json!("stable");
+        v11["sequence"] = serde_json::json!(11);
+        v11["version"] = serde_json::json!("0.0.11");
+        let r_reg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": v11,
+                            "objectKey": "firmware/stable/bs-v0.0.11/brainstem.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_reg.status(), StatusCode::CREATED);
+
+        // Start a manual job and an active rollout on bs-v0.0.11.
+        let r_job = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/manual-1/firmware/jobs")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"releaseId":"bs-v0.0.11","idempotencyKey":"k-v11"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_job.status(), StatusCode::ACCEPTED);
+        let manual_job: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_job.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let r_ro = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "rolloutId": "ro-v11",
+                            "releaseId": "bs-v0.0.11",
+                            "stages": [{ "name": "canary", "ring": "canary", "percent": 100 }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ro.status(), StatusCode::CREATED);
+
+        // 1. Pause bs-v0.0.11 -> pauses rollout, hides from public/latest (falls back to v10), blocks download/start/refresh/dispatch.
+        let r_pause = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bs-v0.0.11/pause")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reason":"investigating_boot_lag"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pause.status(), StatusCode::OK);
+        let pause_res: ReleaseLifecycleResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_pause.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pause_res.release.status, ReleaseStatus::Paused);
+        assert_eq!(pause_res.affected_rollout_ids, vec!["ro-v11"]);
+
+        // Public /latest falls back to active bs-v0.0.10.
+        let r_pub_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(
+                        "/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_default.status(), StatusCode::OK);
+        let pub_default: PublicFirmwareLatestResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_pub_default.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pub_default.release.release_id, "bs-v0.0.10");
+
+        // Explicit public ?release_id=bs-v0.0.11 and download return 409 release_paused.
+        let r_pub_paused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/latest?model=THUNDER%2001&hardware_revision=rdk-s100p&release_id=bs-v0.0.11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pub_paused.status(), StatusCode::CONFLICT);
+        let r_dl_paused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/download?release_id=bs-v0.0.11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dl_paused.status(), StatusCode::CONFLICT);
+
+        // Agent next-job does NOT dispatch paused release; refresh=1 omits manifest.
+        let r_next_paused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/manual-1/next-job")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_next_paused.status(), StatusCode::NO_CONTENT);
+
+        let r_read_paused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/agent/devices/manual-1/jobs/{}?refresh=1",
+                        manual_job.job_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_read_paused.status(), StatusCode::OK);
+        let read_paused: AgentJobStatusResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_read_paused.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!read_paused.terminal);
+        assert!(read_paused.manifest.is_none());
+
+        // Cannot resume rollout while release is paused -> 409.
+        let r_ro_resume_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts/ro-v11/resume")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ro_resume_blocked.status(), StatusCode::CONFLICT);
+
+        // 2. Resume release -> Active again, rollout can resume.
+        let r_resume = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bs-v0.0.11/resume")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_resume.status(), StatusCode::OK);
+        let r_ro_resume_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts/ro-v11/resume")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ro_resume_ok.status(), StatusCode::OK);
+
+        // 3. Revoke bs-v0.0.11 -> irreversible kill-switch aborts rollout, cancels pre-switch job, returns 410 Gone publicly.
+        let r_revoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bs-v0.0.11/revoke")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reason":"critical_gait_regression"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_revoke.status(), StatusCode::OK);
+        let revoke_res: ReleaseLifecycleResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_revoke.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(revoke_res.release.status, ReleaseStatus::Revoked);
+        assert_eq!(revoke_res.affected_rollout_ids, vec!["ro-v11"]);
+        assert_eq!(
+            revoke_res.cancelled_job_ids,
+            vec![manual_job.job_id.clone()]
+        );
+
+        // Agent status check gets 200 { terminal: true, phase: "cancelled", manifest: None } (works with v0.1.5 agents!).
+        let r_read_revoked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/agent/devices/manual-1/jobs/{}?refresh=1",
+                        manual_job.job_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_read_revoked.status(), StatusCode::OK);
+        let read_revoked: AgentJobStatusResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_read_revoked.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(read_revoked.terminal);
+        assert_eq!(read_revoked.phase, "cancelled");
+        assert!(read_revoked.manifest.is_none());
+
+        // Public download & explicit latest return 410 Gone; resume returns 409 Conflict.
+        let r_dl_revoked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/public/firmware/download?release_id=bs-v0.0.11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dl_revoked.status(), StatusCode::GONE);
+
+        let r_resume_revoked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases/bs-v0.0.11/resume")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_resume_revoked.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn rollout_enforces_channel_ring_isolation_device_allowlist_and_cancels_jobs_on_abort() {
+        let dir = TestDir::new();
+        let mut qa_rel = base_template_manifest("bs-qa-1", 0, 1_800_000);
+        qa_rel["channel"] = serde_json::json!("qa");
+        qa_rel["sequence"] = serde_json::json!(20);
+        let (mut cfg, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "canary-allow": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary" },
+                "canary-deny": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "canary" },
+                "dev-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true, "ring": "dev" }
+            }),
+            qa_rel,
+            "firmware/qa/bs-qa-1/brainstem.tar.gz",
+            "bs-qa-1",
+        );
+        cfg.rollout_auto_dispatch = true;
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        // 1. QA release MUST be rejected from targeting prod ring.
+        let r_qa_prod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "rolloutId": "ro-bad-qa-prod",
+                            "releaseId": "bs-qa-1",
+                            "stages": [{ "name": "prod", "ring": "prod", "percent": 100 }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_qa_prod.status(), StatusCode::CONFLICT);
+
+        // Register a dev channel release: rejected for canary ring, allowed for dev ring.
+        let mut dev_rel = base_template_manifest("bs-dev-1", 0, 1_800_000);
+        dev_rel["channel"] = serde_json::json!("dev");
+        dev_rel["sequence"] = serde_json::json!(21);
+        let r_dev_reg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": dev_rel,
+                            "objectKey": "firmware/dev/bs-dev-1/brainstem.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dev_reg.status(), StatusCode::CREATED);
+
+        let r_dev_canary = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "rolloutId": "ro-bad-dev-canary",
+                            "releaseId": "bs-dev-1",
+                            "stages": [{ "name": "canary", "ring": "canary", "percent": 100 }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dev_canary.status(), StatusCode::CONFLICT);
+
+        // 2. Per-device allowlist: only canary-allow receives job; canary-deny gets 204.
+        let r_allow = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "rolloutId": "ro-allowlist",
+                            "releaseId": "bs-qa-1",
+                            "targetDeviceIds": ["canary-allow"],
+                            "stages": [{ "name": "canary", "ring": "canary", "percent": 100 }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_allow.status(), StatusCode::CREATED);
+
+        let r_deny = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/canary-deny/next-job")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_deny.status(), StatusCode::NO_CONTENT);
+
+        let r_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/canary-allow/next-job")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let ro_job: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_ok.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Pausing rollout blocks re-dispatching the already-scheduled rollout job!
+        let r_pause_ro = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts/ro-allowlist/pause")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pause_ro.status(), StatusCode::OK);
+
+        let r_blocked_after_pause = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/agent/devices/canary-allow/next-job")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_blocked_after_pause.status(), StatusCode::NO_CONTENT);
+
+        // 4. Aborting rollout immediately cancels pre-switch rollout job!
+        let r_abort = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/rollouts/ro-allowlist/abort")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_abort.status(), StatusCode::OK);
+
+        let r_job_after_abort = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/v1/agent/devices/canary-allow/jobs/{}",
+                        ro_job.job_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_job_after_abort.status(), StatusCode::OK);
+        let status_after_abort: AgentJobStatusResponse = serde_json::from_slice(
+            &axum::body::to_bytes(r_job_after_abort.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(status_after_abort.terminal);
+        assert_eq!(status_after_abort.phase, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn register_release_enforces_monotonic_sequence_per_track_and_scrubs_job_audit_trail() {
+        let dir = TestDir::new();
+        let (cfg, _key) = write_test_env(
+            dir.path(),
+            serde_json::json!({
+                "dog-1": { "model": "THUNDER 01", "hardwareRevision": "rdk-s100p", "enabled": true }
+            }),
+            base_template_manifest("bs-seq-7", 0, 1_800_000),
+            "firmware/qa/bs-seq-7/brainstem.tar.gz",
+            "bs-seq-7",
+        );
+        let token = cfg.verify_api_token.clone();
+        let app = build_router(cfg).unwrap();
+
+        // 1. Same track with sequence <= 7 -> 409 release_sequence_not_monotonic.
+        let mut stale_bs = base_template_manifest("bs-seq-6", 0, 1_800_000);
+        stale_bs["sequence"] = serde_json::json!(6);
+        let r_stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": stale_bs,
+                            "objectKey": "firmware/qa/bs-seq-6/brainstem.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_stale.status(), StatusCode::CONFLICT);
+
+        // 2. Independent policy track with sequence 1 succeeds!
+        let mut pol = base_template_manifest("pol-flat-1", 0, 1_800_000);
+        pol["artifactType"] = serde_json::json!("policy_package");
+        pol["policySlot"] = serde_json::json!("flat");
+        pol["sequence"] = serde_json::json!(1);
+        let r_pol = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/releases")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "manifest": pol,
+                            "objectKey": "policies/qa/pol-flat-1/flat.tar.gz"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pol.status(), StatusCode::CREATED);
+
+        // 3. Start job, report download error with leaked OSS query string, then waiting_safe_window, then succeeded.
+        let r_start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/devices/dog-1/firmware/jobs")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"releaseId":"bs-seq-7","idempotencyKey":"k-audit"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let job: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_start.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(job.phase_history.len(), 1);
+        assert_eq!(job.phase_history[0].phase, "scheduled");
+
+        let r_dl_warn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/agent/devices/dog-1/jobs/{}/report", job.job_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "phase": "waiting_safe_window",
+                            "bytesDownloaded": 128,
+                            "message": "retry after https://bucket.oss-cn-shanghai.aliyuncs.com/a.tar.gz?OSSAccessKeyId=LTAI_FAKE&Expires=999&Signature=SECRET_SIG Bearer tok_secret_123"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dl_warn.status(), StatusCode::OK);
+        let job_warn: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_dl_warn.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let msg_warn = job_warn.message.as_deref().unwrap_or("");
+        assert!(!msg_warn.contains("LTAI_FAKE"));
+        assert!(!msg_warn.contains("SECRET_SIG"));
+        assert!(!msg_warn.contains("tok_secret_123"));
+        assert!(msg_warn.contains("?<redacted>"));
+        assert!(msg_warn.contains("Bearer <redacted>"));
+
+        // Advance cleanly to succeeded without message -> stale message cleared, history preserved!
+        let r_done = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/agent/devices/dog-1/jobs/{}/report", job.job_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"phase":"succeeded","bytesDownloaded":128,"currentVersion":"1.0.1-rust"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_done.status(), StatusCode::OK);
+        let job_done: Job = serde_json::from_slice(
+            &axum::body::to_bytes(r_done.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(job_done.message.is_none());
+        let phases: Vec<&str> = job_done
+            .phase_history
+            .iter()
+            .map(|e| e.phase.as_str())
+            .collect();
+        assert_eq!(
+            phases,
+            vec!["scheduled", "waiting_safe_window", "succeeded"]
+        );
+
+        // 4. Device safety snapshot accepts lowVoltageLockout + batteryAlert and scrubs localJob.error.
+        let r_status = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/agent/devices/dog-1/status")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "firmwareVersion": "1.0.1-rust",
+                            "brainstemReady": true,
+                            "strategyReady": true,
+                            "safety": {
+                                "motorOutputEnabled": false,
+                                "cmsState": "grounded",
+                                "vbusMinV": 42.5,
+                                "lowVoltageLockout": true,
+                                "batteryAlert": "critical"
+                            },
+                            "localJob": {
+                                "jobId": "j-1",
+                                "origin": "cloud",
+                                "releaseId": "bs-seq-7",
+                                "phase": "failed",
+                                "error": "fetch https://oss.example/f.tar.gz?Signature=LEAK"
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_status.status(), StatusCode::OK);
+        let status_rec: DeviceStatusRecord = serde_json::from_slice(
+            &axum::body::to_bytes(r_status.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let safety = status_rec.safety.unwrap();
+        assert_eq!(safety.low_voltage_lockout, Some(true));
+        assert_eq!(safety.battery_alert.as_deref(), Some("critical"));
+        let lj_err = status_rec.local_job.unwrap().error.unwrap();
+        assert!(!lj_err.contains("LEAK"));
+        assert!(lj_err.contains("?<redacted>"));
     }
 }
