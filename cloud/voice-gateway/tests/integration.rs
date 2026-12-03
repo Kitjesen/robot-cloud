@@ -241,13 +241,17 @@ fn test_config(
     remote_config_path: Option<std::path::PathBuf>,
 ) -> VoiceGatewayConfig {
     let mut routes = HashMap::new();
-    routes.insert("purpose:digest".to_string(), "qwen-digest-aliased".to_string());
+    routes.insert(
+        "purpose:digest".to_string(),
+        "qwen-digest-aliased".to_string(),
+    );
     VoiceGatewayConfig {
         bind: "127.0.0.1:0".to_string(),
         device_registry_path: registry_path,
         shared_token: None,
         token_signing_secret: Some("super-hmac-secret-test".to_string()),
         token_signing_keys: HashMap::new(),
+        admin_token: None,
         state_dir,
         remote_config_path,
         dashscope_url: format!("{up_http}/dashscope/chat/completions"),
@@ -397,7 +401,10 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         .unwrap();
     assert_eq!(json_resp.status(), StatusCode::OK);
     assert_eq!(
-        json_resp.headers().get("x-turn-id").and_then(|v| v.to_str().ok()),
+        json_resp
+            .headers()
+            .get("x-turn-id")
+            .and_then(|v| v.to_str().ok()),
         Some("turn-trace-0001")
     );
     let json_body: Value = json_resp.json().await.unwrap();
@@ -460,7 +467,10 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     // 5. Short-lived HMAC-SHA256 signed token tests
-    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let valid_signed = mint_signed_token(
         "super-hmac-secret-test",
         &SignedTokenClaims {
@@ -541,11 +551,17 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
         .unwrap();
     assert_eq!(fb_resp.status(), StatusCode::OK);
     assert_eq!(
-        fb_resp.headers().get("x-doso-failover").and_then(|v| v.to_str().ok()),
+        fb_resp
+            .headers()
+            .get("x-doso-failover")
+            .and_then(|v| v.to_str().ok()),
         Some("1")
     );
     let fb_body: Value = fb_resp.json().await.unwrap();
-    assert_eq!(fb_body["choices"][0]["message"]["content"], "backup-failover-ok");
+    assert_eq!(
+        fb_body["choices"][0]["message"]["content"],
+        "backup-failover-ok"
+    );
 
     // 7. Daily token budget guard: dog-signed-003 with limit=10 gets blocked on second call
     let tight_budget_tok = mint_signed_token(
@@ -585,30 +601,64 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     assert_eq!(tight_err["error"]["code"], "daily_token_budget_exceeded");
 
     // 8. ASR, TTS, and Realtime S2S WebSocket relays
-    let mut asr_req = format!("{gw_ws}/voice/v1/asr").into_client_request().unwrap();
-    asr_req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap());
-    asr_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
+    let mut asr_req = format!("{gw_ws}/voice/v1/asr")
+        .into_client_request()
+        .unwrap();
+    asr_req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap(),
+    );
+    asr_req
+        .headers_mut()
+        .insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
     let (mut asr_ws, _) = connect_async(asr_req).await.unwrap();
-    asr_ws.send(TungMessage::Binary(b"pcm-1".to_vec().into())).await.unwrap();
-    assert_eq!(asr_ws.next().await.unwrap().unwrap(), TungMessage::Binary(b"ASR-ACK:pcm-1".to_vec().into()));
+    asr_ws
+        .send(TungMessage::Binary(b"pcm-1".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        asr_ws.next().await.unwrap().unwrap(),
+        TungMessage::Binary(b"ASR-ACK:pcm-1".to_vec().into())
+    );
     asr_ws.close(None).await.unwrap();
 
-    let mut tts_req = format!("{gw_ws}/voice/v1/tts").into_client_request().unwrap();
-    tts_req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap());
-    tts_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
+    let mut tts_req = format!("{gw_ws}/voice/v1/tts")
+        .into_client_request()
+        .unwrap();
+    tts_req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap(),
+    );
+    tts_req
+        .headers_mut()
+        .insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
     let (mut tts_ws, _) = connect_async(tts_req).await.unwrap();
-    tts_ws.send(TungMessage::Binary(b"tts-1".to_vec().into())).await.unwrap();
-    assert_eq!(tts_ws.next().await.unwrap().unwrap(), TungMessage::Binary(b"TTS-PCM:tts-1".to_vec().into()));
+    tts_ws
+        .send(TungMessage::Binary(b"tts-1".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        tts_ws.next().await.unwrap().unwrap(),
+        TungMessage::Binary(b"TTS-PCM:tts-1".to_vec().into())
+    );
     tts_ws.close(None).await.unwrap();
 
     // Realtime S2S WebSocket with ?model=qwen3-omni-flash-realtime
     let mut rt_req = format!("{gw_ws}/voice/v1/realtime?model=qwen3-omni-flash-realtime")
         .into_client_request()
         .unwrap();
-    rt_req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap());
-    rt_req.headers_mut().insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
+    rt_req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {valid_signed}")).unwrap(),
+    );
+    rt_req
+        .headers_mut()
+        .insert("x-device-id", HeaderValue::from_static("dog-signed-002"));
     let (mut rt_ws, _) = connect_async(rt_req).await.unwrap();
-    rt_ws.send(TungMessage::Text("{\"type\":\"session.update\"}".into())).await.unwrap();
+    rt_ws
+        .send(TungMessage::Text("{\"type\":\"session.update\"}".into()))
+        .await
+        .unwrap();
     assert_eq!(
         rt_ws.next().await.unwrap().unwrap(),
         TungMessage::Text("RT-ECHO:{\"type\":\"session.update\"}".into())
@@ -616,7 +666,11 @@ async fn end_to_end_v2_auth_hmac_failover_metering_and_realtime_ws() {
     rt_ws.close(None).await.unwrap();
 
     let rt_hdrs = captured.realtime_headers.lock().await.clone();
-    assert!(rt_hdrs.iter().any(|(k, v)| k == "authorization" && v == "Bearer vendor-realtime-secret"));
+    assert!(
+        rt_hdrs
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer vendor-realtime-secret")
+    );
     let rt_models = captured.realtime_models.lock().await.clone();
     assert_eq!(rt_models, vec!["qwen3-omni-flash-realtime"]);
 
@@ -731,7 +785,10 @@ async fn p0_hardening_dual_kid_rotation_multi_tenant_config_cached_tokens_and_pi
     assert_eq!(health["auth"]["active_signing_keys"], 2);
 
     // 2. Dual-key HMAC rotation: both k1 and k2 accepted; mismatched or unknown kid rejected
-    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let tok_k1 = mint_signed_token(
         "secret-key-k1-rotation",
         &SignedTokenClaims {
@@ -835,13 +892,25 @@ async fn p0_hardening_dual_kid_rotation_multi_tenant_config_cached_tokens_and_pi
         .await
         .unwrap();
     assert_eq!(cfg_a_resp.status(), StatusCode::OK);
-    let etag_a = cfg_a_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let etag_a = cfg_a_resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let cfg_a: Value = cfg_a_resp.json().await.unwrap();
     assert_eq!(cfg_a["tenant_id"], "expo_a");
-    assert_eq!(cfg_a["prompt_charter"], "你是A展厅接待助手，严格基于知识库回答。");
+    assert_eq!(
+        cfg_a["prompt_charter"],
+        "你是A展厅接待助手，严格基于知识库回答。"
+    );
     assert_eq!(cfg_a["rag_abstention_min_score"], 0.65);
     assert_eq!(cfg_a["knowledge_pack"]["version"], "expo-a-v1");
-    assert_eq!(cfg_a["extra_hotwords"], json!(["寅成智能", "复旦新工科", "一号机"]));
+    assert_eq!(
+        cfg_a["extra_hotwords"],
+        json!(["寅成智能", "复旦新工科", "一号机"])
+    );
 
     let cfg_b_resp = client
         .get(format!("{gw_http}/voice/v1/config"))
@@ -851,7 +920,13 @@ async fn p0_hardening_dual_kid_rotation_multi_tenant_config_cached_tokens_and_pi
         .await
         .unwrap();
     assert_eq!(cfg_b_resp.status(), StatusCode::OK);
-    let etag_b = cfg_b_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let etag_b = cfg_b_resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let cfg_b: Value = cfg_b_resp.json().await.unwrap();
     assert_eq!(cfg_b["tenant_id"], "expo_b");
     assert_eq!(cfg_b["knowledge_pack"]["version"], "expo-b-v1");
@@ -902,6 +977,430 @@ async fn p0_hardening_dual_kid_rotation_multi_tenant_config_cached_tokens_and_pi
         .await
         .unwrap();
     assert!(prom_text.contains("doso_voice_daily_cached_tokens_total 10"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn admin_remote_config_fail_closed_when_token_unset() {
+    let (up_http, up_ws, _captured) = spawn_mock_upstreams().await;
+    let tmp_dir = std::env::temp_dir().join(format!("doso-vg-admin-off-{}", uuid::Uuid::new_v4()));
+    let state_dir = tmp_dir.join("state");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let remote_cfg_path = tmp_dir.join("remote-config.json");
+    std::fs::write(&remote_cfg_path, r#"{"version":"v1"}"#).unwrap();
+
+    let cfg = test_config(
+        &up_http,
+        &up_ws,
+        None,
+        Some(state_dir),
+        Some(remote_cfg_path),
+    );
+    let (gw_http, _gw_ws, _state) = spawn_gateway(cfg).await;
+    let client = reqwest::Client::new();
+
+    let health: Value = client
+        .get(format!("{gw_http}/voice/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["auth"]["admin_api"], false);
+
+    // GET, PUT, POST rollback, PUT device tenant must all fail closed with 503 admin_api_disabled
+    let get_resp = client
+        .get(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", "Bearer anything")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let get_body: Value = get_resp.json().await.unwrap();
+    assert_eq!(get_body["error"]["code"], "admin_api_disabled");
+
+    let put_resp = client
+        .put(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", "Bearer anything")
+        .json(&json!({"version": "v2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let put_body: Value = put_resp.json().await.unwrap();
+    assert_eq!(put_body["error"]["code"], "admin_api_disabled");
+
+    let rb_resp = client
+        .post(format!("{gw_http}/voice/admin/v1/config/rollback"))
+        .header("Authorization", "Bearer anything")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let tenant_resp = client
+        .put(format!("{gw_http}/voice/admin/v1/devices/dog-001/tenant"))
+        .header("Authorization", "Bearer anything")
+        .json(&json!({"tenant_id": "expo_a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn admin_remote_config_crud_live_reload_device_tenant_and_rollback() {
+    let (up_http, up_ws, _captured) = spawn_mock_upstreams().await;
+    let tmp_dir = std::env::temp_dir().join(format!("doso-vg-admin-on-{}", uuid::Uuid::new_v4()));
+    let state_dir = tmp_dir.join("state");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let remote_cfg_path = tmp_dir.join("remote-config.json");
+    let initial_cfg = json!({
+        "version": "2026-12-04.1",
+        "global": {
+            "extra_hotwords": ["寅成智能"],
+            "rag_abstention_min_score": 0.45
+        },
+        "tenants": {
+            "expo_a": {
+                "extra_hotwords": ["A展厅"],
+                "prompt_charter": "A展厅接待"
+            },
+            "expo_b": {
+                "extra_hotwords": ["B展厅"],
+                "prompt_charter": "B展厅接待"
+            }
+        },
+        "devices": {
+            "thunder-001": {
+                "tenant_id": "expo_a",
+                "extra_hotwords": ["一号犬"]
+            }
+        }
+    });
+    std::fs::write(
+        &remote_cfg_path,
+        serde_json::to_string_pretty(&initial_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let admin_secret = "admin-control-plane-secret-999";
+    let mut cfg = test_config(
+        &up_http,
+        &up_ws,
+        None,
+        Some(state_dir.clone()),
+        Some(remote_cfg_path.clone()),
+    );
+    cfg.admin_token = Some(admin_secret.to_string());
+    let (gw_http, _gw_ws, _state) = spawn_gateway(cfg).await;
+    let client = reqwest::Client::new();
+
+    // 1. Auth enforcement: missing token & wrong token -> 401 unauthorized
+    for auth_hdr in [None, Some("Bearer wrong-admin-token"), Some("Basic abc")] {
+        let mut req = client.get(format!("{gw_http}/voice/admin/v1/config"));
+        if let Some(h) = auth_hdr {
+            req = req.header("Authorization", h);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+
+    // Mint robot token for thunder-001 to observe live ETag & tenant changes
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let robot_tok = mint_signed_token(
+        "super-hmac-secret-test",
+        &SignedTokenClaims {
+            did: "thunder-001".to_string(),
+            exp: now_sec + 3600,
+            kid: None,
+            rpm: Some(60),
+            daily_token_limit: Some(100_000),
+            daily_audio_sec_limit: Some(3600),
+            allow_chat: true,
+            allow_asr: true,
+            allow_tts: true,
+            allow_realtime: true,
+        },
+    );
+
+    let poll_robot = |c: &reqwest::Client, inm: Option<&str>| {
+        let mut r = c
+            .get(format!("{gw_http}/voice/v1/config"))
+            .header("Authorization", format!("Bearer {robot_tok}"))
+            .header("X-Device-Id", "thunder-001");
+        if let Some(etag) = inm {
+            r = r.header(header::IF_NONE_MATCH, etag);
+        }
+        r.send()
+    };
+
+    let init_poll = poll_robot(&client, None).await.unwrap();
+    assert_eq!(init_poll.status(), StatusCode::OK);
+    let etag_v1 = init_poll
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body_v1: Value = init_poll.json().await.unwrap();
+    assert_eq!(body_v1["version"], "2026-12-04.1");
+    assert_eq!(body_v1["tenant_id"], "expo_a");
+    assert_eq!(body_v1["prompt_charter"], "A展厅接待");
+
+    // 2. GET /voice/admin/v1/config returns current config + empty snapshots
+    let admin_get = client
+        .get(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_get.status(), StatusCode::OK);
+    let admin_get_json: Value = admin_get.json().await.unwrap();
+    assert_eq!(admin_get_json["ok"], true);
+    assert_eq!(admin_get_json["config"]["version"], "2026-12-04.1");
+    assert_eq!(admin_get_json["snapshots"], json!([]));
+
+    // 3. Validation guards: malformed JSON -> 400, unknown top-level field -> 400, >256 KiB -> 413
+    let bad_json = client
+        .put(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_field = client
+        .put(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&json!({"version": "v-bad", "rogue_field": 123}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_field.status(), StatusCode::BAD_REQUEST);
+    let uf_json: Value = unknown_field.json().await.unwrap();
+    assert_eq!(uf_json["error"]["code"], "invalid_config");
+
+    let oversized = format!(
+        r#"{{"version":"big","global":{{"system_prompt_patch":"{}"}}}}"#,
+        "x".repeat(270 * 1024)
+    );
+    let too_big = client
+        .put(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let tb_json: Value = too_big.json().await.unwrap();
+    assert_eq!(tb_json["error"]["code"], "payload_too_large");
+
+    // 4. Live PUT /voice/admin/v1/config snapshots v1, replaces atomically, reloads cache immediately
+    let v2_cfg = json!({
+        "version": "2026-12-04.2",
+        "global": {
+            "extra_hotwords": ["寅成智能", "云控热更新"],
+            "rag_abstention_min_score": 0.55
+        },
+        "tenants": {
+            "expo_a": {
+                "extra_hotwords": ["A展厅"],
+                "prompt_charter": "A展厅接待-v2"
+            },
+            "expo_b": {
+                "extra_hotwords": ["B展厅"],
+                "prompt_charter": "B展厅接待-v2"
+            }
+        },
+        "devices": {
+            "thunder-001": {
+                "tenant_id": "expo_a",
+                "extra_hotwords": ["一号犬"]
+            }
+        }
+    });
+    let put_v2 = client
+        .put(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&v2_cfg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_v2.status(), StatusCode::OK);
+    let put_v2_json: Value = put_v2.json().await.unwrap();
+    assert_eq!(put_v2_json["ok"], true);
+    assert_eq!(put_v2_json["version"], "2026-12-04.2");
+    let snap_v1 = put_v2_json["backup_snapshot"].as_str().unwrap().to_string();
+    assert!(snap_v1.ends_with("-2026-12-04.1.json"), "snap={snap_v1}");
+    assert!(
+        state_dir
+            .join("remote-config-history")
+            .join(&snap_v1)
+            .is_file()
+    );
+
+    // Robot immediately gets 200 (not 304) with old ETag, and new ETag/version/prompt_charter
+    let poll_v2 = poll_robot(&client, Some(&etag_v1)).await.unwrap();
+    assert_eq!(poll_v2.status(), StatusCode::OK);
+    let etag_v2 = poll_v2
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(etag_v2, etag_v1);
+    let body_v2: Value = poll_v2.json().await.unwrap();
+    assert_eq!(body_v2["version"], "2026-12-04.2");
+    assert_eq!(body_v2["prompt_charter"], "A展厅接待-v2");
+    assert_eq!(
+        poll_robot(&client, Some(&etag_v2)).await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+
+    // 5. PUT /voice/admin/v1/devices/{device_id}/tenant atomically moves thunder-001 -> expo_b
+    let put_tenant = client
+        .put(format!(
+            "{gw_http}/voice/admin/v1/devices/thunder-001/tenant"
+        ))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&json!({"tenant_id": "expo_b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_tenant.status(), StatusCode::OK);
+    let put_tenant_json: Value = put_tenant.json().await.unwrap();
+    assert_eq!(put_tenant_json["ok"], true);
+    assert_eq!(put_tenant_json["device_id"], "thunder-001");
+    assert_eq!(put_tenant_json["tenant_id"], "expo_b");
+    let etag_v2_b = put_tenant_json["etag"].as_str().unwrap().to_string();
+    assert_ne!(etag_v2_b, etag_v2);
+    assert!(put_tenant_json["backup_snapshot"].as_str().is_some());
+
+    // Robot immediately receives expo_b charter while preserving its existing device hotwords
+    let poll_v2_b = poll_robot(&client, Some(&etag_v2)).await.unwrap();
+    assert_eq!(poll_v2_b.status(), StatusCode::OK);
+    assert_eq!(
+        poll_v2_b
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        etag_v2_b
+    );
+    let body_v2_b: Value = poll_v2_b.json().await.unwrap();
+    assert_eq!(body_v2_b["tenant_id"], "expo_b");
+    assert_eq!(body_v2_b["prompt_charter"], "B展厅接待-v2");
+    assert_eq!(
+        body_v2_b["extra_hotwords"],
+        json!(["寅成智能", "云控热更新", "B展厅", "一号犬"])
+    );
+
+    // 6. Rollback guards (path traversal -> 400, missing -> 404)
+    let bad_rb = client
+        .post(format!("{gw_http}/voice/admin/v1/config/rollback"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&json!({"snapshot": "../remote-config.json"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rb.status(), StatusCode::BAD_REQUEST);
+
+    let miss_rb = client
+        .post(format!("{gw_http}/voice/admin/v1/config/rollback"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&json!({"snapshot": "20990101T000000000000Z-missing.json"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_rb.status(), StatusCode::NOT_FOUND);
+
+    // 7. POST /rollback (default latest) reverts device tenant move back to v2 + expo_a
+    let rb_latest = client
+        .post(format!("{gw_http}/voice/admin/v1/config/rollback"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_latest.status(), StatusCode::OK);
+    let poll_after_rb1 = poll_robot(&client, None).await.unwrap();
+    assert_eq!(
+        poll_after_rb1
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        etag_v2
+    );
+    let body_after_rb1: Value = poll_after_rb1.json().await.unwrap();
+    assert_eq!(body_after_rb1["tenant_id"], "expo_a");
+    assert_eq!(body_after_rb1["version"], "2026-12-04.2");
+
+    // 8. POST /rollback (explicit snap_v1) restores exact initial v1 config & ETag!
+    let rb_v1 = client
+        .post(format!("{gw_http}/voice/admin/v1/config/rollback"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .json(&json!({"snapshot": snap_v1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rb_v1.status(), StatusCode::OK);
+    let rb_v1_json: Value = rb_v1.json().await.unwrap();
+    assert_eq!(rb_v1_json["restored_snapshot"], snap_v1);
+    assert_eq!(rb_v1_json["version"], "2026-12-04.1");
+
+    let poll_after_rb2 = poll_robot(&client, None).await.unwrap();
+    assert_eq!(
+        poll_after_rb2
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        etag_v1
+    );
+    let body_after_rb2: Value = poll_after_rb2.json().await.unwrap();
+    assert_eq!(body_after_rb2["version"], "2026-12-04.1");
+    assert_eq!(body_after_rb2["tenant_id"], "expo_a");
+    assert_eq!(body_after_rb2["prompt_charter"], "A展厅接待");
+
+    // 9. History pruning caps remote-config-history/ at 20 snapshots
+    for i in 1..=23 {
+        let resp = client
+            .put(format!("{gw_http}/admin/v1/config"))
+            .header("Authorization", format!("Bearer {admin_secret}"))
+            .json(&json!({"version": format!("prune-{i:02}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let final_get: Value = client
+        .get(format!("{gw_http}/voice/admin/v1/config"))
+        .header("Authorization", format!("Bearer {admin_secret}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_get["snapshots"].as_array().unwrap().len(), 20);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

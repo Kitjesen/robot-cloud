@@ -78,7 +78,8 @@ impl AppState {
             config.default_daily_tokens,
             config.default_daily_audio_sec,
         );
-        let remote_config = RemoteConfigStore::new(config.remote_config_path.clone());
+        let remote_config =
+            RemoteConfigStore::new(config.remote_config_path.clone(), config.state_dir.clone());
 
         Ok(Arc::new(Self {
             config,
@@ -100,11 +101,47 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/voice/healthz", get(healthz))
         .route("/metrics", get(metrics_json))
         .route("/metrics/prom", get(metrics_prometheus))
-        .route("/voice/v1/config", get(remote_config::handle_get_remote_config))
+        .route(
+            "/voice/v1/config",
+            get(remote_config::handle_get_remote_config),
+        )
         .route("/v1/config", get(remote_config::handle_get_remote_config))
-        .route("/voice/v1/telemetry/event", post(telemetry::handle_telemetry_event))
-        .route("/v1/telemetry/event", post(telemetry::handle_telemetry_event))
-        .route("/voice/v1/chat/completions", post(chat::handle_chat_completions))
+        .route(
+            "/voice/admin/v1/config",
+            get(remote_config::handle_admin_get_config).put(remote_config::handle_admin_put_config),
+        )
+        .route(
+            "/admin/v1/config",
+            get(remote_config::handle_admin_get_config).put(remote_config::handle_admin_put_config),
+        )
+        .route(
+            "/voice/admin/v1/config/rollback",
+            post(remote_config::handle_admin_rollback_config),
+        )
+        .route(
+            "/admin/v1/config/rollback",
+            post(remote_config::handle_admin_rollback_config),
+        )
+        .route(
+            "/voice/admin/v1/devices/{device_id}/tenant",
+            axum::routing::put(remote_config::handle_admin_put_device_tenant),
+        )
+        .route(
+            "/admin/v1/devices/{device_id}/tenant",
+            axum::routing::put(remote_config::handle_admin_put_device_tenant),
+        )
+        .route(
+            "/voice/v1/telemetry/event",
+            post(telemetry::handle_telemetry_event),
+        )
+        .route(
+            "/v1/telemetry/event",
+            post(telemetry::handle_telemetry_event),
+        )
+        .route(
+            "/voice/v1/chat/completions",
+            post(chat::handle_chat_completions),
+        )
         .route("/v1/chat/completions", post(chat::handle_chat_completions))
         .route("/voice/v1/asr", get(ws_relay::handle_asr_ws))
         .route("/v1/asr", get(ws_relay::handle_asr_ws))
@@ -133,6 +170,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
             "signed_tokens": state.auth.signing_key_count() > 0,
             "active_signing_keys": state.auth.signing_key_count(),
             "shared_token": state.config.shared_token.is_some(),
+            "admin_api": state.config.admin_token.is_some(),
         },
         "circuits": state.circuits.snapshot_json(),
         "active_streams": {

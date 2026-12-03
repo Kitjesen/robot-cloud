@@ -135,9 +135,14 @@ pub fn scrub_text_pii(input: &str) -> String {
     while i < n {
         // Redact `doso1.<...>`, `sk-<...>`, or `Bearer <...>` secret tokens
         let rest = &input[char_byte_offset(input, i)..];
-        if rest.len() >= 7 && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) {
+        if rest.len() >= 7
+            && rest
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        {
             let mut j = i + 7;
-            while j < n && !chars[j].is_whitespace() && !matches!(chars[j], '"' | '\'' | ',' | ';') {
+            while j < n && !chars[j].is_whitespace() && !matches!(chars[j], '"' | '\'' | ',' | ';')
+            {
                 j += 1;
             }
             if j > i + 7 {
@@ -148,7 +153,8 @@ pub fn scrub_text_pii(input: &str) -> String {
         }
         if rest.starts_with("doso1.") || rest.starts_with("sk-") {
             let mut j = i;
-            while j < n && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '.' | '_' | '-')) {
+            while j < n && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '.' | '_' | '-'))
+            {
                 j += 1;
             }
             if j - i >= 10 {
