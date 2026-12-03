@@ -2297,3 +2297,494 @@ async fn e2e_cloud_download_retry_url_refresh_and_tamper_rejection() {
     pol_srv.abort();
     cloud_srv.abort();
 }
+
+fn build_voice_bundle(tmp: &Path, version: &str, payload: &[u8]) -> Vec<u8> {
+    let src = tmp.join(format!("voice_src_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(src.join("askme")).unwrap();
+    fs::write(src.join("askme/server.py"), payload).unwrap();
+    let release_json = format!(
+        "{{\"component\":\"voice\",\"version\":\"{version}\",\"hardwareRevision\":\"arm64-universal\",\"systemdUnit\":\"doso-voice.service\",\"healthUrl\":\"http://127.0.0.1:8770/api/status\"}}\n"
+    );
+    fs::write(src.join("release.json"), release_json.as_bytes()).unwrap();
+    let h_srv = Manifest::artifact_hash(payload);
+    let h_rel = Manifest::artifact_hash(release_json.as_bytes());
+    fs::write(
+        src.join("SHA256SUMS"),
+        format!("{h_srv}  askme/server.py\n{h_rel}  release.json\n"),
+    )
+    .unwrap();
+    let archive = tmp.join(format!("voice_{}.tar.gz", uuid::Uuid::new_v4()));
+    make_tar_gz(&src, &archive)
+}
+
+#[tokio::test]
+async fn e2e_brainstem_plus_voice_release_bundle_rolls_back_atomically_on_voice_health_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[92; 32]);
+    let key_path = dir.path().join("pub.pem");
+    fs::write(
+        &key_path,
+        key.verifying_key()
+            .to_public_key_pem(Default::default())
+            .unwrap(),
+    )
+    .unwrap();
+
+    let components_root = dir.path().join("opt/doso/components");
+    let bs_v1 = components_root.join("brainstem/releases/1.0.0");
+    let voice_v1 = components_root.join("voice/releases/0.1.0");
+    fs::create_dir_all(bs_v1.join("bin")).unwrap();
+    fs::create_dir_all(voice_v1.join("askme")).unwrap();
+    fs::write(bs_v1.join("bin/doso-brainstem"), b"bs-v1").unwrap();
+    fs::write(
+        bs_v1.join("release.json"),
+        r#"{"component":"brainstem","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(voice_v1.join("askme/server.py"), b"voice-v0.1.0").unwrap();
+    fs::write(
+        voice_v1.join("release.json"),
+        r#"{"component":"voice","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    atomic_swap_link(&components_root.join("brainstem/current"), &bs_v1).unwrap();
+    atomic_swap_link(&components_root.join("brainstem/last-known-good"), &bs_v1).unwrap();
+    atomic_swap_link(&components_root.join("voice/current"), &voice_v1).unwrap();
+    atomic_swap_link(&components_root.join("voice/last-known-good"), &voice_v1).unwrap();
+
+    let bs_pkg = Arc::new(build_release_bundle(dir.path(), b"bs-v1.2.0"));
+    let voice_pkg = Arc::new(build_voice_bundle(dir.path(), "0.2.0", b"voice-v0.2.0"));
+    let bs_srv = bs_pkg.clone();
+    let voice_srv = voice_pkg.clone();
+
+    // 0 = stale version ("0.1.0"), 1 = missing version, 2 = healthy matching ("0.2.0")
+    let voice_mode = Arc::new(AtomicUsize::new(0));
+    let voice_mode_srv = voice_mode.clone();
+
+    let state_root = dir.path().join("var/lib/doso-ota");
+    let lock_path_for_srv = state_root.join(doso_ota::OTA_IN_PROGRESS_FILENAME);
+    let saw_active_lock = Arc::new(AtomicBool::new(false));
+    let saw_active_lock_srv = saw_active_lock.clone();
+
+    let app = Router::new()
+        .route(
+            "/bs.tar.gz",
+            get(move || {
+                let b = bs_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/voice.tar.gz",
+            get(move || {
+                let b = voice_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/bs-health",
+            get(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "boot_id": "boot-bs-v1.2.0",
+                    "version": "1.2.0",
+                    "brainstem_ready": true,
+                    "strategy_ready": true,
+                    "can_read_only": false,
+                    "motor_output_enabled": false,
+                    "cms_state": "grounded"
+                }))
+            }),
+        )
+        .route(
+            "/api/status",
+            get(move || {
+                let mode = voice_mode_srv.load(Ordering::SeqCst);
+                let lp = lock_path_for_srv.clone();
+                let saw = saw_active_lock_srv.clone();
+                async move {
+                    if let Ok(raw) = fs::read_to_string(&lp)
+                        && let Ok(lock) = serde_json::from_str::<doso_ota::OtaInProgressLock>(&raw)
+                        && lock.component == "voice"
+                        && lock.phase == "health_checking"
+                        && lock.started_at_ms > 0
+                    {
+                        saw.store(true, Ordering::SeqCst);
+                    }
+                    match mode {
+                        0 => Json(serde_json::json!({
+                            "ok": true,
+                            "version": "0.1.0"
+                        })),
+                        1 => Json(serde_json::json!({
+                            "ok": true
+                        })),
+                        _ => Json(serde_json::json!({
+                            "ok": true,
+                            "version": "0.2.0"
+                        })),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let restarter = Arc::new(UnitRecordingRestarter::new());
+    let cfg = UpdaterConfig {
+        root: state_root.clone(),
+        device_id: "dev-bundle-voice-01".into(),
+        model: "THUNDER 01".into(),
+        hardware_revision: "rk3588".into(),
+        bootloader_version: "1.0.0".into(),
+        brainstem_version: "1.0.0".into(),
+        current_version: "1.0.0".into(),
+        battery_percent: 95,
+        online: true,
+        task_running: false,
+        boot_id_path: dir.path().join("run/doso/brainstem.boot_id"),
+        verify_key_path: key_path,
+        brainstem_unit: "doso-brainstem.service".into(),
+        staging_dir: Some(dir.path().join("ota/staging")),
+        releases_dir: None,
+        current_link: None,
+        last_good_link: None,
+        components_root: Some(components_root.clone()),
+        keep_history: 2,
+        require_can_read_only: false,
+        min_vbus_v: 44.0,
+        ota_unit: "doso-ota.service".into(),
+        policy_admin_url: None,
+        policy_admin_token: None,
+        allow_insecure_http_loopback: true,
+    };
+    let updater = Updater::with_restarter(cfg, restarter.clone()).unwrap();
+
+    let now = now_ms();
+    let make_bundle = |seq: u64| Manifest {
+        manifest_version: 1,
+        release_id: format!("bundle-voice-{seq}"),
+        channel: "qa".into(),
+        sequence: seq,
+        version: format!("2.1.{seq}"),
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        model: "THUNDER 01".into(),
+        hardware_revision: "arm64-universal".into(),
+        minimum_bootloader_version: "1.0.0".into(),
+        minimum_brainstem_version: "1.0.0".into(),
+        minimum_battery_percent: 20,
+        min_app_version: None,
+        artifact_url: String::new(),
+        artifact_size_bytes: 0,
+        artifact_sha256: String::new(),
+        key_id: "k1".into(),
+        rollback_policy: RollbackPolicy {
+            mode: "automatic".into(),
+            health_timeout_ms: 120,
+        },
+        artifact_type: ArtifactType::ReleaseBundle,
+        policy_slot: None,
+        shadow_frames: None,
+        activate: None,
+        component: None,
+        systemd_unit: None,
+        health_url: None,
+        requires: Default::default(),
+        bundle_items: vec![
+            doso_ota::BundleItem {
+                component: "brainstem".into(),
+                version: "1.2.0".into(),
+                artifact_url: format!("http://{addr}/bs.tar.gz"),
+                artifact_size_bytes: bs_pkg.len() as u64,
+                artifact_sha256: Manifest::artifact_hash(&bs_pkg),
+                artifact_type: Some(ArtifactType::BrainstemRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
+                systemd_unit: Some("doso-brainstem.service".into()),
+                health_url: None,
+                requires: Default::default(),
+                delta: None,
+            },
+            doso_ota::BundleItem {
+                component: "voice".into(),
+                version: "0.2.0".into(),
+                artifact_url: format!("http://{addr}/voice.tar.gz"),
+                artifact_size_bytes: voice_pkg.len() as u64,
+                artifact_sha256: Manifest::artifact_hash(&voice_pkg),
+                artifact_type: Some(ArtifactType::ComponentRelease),
+                policy_slot: None,
+                shadow_frames: None,
+                activate: None,
+                systemd_unit: Some("doso-voice.service".into()),
+                health_url: Some(format!("http://{addr}/api/status")),
+                requires: std::collections::BTreeMap::from([("brainstem".into(), "1.2.0".into())]),
+                delta: None,
+            },
+        ],
+        delta: None,
+    };
+
+    let bs_health = Arc::new(SystemHealthCheck::simple_http(format!(
+        "http://{addr}/bs-health"
+    )));
+
+    // 1) Stale voice process returning version "0.1.0" MUST fail voice health check and roll back BOTH voice AND brainstem!
+    updater
+        .schedule(&sign_manifest(&make_bundle(1), &key), "idem-bs-voice-stale")
+        .unwrap();
+    let j1 = updater
+        .execute_active_job(Some(bs_health.clone()), Duration::from_millis(20), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j1.phase, JobPhase::RolledBack);
+    let err1 = j1.error.as_deref().unwrap_or("");
+    assert!(err1.contains("bundle_item_health_failed(voice)"), "{err1}");
+    assert!(err1.contains("component_health_version_mismatch"), "{err1}");
+    assert!(
+        saw_active_lock.load(Ordering::SeqCst),
+        "ota-in-progress lockfile must exist during bundle health check"
+    );
+    assert!(
+        !updater.ota_lock_path().exists(),
+        "ota-in-progress lockfile must be cleaned up after RolledBack"
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("brainstem/current")).unwrap(),
+        bs_v1
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("brainstem/last-known-good")).unwrap(),
+        bs_v1
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("voice/current")).unwrap(),
+        voice_v1
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("voice/last-known-good")).unwrap(),
+        voice_v1
+    );
+    assert_eq!(updater.profile().current_version, "1.0.0");
+    assert_eq!(updater.component_version("voice").as_deref(), Some("0.1.0"));
+    assert_eq!(
+        restarter.units(),
+        vec![
+            "doso-brainstem.service",
+            "doso-voice.service",
+            "doso-voice.service",
+            "doso-brainstem.service",
+        ]
+    );
+
+    // 2) Voice endpoint omitting `version` MUST also fail & roll back BOTH cleanly!
+    voice_mode.store(1, Ordering::SeqCst);
+    updater
+        .schedule(
+            &sign_manifest(&make_bundle(2), &key),
+            "idem-bs-voice-missing-ver",
+        )
+        .unwrap();
+    let j2 = updater
+        .execute_active_job(Some(bs_health.clone()), Duration::from_millis(20), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j2.phase, JobPhase::RolledBack);
+    assert!(
+        j2.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("component_health_version_missing")
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("brainstem/current")).unwrap(),
+        bs_v1
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("voice/current")).unwrap(),
+        voice_v1
+    );
+    assert!(!updater.ota_lock_path().exists());
+
+    // 3) Once voice reports matching version "0.2.0", bundle commits both and updates previous-good!
+    voice_mode.store(2, Ordering::SeqCst);
+    updater
+        .schedule(&sign_manifest(&make_bundle(3), &key), "idem-bs-voice-ok")
+        .unwrap();
+    let j3 = updater
+        .execute_active_job(Some(bs_health), Duration::from_millis(20), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j3.phase, JobPhase::Succeeded);
+    assert!(!updater.ota_lock_path().exists());
+    assert_eq!(
+        updater.component_version("brainstem").as_deref(),
+        Some("1.2.0")
+    );
+    assert_eq!(updater.component_version("voice").as_deref(), Some("0.2.0"));
+    assert_eq!(
+        read_link_target(&components_root.join("brainstem/previous-good")).unwrap(),
+        bs_v1
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("voice/previous-good")).unwrap(),
+        voice_v1
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_standalone_voice_component_rejects_stale_version_and_rolls_back_to_lkg_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[93; 32]);
+    let key_path = dir.path().join("pub.pem");
+    fs::write(
+        &key_path,
+        key.verifying_key()
+            .to_public_key_pem(Default::default())
+            .unwrap(),
+    )
+    .unwrap();
+
+    let components_root = dir.path().join("opt/doso/components");
+    let voice_v1 = components_root.join("voice/releases/0.1.0");
+    fs::create_dir_all(voice_v1.join("askme")).unwrap();
+    fs::write(voice_v1.join("askme/server.py"), b"voice-v0.1.0").unwrap();
+    fs::write(
+        voice_v1.join("release.json"),
+        r#"{"component":"voice","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    atomic_swap_link(&components_root.join("voice/current"), &voice_v1).unwrap();
+    atomic_swap_link(&components_root.join("voice/last-known-good"), &voice_v1).unwrap();
+
+    let voice_v2_pkg = Arc::new(build_voice_bundle(
+        dir.path(),
+        "0.2.0",
+        b"voice-v0.2.0-stale-proc",
+    ));
+    let voice_srv = voice_v2_pkg.clone();
+
+    let app = Router::new()
+        .route(
+            "/voice-0.2.0.tar.gz",
+            get(move || {
+                let b = voice_srv.clone();
+                async move { b.as_ref().clone() }
+            }),
+        )
+        .route(
+            "/api/status",
+            get(|| async {
+                // Simulates stale 0.1.0 process still answering during upgrade AND after rollback!
+                Json(serde_json::json!({
+                    "ok": true,
+                    "version": "0.1.0"
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let restarter = Arc::new(UnitRecordingRestarter::new());
+    let cfg = UpdaterConfig {
+        root: dir.path().join("var/lib/doso-ota"),
+        device_id: "dev-voice-stale-01".into(),
+        model: "THUNDER 01".into(),
+        hardware_revision: "rdk-s100p".into(),
+        bootloader_version: "1.0.0".into(),
+        brainstem_version: "1.0.0".into(),
+        current_version: "1.0.0".into(),
+        battery_percent: 95,
+        online: true,
+        task_running: false,
+        boot_id_path: dir.path().join("run/doso/brainstem.boot_id"),
+        verify_key_path: key_path,
+        brainstem_unit: "doso-brainstem.service".into(),
+        staging_dir: Some(dir.path().join("ota/staging")),
+        releases_dir: None,
+        current_link: None,
+        last_good_link: None,
+        components_root: Some(components_root.clone()),
+        keep_history: 2,
+        require_can_read_only: false,
+        min_vbus_v: 44.0,
+        ota_unit: "doso-ota.service".into(),
+        policy_admin_url: None,
+        policy_admin_token: None,
+        allow_insecure_http_loopback: true,
+    };
+    let updater = Updater::with_restarter(cfg, restarter.clone()).unwrap();
+
+    let now = now_ms();
+    let manifest = Manifest {
+        manifest_version: 1,
+        release_id: "voice-0.2.0".into(),
+        channel: "stable".into(),
+        sequence: 1,
+        version: "0.2.0".into(),
+        issued_at_ms: now - 1000,
+        expires_at_ms: now + 60_000,
+        model: "THUNDER 01".into(),
+        hardware_revision: "arm64-universal".into(),
+        minimum_bootloader_version: "1.0.0".into(),
+        minimum_brainstem_version: "1.0.0".into(),
+        minimum_battery_percent: 20,
+        min_app_version: None,
+        artifact_url: format!("http://{addr}/voice-0.2.0.tar.gz"),
+        artifact_size_bytes: voice_v2_pkg.len() as u64,
+        artifact_sha256: Manifest::artifact_hash(&voice_v2_pkg),
+        key_id: "k1".into(),
+        rollback_policy: RollbackPolicy {
+            mode: "automatic".into(),
+            health_timeout_ms: 120,
+        },
+        artifact_type: ArtifactType::ComponentRelease,
+        policy_slot: None,
+        shadow_frames: None,
+        activate: None,
+        component: Some("voice".into()),
+        systemd_unit: Some("doso-voice.service".into()),
+        health_url: Some(format!("http://{addr}/api/status")),
+        requires: Default::default(),
+        bundle_items: Vec::new(),
+        delta: None,
+    };
+    updater
+        .schedule(&sign_manifest(&manifest, &key), "idem-voice-stale")
+        .unwrap();
+    let final_job = updater
+        .execute_active_job::<SystemHealthCheck, _>(None, Duration::from_millis(20), |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    // Stale 0.1.0 fails forward verify for 0.2.0, then rollback verifies LKG version 0.1.0 -> RolledBack!
+    assert_eq!(final_job.phase, JobPhase::RolledBack);
+    assert!(
+        final_job
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("component_health_version_mismatch")
+    );
+    assert_eq!(
+        read_link_target(&components_root.join("voice/current")).unwrap(),
+        voice_v1
+    );
+    assert_eq!(restarter.count_for("doso-voice.service"), 2);
+    assert_eq!(restarter.count_for("doso-brainstem.service"), 0);
+    assert!(!updater.ota_lock_path().exists());
+
+    srv.abort();
+}

@@ -1155,12 +1155,16 @@ async fn run_unlocked_rollback<C: HealthCheck + ?Sized + 'static>(
 pub(crate) async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + 'static>(
     updater: &Arc<Mutex<Updater>>,
     checker: Arc<C>,
-    cloud: Option<&CloudClient>,
-    device_id: &str,
+    rollback_checker: Option<Arc<C>>,
+    cloud: Option<(&CloudClient, &str)>,
     job_id: &str,
     health_timeout_ms: u64,
     poll_interval: Duration,
 ) -> Result<Option<Job>> {
+    let (cloud_client, device_id) = match cloud {
+        Some((c, d)) => (Some(c), d),
+        None => (None, ""),
+    };
     let checking_opt = {
         let guard = updater.lock().await;
         guard.begin_health_check(job_id)?
@@ -1168,7 +1172,7 @@ pub(crate) async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + '
     let Some(checking_job) = checking_opt else {
         return updater.lock().await.job();
     };
-    let _ = report_live_job(updater, cloud, device_id, &checking_job).await;
+    let _ = report_live_job(updater, cloud_client, device_id, &checking_job).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(health_timeout_ms);
     let last_error = loop {
@@ -1186,7 +1190,7 @@ pub(crate) async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + '
                 match commit_res {
                     None => return updater.lock().await.job(),
                     Some(Ok(succeeded)) => {
-                        let _ = report_live_job(updater, cloud, device_id, &succeeded).await;
+                        let _ = report_live_job(updater, cloud_client, device_id, &succeeded).await;
                         return Ok(Some(succeeded));
                     }
                     Some(Err(err_str)) => err_str,
@@ -1205,12 +1209,12 @@ pub(crate) async fn run_unlocked_health_and_rollback<C: HealthCheck + ?Sized + '
         guard.mark_rollback_pending(job_id, &last_error)?
     };
     if let Some(ref rb) = rb_pending {
-        let _ = report_live_job(updater, cloud, device_id, rb).await;
+        let _ = report_live_job(updater, cloud_client, device_id, rb).await;
     }
     run_unlocked_rollback(
         updater,
-        Some(checker),
-        cloud,
+        Some(rollback_checker.unwrap_or(checker)),
+        cloud_client,
         device_id,
         job_id,
         poll_interval,
@@ -1452,13 +1456,25 @@ async fn execute_cloud_job_streaming<C: HealthCheck + ?Sized + 'static>(
         if job.manifest.artifact_type == ArtifactType::ComponentRelease
             && job.manifest.component.as_deref() != Some("brainstem")
         {
+            let comp = job.manifest.component.as_deref().unwrap_or("");
             if let Some(ref url) = job.manifest.health_url {
-                let comp_checker = Arc::new(ComponentHttpHealthCheck::new(url.clone()));
+                let comp_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                    url.clone(),
+                    comp,
+                    Some(&job.manifest.version),
+                ));
+                let rollback_ver = (job.last_known_good_version != "0.0.0")
+                    .then_some(job.last_known_good_version.as_str());
+                let rollback_checker = Arc::new(ComponentHttpHealthCheck::for_component(
+                    url.clone(),
+                    comp,
+                    rollback_ver,
+                ));
                 return run_unlocked_health_and_rollback(
                     updater,
                     comp_checker,
-                    cloud,
-                    device_id,
+                    Some(rollback_checker),
+                    cloud.map(|c| (c, device_id)),
                     &job.job_id,
                     job.manifest.rollback_policy.health_timeout_ms,
                     health_poll_interval,
@@ -1480,8 +1496,8 @@ async fn execute_cloud_job_streaming<C: HealthCheck + ?Sized + 'static>(
         return run_unlocked_health_and_rollback(
             updater,
             checker,
-            cloud,
-            device_id,
+            None,
+            cloud.map(|c| (c, device_id)),
             &job.job_id,
             job.manifest.rollback_policy.health_timeout_ms,
             health_poll_interval,
@@ -1493,11 +1509,16 @@ async fn execute_cloud_job_streaming<C: HealthCheck + ?Sized + 'static>(
         if job.manifest.artifact_type == ArtifactType::ComponentRelease
             && job.manifest.component.as_deref() != Some("brainstem")
         {
-            let comp_checker = job
-                .manifest
-                .health_url
-                .as_ref()
-                .map(|url| Arc::new(ComponentHttpHealthCheck::new(url.clone())));
+            let comp = job.manifest.component.as_deref().unwrap_or("");
+            let rollback_ver = (job.last_known_good_version != "0.0.0")
+                .then_some(job.last_known_good_version.as_str());
+            let comp_checker = job.manifest.health_url.as_ref().map(|url| {
+                Arc::new(ComponentHttpHealthCheck::for_component(
+                    url.clone(),
+                    comp,
+                    rollback_ver,
+                ))
+            });
             return run_unlocked_rollback(
                 updater,
                 comp_checker,

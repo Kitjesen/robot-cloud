@@ -730,12 +730,7 @@ fn connect_via_staged_profile(
         add_args.extend(["802-11-wireless.hidden", "yes"]);
     }
     if let Some(pw) = password {
-        add_args.extend([
-            "wifi-sec.key-mgmt",
-            "wpa-psk",
-            "wifi-sec.psk",
-            pw,
-        ]);
+        add_args.extend(["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", pw]);
     }
     let add_out = runner.run(&add_args)?;
     if !add_out.success {
@@ -830,7 +825,10 @@ pub fn connect_wifi(
                 client_iface,
             ]);
             match direct {
-                Ok(out) if !out.success && classify_nmcli_error(&out.stderr, &out.stdout).0 == "not_found" => {
+                Ok(out)
+                    if !out.success
+                        && classify_nmcli_error(&out.stderr, &out.stdout).0 == "not_found" =>
+                {
                     // Support hidden SSIDs or scan-cache misses via explicit staged profile.
                     connect_via_staged_profile(
                         runner,
@@ -867,8 +865,18 @@ pub fn connect_wifi(
             client_iface,
         ]);
         match direct {
-            Ok(out) if !out.success && classify_nmcli_error(&out.stderr, &out.stdout).0 == "not_found" => {
-                connect_via_staged_profile(runner, client_iface, &ssid, None, true, &existing_same_ssid)
+            Ok(out)
+                if !out.success
+                    && classify_nmcli_error(&out.stderr, &out.stdout).0 == "not_found" =>
+            {
+                connect_via_staged_profile(
+                    runner,
+                    client_iface,
+                    &ssid,
+                    None,
+                    true,
+                    &existing_same_ssid,
+                )
             }
             other => other,
         }
@@ -1237,10 +1245,15 @@ mod tests {
         assert!(res.rolled_back_to_hotspot);
         let calls = nmcli.recorded();
         assert!(
-            calls.iter().any(|c| c == &["con", "up", "id", "dog-hotspot"])
+            calls
+                .iter()
+                .any(|c| c == &["con", "up", "id", "dog-hotspot"])
         );
         assert!(
-            calls.iter().any(|c| c.len() >= 4 && c[0] == "con" && c[1] == "delete" && c[3].starts_with("doso-sta-try-")),
+            calls.iter().any(|c| c.len() >= 4
+                && c[0] == "con"
+                && c[1] == "delete"
+                && c[3].starts_with("doso-sta-try-")),
             "failed staged profile must be cleaned up"
         );
     }
@@ -1290,7 +1303,9 @@ mod tests {
         assert_eq!(res.error_code.as_deref(), Some("auth_failed"));
         let calls = nmcli.recorded();
         assert!(
-            calls.iter().all(|c| c != &["con", "delete", "id", "Office-5G"]),
+            calls
+                .iter()
+                .all(|c| c != &["con", "delete", "id", "Office-5G"]),
             "existing working Office-5G profile must NOT be deleted when new password fails"
         );
     }
@@ -1312,7 +1327,18 @@ mod tests {
                 "id",
                 "dog-hotspot",
             ] => ok("DOSO-03\nap\nshared\n192.168.50.1/24\n"),
-            ["--wait", "20", "dev", "wifi", "connect", "HiddenLab", "password", "labpass88", "ifname", "wlan0"] => Ok(CmdOutput {
+            [
+                "--wait",
+                "20",
+                "dev",
+                "wifi",
+                "connect",
+                "HiddenLab",
+                "password",
+                "labpass88",
+                "ifname",
+                "wlan0",
+            ] => Ok(CmdOutput {
                 success: false,
                 stdout: String::new(),
                 stderr: "Error: No network with SSID 'HiddenLab' found.".into(),
@@ -1333,6 +1359,10 @@ mod tests {
         .unwrap();
         assert!(res.ok);
         let calls = nmcli.recorded();
-        assert!(calls.iter().any(|c| c.contains(&"802-11-wireless.hidden".to_string())));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains(&"802-11-wireless.hidden".to_string()))
+        );
     }
 }

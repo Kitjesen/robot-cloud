@@ -321,11 +321,40 @@ impl HealthCheck for SystemHealthCheck {
 #[derive(Clone)]
 pub struct ComponentHttpHealthCheck {
     pub url: String,
+    pub expected_version: Option<String>,
+    pub require_version: bool,
 }
 
 impl ComponentHttpHealthCheck {
     pub fn new(url: String) -> Self {
-        Self { url }
+        Self {
+            url,
+            expected_version: None,
+            require_version: false,
+        }
+    }
+
+    pub fn for_component(url: String, component: &str, expected_version: Option<&str>) -> Self {
+        let mut checker = Self::new(url);
+        if let Some(ver) = expected_version {
+            checker = checker.with_expected_version(ver);
+        }
+        if component == "voice" && checker.expected_version.is_some() {
+            checker = checker.with_require_version(true);
+        }
+        checker
+    }
+
+    pub fn with_expected_version(mut self, expected: impl Into<String>) -> Self {
+        let raw = expected.into();
+        let norm = crate::manifest::normalize_version(&raw).to_owned();
+        self.expected_version = (!norm.is_empty()).then_some(norm);
+        self
+    }
+
+    pub fn with_require_version(mut self, require: bool) -> Self {
+        self.require_version = require;
+        self
     }
 }
 
@@ -363,21 +392,34 @@ impl HealthCheck for ComponentHttpHealthCheck {
                 .or_else(|| json.get("agentVersion"))
                 .and_then(|v| v.as_str())
             {
-                version = v.to_owned();
+                version = v.trim().to_owned();
             }
             if let Some(r) = json
                 .get("releaseId")
                 .or_else(|| json.get("release_id"))
                 .and_then(|v| v.as_str())
             {
-                release_id = r.to_owned();
+                release_id = r.trim().to_owned();
             }
             if let Some(b) = json
                 .get("bootId")
                 .or_else(|| json.get("boot_id"))
                 .and_then(|v| v.as_str())
             {
-                boot_id = b.to_owned();
+                boot_id = b.trim().to_owned();
+            }
+        }
+        if let Some(expected) = self.expected_version.as_deref() {
+            let norm_expected = crate::manifest::normalize_version(expected);
+            let norm_got = crate::manifest::normalize_version(&version);
+            if norm_got.is_empty() {
+                if self.require_version {
+                    anyhow::bail!("component_health_version_missing: expected={norm_expected}");
+                }
+            } else if norm_got != norm_expected {
+                anyhow::bail!(
+                    "component_health_version_mismatch: got={norm_got}, expected={norm_expected}"
+                );
             }
         }
         Ok(HealthReport {
@@ -1086,6 +1128,122 @@ mod tests {
             .unwrap();
         assert_eq!(ok_rep.online_mask, Some(0xffff));
         assert_eq!(ok_rep.imu_fresh, Some(true));
+
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn component_http_health_check_enforces_normalized_version_parity() {
+        let app = Router::new()
+            .route(
+                "/voice-v2",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "version": "v0.2.0"
+                    }))
+                }),
+            )
+            .route(
+                "/voice-stale",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "version": "0.1.0"
+                    }))
+                }),
+            )
+            .route(
+                "/voice-no-version",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true
+                    }))
+                }),
+            )
+            .route(
+                "/voice-not-ok",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "version": "0.2.0"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Normalized v-prefix version matches expected version.
+        let ok = ComponentHttpHealthCheck::for_component(
+            format!("http://{addr}/voice-v2"),
+            "voice",
+            Some("0.2.0"),
+        )
+        .check()
+        .unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.version, "v0.2.0");
+
+        // Stale process returning old version MUST fail!
+        let stale_err = ComponentHttpHealthCheck::for_component(
+            format!("http://{addr}/voice-stale"),
+            "voice",
+            Some("0.2.0"),
+        )
+        .check()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            stale_err.contains("component_health_version_mismatch"),
+            "{stale_err}"
+        );
+
+        // Voice component requires version field when expected_version is set.
+        let missing_err = ComponentHttpHealthCheck::for_component(
+            format!("http://{addr}/voice-no-version"),
+            "voice",
+            Some("0.2.0"),
+        )
+        .check()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_err.contains("component_health_version_missing"),
+            "{missing_err}"
+        );
+
+        // Non-voice legacy endpoint omitting version still passes when require_version is false,
+        // but fails when require_version is explicitly enabled.
+        let legacy_ok = ComponentHttpHealthCheck::new(format!("http://{addr}/voice-no-version"))
+            .with_expected_version("0.2.0")
+            .check()
+            .unwrap();
+        assert!(legacy_ok.ok);
+        let strict_missing =
+            ComponentHttpHealthCheck::new(format!("http://{addr}/voice-no-version"))
+                .with_expected_version("0.2.0")
+                .with_require_version(true)
+                .check()
+                .unwrap_err()
+                .to_string();
+        assert!(
+            strict_missing.contains("component_health_version_missing"),
+            "{strict_missing}"
+        );
+
+        // Matching version with ok=false still fails!
+        let not_ok = ComponentHttpHealthCheck::for_component(
+            format!("http://{addr}/voice-not-ok"),
+            "voice",
+            Some("0.2.0"),
+        )
+        .check()
+        .unwrap_err()
+        .to_string();
+        assert!(not_ok.contains("component_health_not_ok"), "{not_ok}");
 
         srv.abort();
     }
