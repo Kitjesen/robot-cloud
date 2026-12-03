@@ -611,6 +611,11 @@ def provision_device(
 def render_robot_env(args: argparse.Namespace) -> str:
     clean_id = validate_device_id(args.device_id)
     ver = validate_semver(args.brainstem_version, "brainstemVersion")
+    require_can_ro = "true" if getattr(args, "require_can_read_only", False) else "false"
+    health_verify_key = (getattr(args, "health_verify_key", "") or "").strip()
+    lan_signed_only = bool(getattr(args, "lan_signed_only", False))
+    require_all_motors = bool(getattr(args, "require_all_motors_online", False))
+    require_imu_fresh = bool(getattr(args, "require_imu_fresh", False))
     lines = [
         f"DOSO_DEVICE_ID={clean_id}",
         f"DOSO_MODEL={args.model}",
@@ -637,24 +642,134 @@ def render_robot_env(args: argparse.Namespace) -> str:
         "",
         "DOSO_OTA_BOOT_ID=/run/doso/brainstem.boot_id",
         "DOSO_OTA_BRAINSTEM_HEALTH_URL=http://127.0.0.1:5054/health",
-        "DOSO_OTA_REQUIRE_CAN_READ_ONLY=false",
+        f"DOSO_OTA_REQUIRE_CAN_READ_ONLY={require_can_ro}",
         "DOSO_OTA_MIN_VBUS_V=44.0",
-        "",
-        "DOSO_POLICY_ADMIN_URL=http://127.0.0.1:5054",
-        "# DOSO_POLICY_ADMIN_TOKEN=",
-        "",
-        f"DOSO_OTA_CLOUD_URL={args.cloud_url.rstrip('/')}",
-        "# Populate on-device only; never commit.",
-        "DOSO_OTA_CLOUD_TOKEN=",
-        f"DOSO_OTA_POLL_INTERVAL_SECS={args.poll_interval_secs}",
-        "",
     ]
+    if health_verify_key:
+        lines.append(f"DOSO_OTA_HEALTH_VERIFY_KEY={health_verify_key}")
+    if lan_signed_only:
+        lines.append("DOSO_OTA_LAN_SIGNED_ONLY=true")
+    if require_all_motors:
+        lines.append("DOSO_OTA_REQUIRE_ALL_MOTORS_ONLINE=1")
+    if require_imu_fresh:
+        lines.append("DOSO_OTA_REQUIRE_IMU_FRESH=1")
+    lines.extend(
+        [
+            "",
+            "DOSO_POLICY_ADMIN_URL=http://127.0.0.1:5054",
+            "# DOSO_POLICY_ADMIN_TOKEN=",
+            "",
+            f"DOSO_OTA_CLOUD_URL={args.cloud_url.rstrip('/')}",
+            "# Populate on-device only; never commit.",
+            "DOSO_OTA_CLOUD_TOKEN=",
+            f"DOSO_OTA_POLL_INTERVAL_SECS={args.poll_interval_secs}",
+            "",
+        ]
+    )
     return "\n".join(lines)
+
+
+def b64url_encode_nopad(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def b64url_decode_nopad(data: str) -> bytes:
     pad = "=" * ((4 - len(data) % 4) % 4)
     return base64.urlsafe_b64decode(data + pad)
+
+
+def sign_manifest_envelope(
+    manifest_path: Path,
+    private_key_path: Path,
+    *,
+    ttl_seconds: int = 1800,
+    key_id: str = "",
+    hardware_revision: str = "",
+    artifact_url: str = "",
+    now_ms: int | None = None,
+) -> dict[str, str]:
+    if not manifest_path.is_file():
+        raise OpsError(f"manifest file not found: {manifest_path}")
+    if not private_key_path.is_file():
+        raise OpsError(f"private key file not found: {private_key_path}")
+    if ttl_seconds < 60:
+        raise OpsError("--ttl-seconds must be >= 60")
+
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise OpsError("manifest JSON must be an object")
+    manifest = dict(raw["manifest"]) if isinstance(raw.get("manifest"), dict) else dict(raw)
+
+    if key_id.strip():
+        manifest["keyId"] = key_id.strip()
+    if hardware_revision.strip():
+        manifest["hardwareRevision"] = hardware_revision.strip()
+    if artifact_url.strip():
+        manifest["artifactUrl"] = artifact_url.strip()
+
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    issued = int(manifest.get("issuedAtMs") or 0)
+    expires = int(manifest.get("expiresAtMs") or 0)
+    if issued <= 0 or expires <= now:
+        manifest["issuedAtMs"] = now - 60_000
+        manifest["expiresAtMs"] = now + ttl_seconds * 1000
+
+    for req_key in ("manifestVersion", "releaseId", "channel", "sequence", "version", "model", "hardwareRevision", "keyId"):
+        if not manifest.get(req_key):
+            raise OpsError(f"manifest missing required field: {req_key}")
+
+    payload = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(payload) > 64 * 1024:
+        raise OpsError("manifest payload exceeds 64 KiB limit")
+
+    sig: bytes
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+        priv = load_pem_private_key(private_key_path.read_bytes(), password=None)
+        if not isinstance(priv, Ed25519PrivateKey):
+            raise OpsError(f"private key is not Ed25519: {private_key_path}")
+        sig = priv.sign(payload)
+    except ImportError:
+        openssl_bin = shutil.which("openssl")
+        if not openssl_bin:
+            raise OpsError("neither Python cryptography nor openssl CLI is available for Ed25519 sign")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            p_file = tdir / "payload.bin"
+            s_file = tdir / "sig.bin"
+            p_file.write_bytes(payload)
+            res = subprocess.run(
+                [
+                    openssl_bin,
+                    "pkeyutl",
+                    "-sign",
+                    "-inkey",
+                    str(private_key_path),
+                    "-rawin",
+                    "-in",
+                    str(p_file),
+                    "-out",
+                    str(s_file),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0 or not s_file.is_file():
+                raise OpsError(f"manifest signing failed: {res.stderr.strip()}")
+            sig = s_file.read_bytes()
+    except OpsError:
+        raise
+    except Exception as exc:
+        raise OpsError(f"manifest signing failed: {exc}") from exc
+
+    if len(sig) != 64:
+        raise OpsError(f"unexpected Ed25519 signature length: {len(sig)}")
+    return {
+        "payload": b64url_encode_nopad(payload),
+        "signature": b64url_encode_nopad(sig),
+    }
 
 
 def verify_manifest_envelope(envelope_path: Path, pub_key_path: Path) -> dict[str, Any]:
@@ -1421,10 +1536,82 @@ def cmd_render_robot_env(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sign_manifest(args: argparse.Namespace) -> int:
+    envelope = sign_manifest_envelope(
+        args.manifest,
+        args.private_key,
+        ttl_seconds=args.ttl_seconds,
+        key_id=args.key_id or "",
+        hardware_revision=args.hardware_revision or "",
+        artifact_url=args.artifact_url or "",
+    )
+    encoded = (json.dumps(envelope, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if args.output:
+        atomic_write_bytes(args.output, encoded)
+    else:
+        sys.stdout.buffer.write(encoded)
+    return 0
+
+
 def cmd_verify_manifest(args: argparse.Namespace) -> int:
     decoded = verify_manifest_envelope(args.envelope, args.public_key)
     print(json.dumps(decoded, indent=2, ensure_ascii=False))
     return 0
+
+
+def default_rollout_stages(
+    channel: str,
+    canary_max_devices: int = 1,
+    canary_bake_seconds: int = 1800,
+    prod_bake_seconds: int = 3600,
+) -> list[dict[str, Any]]:
+    ch = (channel or "stable").strip().lower()
+    if ch == "dev":
+        return [
+            {
+                "name": "dev",
+                "ring": "dev",
+                "percent": 100,
+                "maxDevices": canary_max_devices,
+                "bakeSeconds": canary_bake_seconds,
+                "autoPromote": False,
+            }
+        ]
+    if ch == "qa":
+        return [
+            {
+                "name": "canary",
+                "ring": "canary",
+                "percent": 100,
+                "maxDevices": canary_max_devices,
+                "bakeSeconds": canary_bake_seconds,
+                "autoPromote": False,
+            }
+        ]
+    return [
+        {
+            "name": "canary",
+            "ring": "canary",
+            "percent": 100,
+            "maxDevices": canary_max_devices,
+            "bakeSeconds": canary_bake_seconds,
+            "autoPromote": False,
+        },
+        {
+            "name": "prod-10",
+            "ring": "prod",
+            "percent": 10,
+            "bakeSeconds": prod_bake_seconds,
+            "autoPromote": False,
+        },
+        {
+            "name": "prod-100",
+            "ring": "prod",
+            "percent": 100,
+            "bakeSeconds": 0,
+            "autoPromote": False,
+        },
+    ]
 
 
 def cmd_rollout(args: argparse.Namespace) -> int:
@@ -1439,30 +1626,12 @@ def cmd_rollout(args: argparse.Namespace) -> int:
             if args.stages_json:
                 stages = json.loads(args.stages_json)
             else:
-                stages = [
-                    {
-                        "name": "canary",
-                        "ring": "canary",
-                        "percent": 100,
-                        "maxDevices": args.canary_max_devices,
-                        "bakeSeconds": args.canary_bake_seconds,
-                        "autoPromote": False,
-                    },
-                    {
-                        "name": "prod-10",
-                        "ring": "prod",
-                        "percent": 10,
-                        "bakeSeconds": args.prod_bake_seconds,
-                        "autoPromote": False,
-                    },
-                    {
-                        "name": "prod-100",
-                        "ring": "prod",
-                        "percent": 100,
-                        "bakeSeconds": 0,
-                        "autoPromote": False,
-                    },
-                ]
+                stages = default_rollout_stages(
+                    getattr(args, "channel", "stable"),
+                    args.canary_max_devices,
+                    args.canary_bake_seconds,
+                    args.prod_bake_seconds,
+                )
             payload = {
                 "releaseId": validate_release_id(args.release_id),
                 "stages": stages,
@@ -1479,6 +1648,9 @@ def cmd_rollout(args: argparse.Namespace) -> int:
                 payload["targetHardwareRevision"] = args.hardware_revision
             if args.tag:
                 payload["targetTags"] = args.tag
+            allow_devices = getattr(args, "allow_device", None) or []
+            if allow_devices:
+                payload["targetDeviceIds"] = [validate_device_id(d) for d in allow_devices]
         _, data = api_call(args.base_url, "POST", "/v1/rollouts", token, body=payload)
     elif action == "list":
         _, data = api_call(args.base_url, "GET", "/v1/rollouts", token)
@@ -1493,6 +1665,51 @@ def cmd_rollout(args: argparse.Namespace) -> int:
         )
     else:
         raise OpsError(f"unknown rollout action: {action}")
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_release(args: argparse.Namespace) -> int:
+    token = resolve_token(args)
+    action = args.release_cmd
+    rel_id = urllib.parse.quote(validate_release_id(args.release_id))
+    body: dict[str, Any] | None = None
+    if action in ("pause", "revoke") and getattr(args, "reason", None):
+        body = {"reason": str(args.reason).strip()}
+    if action not in ("pause", "resume", "revoke"):
+        raise OpsError(f"unknown release action: {action}")
+    _, data = api_call(args.base_url, "POST", f"/v1/releases/{rel_id}/{action}", token, body=body)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    token = resolve_token(args)
+    if args.bundle_cmd != "create":
+        raise OpsError(f"unknown bundle action: {args.bundle_cmd}")
+    sources = [validate_release_id(s) for s in (args.source_release_id or [])]
+    if not sources:
+        raise OpsError("provide at least one --source-release-id")
+    payload: dict[str, Any] = {
+        "releaseId": validate_release_id(args.release_id),
+        "version": validate_semver(args.version),
+        "sequence": int(args.sequence),
+        "channel": args.channel,
+        "sourceReleaseIds": sources,
+        "minimumBootloaderVersion": validate_semver(args.min_bootloader, "minimumBootloaderVersion"),
+        "minimumBrainstemVersion": validate_semver(args.min_brainstem, "minimumBrainstemVersion"),
+        "minimumBatteryPercent": int(args.min_battery),
+        "healthTimeoutMs": int(args.health_timeout_ms),
+        "manifestTtlSeconds": int(args.manifest_ttl_seconds),
+    }
+    requires = parse_requires_spec(getattr(args, "requires", None))
+    if requires:
+        payload["requires"] = requires
+    if args.min_app_version and args.min_app_version.strip():
+        payload["minAppVersion"] = validate_semver(args.min_app_version.strip().lstrip("vV"), "minAppVersion")
+    if args.changelog and args.changelog.strip():
+        payload["changelog"] = args.changelog.strip()
+    _, data = api_call(args.base_url, "POST", "/v1/releases/bundle", token, body=payload)
     print(json.dumps(data, indent=2, ensure_ascii=False))
     return 0
 
@@ -1749,30 +1966,12 @@ def cmd_publish(args: argparse.Namespace) -> int:
                 "releaseId": release_id,
                 "targetModel": args.model,
                 "targetHardwareRevision": args.hardware_revision,
-                "stages": [
-                    {
-                        "name": "canary",
-                        "ring": "canary",
-                        "percent": 100,
-                        "maxDevices": args.canary_max_devices,
-                        "bakeSeconds": args.canary_bake_seconds,
-                        "autoPromote": False,
-                    },
-                    {
-                        "name": "prod-10",
-                        "ring": "prod",
-                        "percent": 10,
-                        "bakeSeconds": args.prod_bake_seconds,
-                        "autoPromote": False,
-                    },
-                    {
-                        "name": "prod-100",
-                        "ring": "prod",
-                        "percent": 100,
-                        "bakeSeconds": 0,
-                        "autoPromote": False,
-                    },
-                ],
+                "stages": default_rollout_stages(
+                    args.channel,
+                    args.canary_max_devices,
+                    args.canary_bake_seconds,
+                    args.prod_bake_seconds,
+                ),
                 "circuitBreaker": {
                     "maxFailureCount": args.max_failure_count,
                     "maxFailureRate": args.max_failure_rate,
@@ -1780,6 +1979,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
             }
             if args.tag:
                 rollout_payload["targetTags"] = args.tag
+            allow_devices = getattr(args, "allow_device", None) or []
+            if allow_devices:
+                rollout_payload["targetDeviceIds"] = [validate_device_id(d) for d in allow_devices]
             _, rollout = api_call(args.base_url, "POST", "/v1/rollouts", token, body=rollout_payload)
             result["rollout"] = rollout
 
@@ -2052,15 +2254,57 @@ def build_parser() -> argparse.ArgumentParser:
     sp_env.add_argument("--brainstem-version", required=True)
     sp_env.add_argument("--brainstem-release", required=True)
     sp_env.add_argument("--verify-key", default="/etc/doso/robot-cloud/ota/release-signing.pub.pem")
+    sp_env.add_argument("--health-verify-key", default="", help="Optional Brainstem Ed25519 /health verify key path")
+    sp_env.add_argument("--lan-signed-only", action="store_true", help="Enable DOSO_OTA_LAN_SIGNED_ONLY=true")
+    sp_env.add_argument("--require-all-motors-online", action="store_true", help="Enable DOSO_OTA_REQUIRE_ALL_MOTORS_ONLINE=1")
+    sp_env.add_argument("--require-imu-fresh", action="store_true", help="Enable DOSO_OTA_REQUIRE_IMU_FRESH=1")
+    sp_env.add_argument("--require-can-read-only", action="store_true", help="Enable DOSO_OTA_REQUIRE_CAN_READ_ONLY=true")
     sp_env.add_argument("--cloud-url", default="https://api.dosorobotics.com/ota")
     sp_env.add_argument("--poll-interval-secs", type=int, default=15)
     sp_env.add_argument("--output", type=Path)
     sp_env.set_defaults(func=cmd_render_robot_env)
 
+    sp_sign = sub.add_parser("sign-manifest", help="Sign a Manifest or manifest.template.json into an Ed25519 ManifestEnvelope offline")
+    sp_sign.add_argument("--manifest", required=True, type=Path, help="Path to Manifest or manifest.template.json")
+    sp_sign.add_argument("--private-key", required=True, type=Path, help="Path to Ed25519 PKCS#8 PEM private key")
+    sp_sign.add_argument("--ttl-seconds", type=int, default=1800)
+    sp_sign.add_argument("--key-id", default="")
+    sp_sign.add_argument("--hardware-revision", default="")
+    sp_sign.add_argument("--artifact-url", default="")
+    sp_sign.add_argument("--output", type=Path)
+    sp_sign.set_defaults(func=cmd_sign_manifest)
+
     sp_ver = sub.add_parser("verify-manifest", help="Verify an Ed25519 ManifestEnvelope JSON offline")
     sp_ver.add_argument("--envelope", required=True, type=Path)
     sp_ver.add_argument("--public-key", required=True, type=Path)
     sp_ver.set_defaults(func=cmd_verify_manifest)
+
+    sp_rel_ctl = sub.add_parser("release", help="Emergency release kill-switch: pause, resume, or revoke a release")
+    rel_ctl_sub = sp_rel_ctl.add_subparsers(dest="release_cmd", required=True)
+    for act in ("pause", "resume", "revoke"):
+        rp = rel_ctl_sub.add_parser(act)
+        rp.add_argument("release_id")
+        if act in ("pause", "revoke"):
+            rp.add_argument("--reason", default="", help="Optional operator reason recorded in release status")
+    sp_rel_ctl.set_defaults(func=cmd_release)
+
+    sp_bundle = sub.add_parser("bundle", help="Assemble atomic multi-component ReleaseBundle (e.g. brainstem + policies)")
+    bundle_sub = sp_bundle.add_subparsers(dest="bundle_cmd", required=True)
+    b_create = bundle_sub.add_parser("create")
+    b_create.add_argument("--release-id", required=True)
+    b_create.add_argument("--version", required=True)
+    b_create.add_argument("--sequence", required=True, type=int)
+    b_create.add_argument("--channel", default="stable", choices=ALLOWED_CHANNELS)
+    b_create.add_argument("--source-release-id", action="append", required=True, help="Registered source releaseId (repeatable)")
+    b_create.add_argument("--min-bootloader", default="1.0.0")
+    b_create.add_argument("--min-brainstem", default="0.0.1")
+    b_create.add_argument("--min-battery", type=int, default=20)
+    b_create.add_argument("--min-app-version")
+    b_create.add_argument("--requires", action="append")
+    b_create.add_argument("--health-timeout-ms", type=int, default=30000)
+    b_create.add_argument("--manifest-ttl-seconds", type=int, default=1800)
+    b_create.add_argument("--changelog", default="")
+    sp_bundle.set_defaults(func=cmd_bundle)
 
     sp_ro = sub.add_parser("rollout", help="Manage canary->prod rollouts and circuit breaker")
     ro_sub = sp_ro.add_subparsers(dest="rollout_cmd", required=True)
@@ -2068,9 +2312,11 @@ def build_parser() -> argparse.ArgumentParser:
     ro_c.add_argument("--spec", type=Path, help="Full CreateRolloutRequest JSON file")
     ro_c.add_argument("--rollout-id")
     ro_c.add_argument("--release-id")
+    ro_c.add_argument("--channel", default="stable", choices=ALLOWED_CHANNELS, help="Channel used for default stage ring layout")
     ro_c.add_argument("--model")
     ro_c.add_argument("--hardware-revision")
     ro_c.add_argument("--tag", action="append")
+    ro_c.add_argument("--allow-device", action="append", help="Explicit deviceId allowlist (repeatable)")
     ro_c.add_argument("--stages-json")
     ro_c.add_argument("--canary-max-devices", type=int, default=1)
     ro_c.add_argument("--canary-bake-seconds", type=int, default=1800)
@@ -2152,6 +2398,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pub.add_argument("--watch-timeout", type=float, default=300.0)
     sp_pub.add_argument("--rollout-id", help="Immediately create a canary->prod rollout after registration")
     sp_pub.add_argument("--tag", action="append")
+    sp_pub.add_argument("--allow-device", action="append", help="Explicit deviceId allowlist for --rollout-id (repeatable)")
     sp_pub.add_argument("--canary-max-devices", type=int, default=1)
     sp_pub.add_argument("--canary-bake-seconds", type=int, default=1800)
     sp_pub.add_argument("--prod-bake-seconds", type=int, default=3600)
