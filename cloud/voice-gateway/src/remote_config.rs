@@ -3,11 +3,11 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -26,6 +26,8 @@ pub const MAX_REMOTE_CONFIG_BYTES: usize = 256 * 1024;
 pub const MAX_ADMIN_SMALL_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_CONFIG_HISTORY_SNAPSHOTS: usize = 20;
 const HISTORY_SUBDIR: &str = "remote-config-history";
+const DISK_STAT_TTL: Duration = Duration::from_secs(1);
+const MAX_RESOLVED_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FleetConfigPatch {
@@ -129,7 +131,10 @@ struct RollbackRequest {
 struct CachedRemoteConfig {
     modified: Option<SystemTime>,
     len: Option<u64>,
+    last_stat_at: Option<Instant>,
+    loaded: bool,
     file: RemoteConfigFile,
+    resolved: HashMap<String, (Bytes, String)>,
 }
 
 #[derive(Debug)]
@@ -160,7 +165,7 @@ impl AdminConfigError {
 pub struct RemoteConfigStore {
     path: Option<PathBuf>,
     history_dir: Option<PathBuf>,
-    cache: Mutex<CachedRemoteConfig>,
+    cache: RwLock<CachedRemoteConfig>,
     write_lock: Mutex<()>,
     snapshot_seq: AtomicU64,
 }
@@ -175,7 +180,7 @@ impl RemoteConfigStore {
         Self {
             path,
             history_dir,
-            cache: Mutex::new(CachedRemoteConfig::default()),
+            cache: RwLock::new(CachedRemoteConfig::default()),
             write_lock: Mutex::new(()),
             snapshot_seq: AtomicU64::new(0),
         }
@@ -183,6 +188,37 @@ impl RemoteConfigStore {
 
     pub fn is_configured(&self) -> bool {
         self.path.is_some()
+    }
+
+    /// Hot-path config resolver returning pre-serialized JSON `Bytes` (O(1) refcount clone) + ETag.
+    pub fn resolve_for_device_bytes(&self, device_id: &str) -> (Bytes, String) {
+        // Fast path: read-lock hit without filesystem stat when within DISK_STAT_TTL.
+        {
+            let cache = self.cache.read().expect("remote config rwlock poisoned");
+            let fresh = self.path.is_none()
+                || (cache.loaded
+                    && cache
+                        .last_stat_at
+                        .is_some_and(|ts| ts.elapsed() < DISK_STAT_TTL));
+            if fresh && let Some((body, etag)) = cache.resolved.get(device_id) {
+                return (body.clone(), etag.clone());
+            }
+        }
+
+        // Slow path: refresh from disk if needed, then compute & cache once per device_id.
+        let mut cache = self.cache.write().expect("remote config rwlock poisoned");
+        self.refresh_cache_locked(&mut cache);
+        if let Some((body, etag)) = cache.resolved.get(device_id) {
+            return (body.clone(), etag.clone());
+        }
+        let (_val, body, etag) = resolve_for_device_encoded(&cache.file, device_id);
+        if cache.resolved.len() >= MAX_RESOLVED_CACHE_ENTRIES {
+            cache.resolved.clear();
+        }
+        cache
+            .resolved
+            .insert(device_id.to_string(), (body.clone(), etag.clone()));
+        (body, etag)
     }
 
     pub fn resolve_for_device(&self, device_id: &str) -> (Value, String) {
@@ -377,23 +413,38 @@ impl RemoteConfigStore {
         let meta = std::fs::metadata(path).ok();
         let meta_mtime = meta.as_ref().and_then(|m| m.modified().ok());
         let meta_len = meta.as_ref().map(|m| m.len());
-        let mut cache = self.cache.lock().expect("remote config mutex poisoned");
+        let mut cache = self.cache.write().expect("remote config rwlock poisoned");
         cache.modified = meta_mtime;
         cache.len = meta_len;
+        cache.last_stat_at = Some(Instant::now());
+        cache.loaded = true;
         cache.file = file.clone();
+        cache.resolved.clear();
         Ok(())
     }
 
-    fn load_snapshot(&self) -> RemoteConfigFile {
+    fn refresh_cache_locked(&self, cache: &mut CachedRemoteConfig) {
         let Some(path) = &self.path else {
-            return RemoteConfigFile::default();
+            cache.loaded = true;
+            return;
         };
+        if cache.loaded
+            && cache
+                .last_stat_at
+                .is_some_and(|ts| ts.elapsed() < DISK_STAT_TTL)
+        {
+            return;
+        }
         let meta = std::fs::metadata(path).ok();
         let meta_mtime = meta.as_ref().and_then(|m| m.modified().ok());
         let meta_len = meta.as_ref().map(|m| m.len());
-        let mut cache = self.cache.lock().expect("remote config mutex poisoned");
-        if cache.modified.is_some() && cache.modified == meta_mtime && cache.len == meta_len {
-            return cache.file.clone();
+        cache.last_stat_at = Some(Instant::now());
+        if cache.loaded
+            && cache.modified.is_some()
+            && cache.modified == meta_mtime
+            && cache.len == meta_len
+        {
+            return;
         }
         if let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(parsed) = serde_json::from_str::<RemoteConfigFile>(&raw)
@@ -401,12 +452,37 @@ impl RemoteConfigStore {
             cache.modified = meta_mtime;
             cache.len = meta_len;
             cache.file = parsed;
+            cache.resolved.clear();
         }
+        cache.loaded = true;
+    }
+
+    fn load_snapshot(&self) -> RemoteConfigFile {
+        if self.path.is_none() {
+            return RemoteConfigFile::default();
+        }
+        {
+            let cache = self.cache.read().expect("remote config rwlock poisoned");
+            if cache.loaded
+                && cache
+                    .last_stat_at
+                    .is_some_and(|ts| ts.elapsed() < DISK_STAT_TTL)
+            {
+                return cache.file.clone();
+            }
+        }
+        let mut cache = self.cache.write().expect("remote config rwlock poisoned");
+        self.refresh_cache_locked(&mut cache);
         cache.file.clone()
     }
 }
 
 fn resolve_for_device_from_file(file: &RemoteConfigFile, device_id: &str) -> (Value, String) {
+    let (payload, _bytes, etag) = resolve_for_device_encoded(file, device_id);
+    (payload, etag)
+}
+
+fn resolve_for_device_encoded(file: &RemoteConfigFile, device_id: &str) -> (Value, Bytes, String) {
     let dev_opt = file.devices.get(device_id);
     let tenant_id = dev_opt
         .and_then(|d| d.tenant_id.as_deref())
@@ -516,13 +592,13 @@ fn resolve_for_device_from_file(file: &RemoteConfigFile, device_id: &str) -> (Va
         "speech_rate": merged_rate,
     });
 
-    let canonical = serde_json::to_vec(&payload).unwrap_or_default();
+    let canonical = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut hasher = Sha256::new();
     hasher.update(&canonical);
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
     let etag = format!("\"{hex}\"");
-    (payload, etag)
+    (payload, Bytes::from(canonical), etag)
 }
 
 fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AdminConfigError> {
@@ -746,7 +822,9 @@ pub async fn handle_get_remote_config(
     };
 
     state.metrics.config_polls.fetch_add(1, Ordering::Relaxed);
-    let (payload, etag) = state.remote_config.resolve_for_device(&device.device_id);
+    let (body, etag) = state
+        .remote_config
+        .resolve_for_device_bytes(&device.device_id);
 
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
@@ -762,7 +840,6 @@ pub async fn handle_get_remote_config(
             .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
     }
 
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(StatusCode::OK)
         .header(
