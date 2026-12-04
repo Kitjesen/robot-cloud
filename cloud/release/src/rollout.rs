@@ -8,14 +8,6 @@ use std::{
     path::{Path as FsPath, PathBuf},
 };
 
-fn default_ring() -> String {
-    "prod".into()
-}
-
-fn default_stage_percent() -> u8 {
-    100
-}
-
 fn default_max_failure_count() -> usize {
     1
 }
@@ -44,9 +36,7 @@ impl RolloutStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RolloutStage {
     pub name: String,
-    #[serde(default = "default_ring")]
     pub ring: String,
-    #[serde(default = "default_stage_percent")]
     pub percent: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_devices: Option<usize>,
@@ -520,4 +510,21 @@ fn rollout_path(root: &FsPath, rollout_id: &str) -> PathBuf {
 
 pub fn persist_rollout(root: &FsPath, rollout: &RolloutCampaign) -> Result<()> {
     crate::atomic_write_json(&rollout_path(root, &rollout.rollout_id), rollout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollout_stage_requires_explicit_ring_and_percent() {
+        assert!(serde_json::from_str::<RolloutStage>(r#"{"name":"canary"}"#).is_err());
+        assert!(
+            serde_json::from_str::<RolloutStage>(r#"{"name":"canary","ring":"canary"}"#).is_err()
+        );
+        let ok: RolloutStage =
+            serde_json::from_str(r#"{"name":"canary","ring":"canary","percent":10}"#).unwrap();
+        assert_eq!(ok.ring, "canary");
+        assert_eq!(ok.percent, 10);
+    }
 }
