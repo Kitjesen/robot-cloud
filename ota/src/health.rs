@@ -4,10 +4,6 @@ use ed25519_dalek::{Signature, VerifyingKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::Duration};
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthReport {
@@ -19,11 +15,11 @@ pub struct HealthReport {
     pub release_id: String,
     #[serde(default, alias = "brainstem_ready")]
     pub brainstem_ready: bool,
-    #[serde(default = "default_true", alias = "strategy_ready")]
+    #[serde(default, alias = "strategy_ready")]
     pub strategy_ready: bool,
-    #[serde(default = "default_true", alias = "can_read_only")]
+    #[serde(default, alias = "can_read_only")]
     pub can_read_only: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub ok: bool,
     #[serde(
         default,
@@ -1246,5 +1242,14 @@ mod tests {
         assert!(not_ok.contains("component_health_not_ok"), "{not_ok}");
 
         srv.abort();
+    }
+
+    #[test]
+    fn omitted_health_report_booleans_fail_closed() {
+        let report: HealthReport = serde_json::from_str("{}").unwrap();
+        assert!(!report.ok);
+        assert!(!report.brainstem_ready);
+        assert!(!report.strategy_ready);
+        assert!(!report.can_read_only);
     }
 }
