@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,11 @@ pub struct CmdOutput {
 
 pub trait NmcliRunner: Send + Sync {
     fn run(&self, args: &[&str]) -> std::io::Result<CmdOutput>;
+
+    /// Optional NetworkManager system-connections keyfile directory for zero-fork reads.
+    fn nm_connections_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -30,6 +36,17 @@ impl NmcliRunner for SystemNmcliRunner {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+
+    fn nm_connections_dir(&self) -> Option<&Path> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(Path::new("/etc/NetworkManager/system-connections"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 }
 
@@ -66,6 +83,16 @@ pub struct WifiStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<String>,
     pub saved_ssids: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_ssid_conflict: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_sta_ssids: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SelfLoopRemediation {
+    pub disabled_autoconnect_profiles: Vec<String>,
+    pub disconnected_self_loop_iface: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,29 +142,35 @@ pub struct WifiForgetResponse {
 }
 
 #[derive(Debug, Clone)]
-struct WifiDeviceRow {
-    device: String,
-    state: String,
-    connection: Option<String>,
+pub(crate) struct WifiDeviceRow {
+    pub(crate) device: String,
+    pub(crate) state: String,
+    pub(crate) connection: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct SavedWifiProfile {
-    name: String,
-    ssid: String,
-    is_hotspot: bool,
+pub(crate) struct SavedWifiProfile {
+    pub(crate) name: String,
+    pub(crate) ssid: String,
+    pub(crate) is_hotspot: bool,
+    pub(crate) band: Option<String>,
+    pub(crate) channel: Option<u16>,
+    pub(crate) key_mgmt: Option<String>,
+    pub(crate) ipv4_address: Option<String>,
+    pub(crate) psk: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct InterfacePlan {
-    mode: &'static str,
-    hotspot_iface: Option<String>,
-    hotspot_conn_name: Option<String>,
-    hotspot_ssid: Option<String>,
-    client_iface: Option<String>,
-    client_conn_name: Option<String>,
-    client_connected: bool,
-    saved_profiles: Vec<SavedWifiProfile>,
+pub(crate) struct InterfacePlan {
+    pub(crate) mode: &'static str,
+    pub(crate) hotspot_iface: Option<String>,
+    pub(crate) hotspot_conn_name: Option<String>,
+    pub(crate) hotspot_ssid: Option<String>,
+    pub(crate) hotspot_active: bool,
+    pub(crate) client_iface: Option<String>,
+    pub(crate) client_conn_name: Option<String>,
+    pub(crate) client_connected: bool,
+    pub(crate) saved_profiles: Vec<SavedWifiProfile>,
 }
 
 /// Split a single `nmcli -t` line respecting `\\:` and `\\\\` escapes.
@@ -162,13 +195,22 @@ pub fn split_nmcli_terse_fields(line: &str) -> Vec<String> {
     fields
 }
 
-fn clean_opt(raw: &str) -> Option<String> {
+pub(crate) fn clean_opt(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() || t == "--" {
         None
     } else {
         Some(t.to_string())
     }
+}
+
+fn ssid_matches_hotspot(candidate: &str, hotspot_ssid: Option<&str>) -> bool {
+    let clean = candidate.trim();
+    !clean.is_empty()
+        && hotspot_ssid.is_some_and(|hs| {
+            let clean_hs = hs.trim();
+            !clean_hs.is_empty() && clean_hs.eq_ignore_ascii_case(clean)
+        })
 }
 
 fn validate_ssid(raw: &str) -> Result<String, (&'static str, &'static str)> {
@@ -197,7 +239,7 @@ fn validate_password(raw: Option<&str>) -> Result<Option<String>, (&'static str,
     Ok(Some(pw.to_string()))
 }
 
-fn parse_wifi_devices(stdout: &str) -> Vec<WifiDeviceRow> {
+pub(crate) fn parse_wifi_devices(stdout: &str) -> Vec<WifiDeviceRow> {
     let mut rows = Vec::new();
     for line in stdout.lines() {
         let fields = split_nmcli_terse_fields(line);
@@ -259,10 +301,158 @@ fn inspect_connection_profile(
         name: conn_name.to_string(),
         ssid,
         is_hotspot,
+        band: None,
+        channel: None,
+        key_mgmt: None,
+        ipv4_address: None,
+        psk: None,
     })
 }
 
+fn parse_nmconnection_keyfile(file_stem: &str, content: &str) -> Option<SavedWifiProfile> {
+    let mut section = String::new();
+    let mut id: Option<String> = None;
+    let mut conn_type: Option<String> = None;
+    let mut ssid: Option<String> = None;
+    let mut mode = String::new();
+    let mut raw_band: Option<String> = None;
+    let mut channel: Option<u16> = None;
+    let mut key_mgmt: Option<String> = None;
+    let mut psk: Option<String> = None;
+    let mut ipv4_method = String::new();
+    let mut ipv4_addrs_raw = String::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((raw_k, raw_v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        let val = raw_v.trim();
+        match section.as_str() {
+            "connection" => match key.as_str() {
+                "id" => id = clean_opt(val),
+                "type" => conn_type = clean_opt(val).map(|s| s.to_ascii_lowercase()),
+                _ => {}
+            },
+            "wifi" | "802-11-wireless" => match key.as_str() {
+                "ssid" => ssid = clean_opt(val),
+                "mode" => mode = val.to_ascii_lowercase(),
+                "band" => raw_band = clean_opt(val).map(|s| s.to_ascii_lowercase()),
+                "channel" => channel = val.parse::<u16>().ok().filter(|&c| c > 0),
+                _ => {}
+            },
+            "wifi-security" | "802-11-wireless-security" => match key.as_str() {
+                "key-mgmt" => key_mgmt = clean_opt(val).map(|s| s.to_ascii_lowercase()),
+                "psk" => psk = clean_opt(val),
+                _ => {}
+            },
+            "ipv4" => match key.as_str() {
+                "method" => ipv4_method = val.to_ascii_lowercase(),
+                "address1" | "addresses" => {
+                    if ipv4_addrs_raw.is_empty() {
+                        ipv4_addrs_raw = val.to_string();
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let kind = conn_type.as_deref()?;
+    if kind != "wifi" && kind != "802-11-wireless" {
+        return None;
+    }
+
+    let name = id.unwrap_or_else(|| file_stem.to_string());
+    if name.is_empty() {
+        return None;
+    }
+    let resolved_ssid = ssid.unwrap_or_else(|| name.clone());
+    let is_hotspot = mode == "ap"
+        || ipv4_method == "shared"
+        || ipv4_addrs_raw.contains("192.168.50.1")
+        || name.to_ascii_lowercase().contains("hotspot");
+
+    let band = match raw_band.as_deref() {
+        Some("a") => Some("5G".to_string()),
+        Some("bg") => Some("2.4G".to_string()),
+        _ => channel.map(|c| {
+            if c >= 36 {
+                "5G".to_string()
+            } else {
+                "2.4G".to_string()
+            }
+        }),
+    };
+    let ipv4_address = if ipv4_addrs_raw.is_empty() {
+        None
+    } else {
+        let first = ipv4_addrs_raw.split(',').next().unwrap_or("");
+        let ip = first.split('/').next().unwrap_or("").trim();
+        if ip.is_empty() {
+            None
+        } else {
+            Some(ip.to_string())
+        }
+    };
+
+    Some(SavedWifiProfile {
+        name,
+        ssid: resolved_ssid,
+        is_hotspot,
+        band,
+        channel,
+        key_mgmt,
+        ipv4_address,
+        psk,
+    })
+}
+
+pub(crate) fn read_saved_profiles_from_keyfiles(dir: &Path) -> Option<Vec<SavedWifiProfile>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("nmconnection") && path.is_file() {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut profiles = Vec::with_capacity(paths.len());
+    for path in paths {
+        // Abort keyfile fast-path and fall back to nmcli if any profile isn't readable (e.g. non-root).
+        let content = std::fs::read_to_string(&path).ok()?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if let Some(prof) = parse_nmconnection_keyfile(stem, &content) {
+            profiles.push(prof);
+        }
+    }
+    if profiles.is_empty() {
+        None
+    } else {
+        Some(profiles)
+    }
+}
+
 fn list_saved_wifi_profiles(runner: &dyn NmcliRunner) -> Vec<SavedWifiProfile> {
+    if let Some(dir) = runner.nm_connections_dir()
+        && let Some(profiles) = read_saved_profiles_from_keyfiles(dir)
+    {
+        return profiles;
+    }
     let Ok(out) = runner.run(&["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"]) else {
         return Vec::new();
     };
@@ -290,7 +480,7 @@ fn list_saved_wifi_profiles(runner: &dyn NmcliRunner) -> Vec<SavedWifiProfile> {
     profiles
 }
 
-fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
+pub(crate) fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
     let devices = runner
         .run(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"])
         .ok()
@@ -305,6 +495,7 @@ fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
             hotspot_iface: None,
             hotspot_conn_name: None,
             hotspot_ssid: None,
+            hotspot_active: false,
             client_iface: None,
             client_conn_name: None,
             client_connected: false,
@@ -326,12 +517,16 @@ fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
         {
             return None;
         }
+        if dev.state != "connected" {
+            return None;
+        }
         let conn = dev.connection.as_deref()?;
         let prof = saved_profiles
             .iter()
             .find(|p| p.name == conn && p.is_hotspot)?;
         Some((dev.device.clone(), prof.name.clone(), prof.ssid.clone()))
     });
+    let hotspot_active = active_hotspot.is_some();
 
     if devices.len() == 1 {
         let dev = &devices[0];
@@ -353,6 +548,7 @@ fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
             hotspot_iface: hs_iface,
             hotspot_conn_name: hs_conn,
             hotspot_ssid: hs_ssid,
+            hotspot_active,
             client_iface: Some(dev.device.clone()),
             client_conn_name: client_conn,
             client_connected,
@@ -428,6 +624,7 @@ fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
         hotspot_iface,
         hotspot_conn_name,
         hotspot_ssid,
+        hotspot_active,
         client_iface,
         client_conn_name,
         client_connected,
@@ -435,7 +632,7 @@ fn detect_interface_plan(runner: &dyn NmcliRunner) -> InterfacePlan {
     }
 }
 
-fn read_device_ipv4(runner: &dyn NmcliRunner, iface: &str) -> Option<String> {
+pub(crate) fn read_device_ipv4(runner: &dyn NmcliRunner, iface: &str) -> Option<String> {
     let out = runner
         .run(&["-g", "IP4.ADDRESS", "dev", "show", iface])
         .ok()?;
@@ -467,7 +664,7 @@ fn parse_scan_lines(stdout: &str, hotspot_ssid: Option<&str>) -> Vec<WifiNetwork
         if ssid.is_empty() {
             continue;
         }
-        if hotspot_ssid.is_some_and(|hs| hs == ssid) {
+        if ssid_matches_hotspot(&ssid, hotspot_ssid) {
             continue;
         }
         let signal = fields[2].trim().parse::<u8>().unwrap_or(0).min(100);
@@ -572,7 +769,10 @@ fn read_active_wifi_signal(
     (None, None)
 }
 
-fn build_status_from_plan(runner: &dyn NmcliRunner, plan: &InterfacePlan) -> WifiStatusResponse {
+pub(crate) fn build_status_from_plan(
+    runner: &dyn NmcliRunner,
+    plan: &InterfacePlan,
+) -> WifiStatusResponse {
     let active_ssid = if plan.client_connected {
         plan.client_conn_name.as_deref().map(|conn| {
             plan.saved_profiles
@@ -607,6 +807,16 @@ fn build_status_from_plan(runner: &dyn NmcliRunner, plan: &InterfacePlan) -> Wif
     saved_ssids.sort();
     saved_ssids.dedup();
 
+    let mut conflicting_sta_ssids: Vec<String> = plan
+        .saved_profiles
+        .iter()
+        .filter(|p| !p.is_hotspot && ssid_matches_hotspot(&p.ssid, plan.hotspot_ssid.as_deref()))
+        .map(|p| p.ssid.clone())
+        .collect();
+    conflicting_sta_ssids.sort();
+    conflicting_sta_ssids.dedup();
+    let same_ssid_conflict = !conflicting_sta_ssids.is_empty();
+
     WifiStatusResponse {
         mode: plan.mode.to_string(),
         hotspot_interface: plan.hotspot_iface.clone(),
@@ -618,7 +828,108 @@ fn build_status_from_plan(runner: &dyn NmcliRunner, plan: &InterfacePlan) -> Wif
         signal_percent,
         security,
         saved_ssids,
+        same_ssid_conflict,
+        conflicting_sta_ssids,
     }
+}
+
+fn read_active_wifi_bssid(runner: &dyn NmcliRunner, iface: &str) -> Option<String> {
+    let out = runner
+        .run(&[
+            "-t",
+            "-f",
+            "IN-USE,SSID,BSSID",
+            "dev",
+            "wifi",
+            "list",
+            "--rescan",
+            "no",
+            "ifname",
+            iface,
+        ])
+        .ok()?;
+    if !out.success {
+        return None;
+    }
+    for line in out.stdout.lines() {
+        let fields = split_nmcli_terse_fields(line);
+        if fields.len() >= 3 && fields[0].trim() == "*" {
+            return clean_opt(&fields[2]).map(|s| s.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn read_iface_sysfs_mac(iface: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
+    clean_opt(&raw).map(|s| s.to_ascii_lowercase())
+}
+
+/// Breaks any active dual-NIC STA-to-own-AP routing loop (e.g. `wlan0` connecting to `wlan1`
+/// when both share the same SSID outdoors) and disables `autoconnect` on STA profiles whose
+/// SSID collides with the robot's own hotspot. Never disconnects external routers (such as
+/// ASUS `192.168.50.0/24` gateways) that merely share the subnet IP range under a distinct SSID/BSSID.
+pub fn remediate_self_hotspot_loop(runner: &dyn NmcliRunner) -> SelfLoopRemediation {
+    let plan = detect_interface_plan(runner);
+    let mut outcome = SelfLoopRemediation::default();
+    if plan.mode != "dual" {
+        return outcome;
+    }
+
+    if let Some(ref hs_ssid) = plan.hotspot_ssid {
+        for prof in &plan.saved_profiles {
+            if !prof.is_hotspot
+                && ssid_matches_hotspot(&prof.ssid, Some(hs_ssid.as_str()))
+                && runner
+                    .run(&[
+                        "con",
+                        "modify",
+                        "id",
+                        &prof.name,
+                        "connection.autoconnect",
+                        "no",
+                    ])
+                    .is_ok_and(|o| o.success)
+            {
+                outcome
+                    .disabled_autoconnect_profiles
+                    .push(prof.name.clone());
+            }
+        }
+    }
+
+    if plan.client_connected
+        && let (Some(client_iface), Some(hotspot_iface)) =
+            (plan.client_iface.as_deref(), plan.hotspot_iface.as_deref())
+    {
+        let active_sta_ssid = plan.client_conn_name.as_deref().map(|conn| {
+            plan.saved_profiles
+                .iter()
+                .find(|p| p.name == conn)
+                .map(|p| p.ssid.as_str())
+                .unwrap_or(conn)
+        });
+        let same_ssid = active_sta_ssid
+            .is_some_and(|ssid| ssid_matches_hotspot(ssid, plan.hotspot_ssid.as_deref()));
+
+        let same_bssid = if same_ssid {
+            false
+        } else if let Some(ap_mac) = read_iface_sysfs_mac(hotspot_iface) {
+            read_active_wifi_bssid(runner, client_iface).is_some_and(|bssid| bssid == ap_mac)
+        } else {
+            false
+        };
+
+        if (same_ssid || same_bssid)
+            && runner
+                .run(&["dev", "disconnect", client_iface])
+                .is_ok_and(|o| o.success)
+        {
+            outcome.disconnected_self_loop_iface = Some(client_iface.to_string());
+        }
+    }
+
+    outcome
 }
 
 pub fn get_wifi_status(runner: &dyn NmcliRunner) -> WifiStatusResponse {
@@ -628,6 +939,13 @@ pub fn get_wifi_status(runner: &dyn NmcliRunner) -> WifiStatusResponse {
 
 pub fn scan_wifi_networks(runner: &dyn NmcliRunner) -> WifiScanResponse {
     let plan = detect_interface_plan(runner);
+    scan_wifi_networks_with_plan(runner, &plan)
+}
+
+pub(crate) fn scan_wifi_networks_with_plan(
+    runner: &dyn NmcliRunner,
+    plan: &InterfacePlan,
+) -> WifiScanResponse {
     let Some(ref iface) = plan.client_iface else {
         return WifiScanResponse {
             mode: plan.mode.to_string(),
@@ -772,7 +1090,7 @@ pub fn connect_wifi(
     let Some(ref client_iface) = plan.client_iface else {
         return Err(("no_wifi_interface", "未检测到无线网卡"));
     };
-    if plan.hotspot_ssid.as_deref() == Some(ssid.as_str()) {
+    if ssid_matches_hotspot(&ssid, plan.hotspot_ssid.as_deref()) {
         return Err(("cannot_connect_self_hotspot", "不能连接机器狗自身热点"));
     }
 
@@ -941,21 +1259,20 @@ pub fn forget_wifi(
 ) -> Result<WifiForgetResponse, (&'static str, &'static str)> {
     let ssid = validate_ssid(&req.ssid)?;
     let plan = detect_interface_plan(runner);
-    if plan.hotspot_ssid.as_deref() == Some(ssid.as_str())
-        || plan
-            .saved_profiles
-            .iter()
-            .any(|p| p.is_hotspot && (p.ssid == ssid || p.name == ssid))
-    {
-        return Err(("cannot_forget_hotspot", "不能删除机器狗热点配置"));
-    }
-
     let targets: Vec<&SavedWifiProfile> = plan
         .saved_profiles
         .iter()
         .filter(|p| !p.is_hotspot && (p.ssid == ssid || p.name == ssid))
         .collect();
     if targets.is_empty() {
+        if ssid_matches_hotspot(&ssid, plan.hotspot_ssid.as_deref())
+            || plan
+                .saved_profiles
+                .iter()
+                .any(|p| p.is_hotspot && (p.ssid == ssid || p.name == ssid))
+        {
+            return Err(("cannot_forget_hotspot", "不能删除机器狗热点配置"));
+        }
         return Ok(WifiForgetResponse {
             ok: false,
             error_code: Some("not_found".to_string()),
@@ -1364,5 +1681,243 @@ mod tests {
                 .iter()
                 .any(|c| c.contains(&"802-11-wireless.hidden".to_string()))
         );
+    }
+
+    #[test]
+    fn same_ssid_conflict_allows_forgetting_sta_only_and_remediates_self_loop() {
+        let deleted_sta = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted_ref = deleted_sta.clone();
+
+        let nmcli = FakeNmcli::new(move |args| match args {
+            ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"] => {
+                if deleted_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                    ok("wlan0:wifi:disconnected:--\nwlan1:wifi:connected:dog-hotspot\n")
+                } else {
+                    ok("wlan0:wifi:connected:dosorobotics\nwlan1:wifi:connected:dog-hotspot\n")
+                }
+            }
+            ["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"] => {
+                if deleted_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                    ok("dog-hotspot:802-11-wireless:wlan1\n")
+                } else {
+                    ok("dog-hotspot:802-11-wireless:wlan1\ndosorobotics:802-11-wireless:wlan0\n")
+                }
+            }
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "dog-hotspot",
+            ] => ok("dosorobotics\nap\nshared\n192.168.50.1/28\n"),
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "dosorobotics",
+            ] => ok("dosorobotics\ninfrastructure\nauto\n\n"),
+            ["-g", "IP4.ADDRESS", "dev", "show", "wlan0"] => ok("192.168.50.6/28\n"),
+            ["-g", "IP4.ADDRESS", "dev", "show", "wlan1"] => ok("192.168.50.1/28\n"),
+            [
+                "con",
+                "modify",
+                "id",
+                "dosorobotics",
+                "connection.autoconnect",
+                "no",
+            ] => ok(""),
+            ["dev", "disconnect", "wlan0"] => ok(""),
+            ["con", "delete", "id", "dosorobotics"] => {
+                deleted_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                ok("")
+            }
+            _ => ok(""),
+        });
+
+        let st0 = get_wifi_status(&nmcli);
+        assert!(st0.same_ssid_conflict);
+        assert_eq!(st0.conflicting_sta_ssids, vec!["dosorobotics".to_string()]);
+
+        // Case-insensitive self-hotspot connect rejection
+        assert_eq!(
+            connect_wifi(
+                &nmcli,
+                &WifiConnectRequest {
+                    ssid: "DOSOrobotics".into(),
+                    password: None,
+                }
+            )
+            .unwrap_err()
+            .0,
+            "cannot_connect_self_hotspot"
+        );
+
+        // Startup self-loop remediation disables autoconnect on STA and disconnects wlan0 without touching dog-hotspot.
+        let fix = remediate_self_hotspot_loop(&nmcli);
+        assert_eq!(
+            fix.disabled_autoconnect_profiles,
+            vec!["dosorobotics".to_string()]
+        );
+        assert_eq!(fix.disconnected_self_loop_iface.as_deref(), Some("wlan0"));
+
+        // Forget deletes ONLY the conflicting STA profile, leaving dog-hotspot intact.
+        let forgot = forget_wifi(
+            &nmcli,
+            &WifiForgetRequest {
+                ssid: "dosorobotics".into(),
+            },
+        )
+        .unwrap();
+        assert!(forgot.ok);
+        assert!(!forgot.status.same_ssid_conflict);
+        assert!(forgot.status.conflicting_sta_ssids.is_empty());
+
+        // Subsequent forget when only the hotspot remains still rejects with cannot_forget_hotspot.
+        assert_eq!(
+            forget_wifi(
+                &nmcli,
+                &WifiForgetRequest {
+                    ssid: "dosorobotics".into(),
+                },
+            )
+            .unwrap_err()
+            .0,
+            "cannot_forget_hotspot"
+        );
+
+        let calls = nmcli.recorded();
+        assert!(
+            calls
+                .iter()
+                .all(|c| c != &["con", "delete", "id", "dog-hotspot"]),
+            "hotspot profile dog-hotspot must never be deleted"
+        );
+    }
+
+    #[test]
+    fn remediate_keeps_external_router_sharing_192_168_50_subnet() {
+        let nmcli = FakeNmcli::new(|args| match args {
+            ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"] => {
+                ok("wlan0:wifi:connected:Home-ASUS-5G\nwlan1:wifi:connected:DOSO-Hotspot\n")
+            }
+            ["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"] => {
+                ok("DOSO-Hotspot:802-11-wireless:wlan1\nHome-ASUS-5G:802-11-wireless:wlan0\n")
+            }
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "DOSO-Hotspot",
+            ] => ok("DOSO-Dog3\nap\nshared\n192.168.50.1/24\n"),
+            [
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "Home-ASUS-5G",
+            ] => ok("Home-ASUS-5G\ninfrastructure\nauto\n\n"),
+            ["-g", "IP4.ADDRESS", "dev", "show", "wlan0"] => ok("192.168.50.88/24\n"),
+            ["-g", "IP4.ADDRESS", "dev", "show", "wlan1"] => ok("192.168.50.1/24\n"),
+            ["dev", "disconnect", "wlan0"] => {
+                panic!("must never disconnect external router on 192.168.50.x!")
+            }
+            _ => ok(""),
+        });
+
+        let fix = remediate_self_hotspot_loop(&nmcli);
+        assert!(fix.disabled_autoconnect_profiles.is_empty());
+        assert!(fix.disconnected_self_loop_iface.is_none());
+    }
+
+    #[test]
+    fn keyfile_fast_path_eliminates_per_profile_nmcli_forks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("DOSO-Hotspot.nmconnection"),
+            "[connection]\nid=DOSO-Hotspot\ntype=wifi\n\n[wifi]\nmode=ap\nssid=DOSO-K8M4X9\nband=a\nchannel=149\n\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=dosorobotics\n\n[ipv4]\nmethod=shared\naddress1=192.168.50.1/24\n",
+        )
+        .unwrap();
+        for i in 0..9 {
+            std::fs::write(
+                dir.path().join(format!("Lab-{i}.nmconnection")),
+                format!(
+                    "[connection]\nid=Lab-{i}\ntype=wifi\n\n[wifi]\nmode=infrastructure\nssid=Lab-{i}\n\n[ipv4]\nmethod=auto\n"
+                ),
+            )
+            .unwrap();
+        }
+        // Non-wifi connection must be ignored cleanly.
+        std::fs::write(
+            dir.path().join("eth0.nmconnection"),
+            "[connection]\nid=eth0\ntype=ethernet\n",
+        )
+        .unwrap();
+
+        struct KeyfileNmcli {
+            dir: std::path::PathBuf,
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+        impl NmcliRunner for KeyfileNmcli {
+            fn run(&self, args: &[&str]) -> std::io::Result<CmdOutput> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                match args {
+                    ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"] => {
+                        ok("wlan0:wifi:connected:Lab-0\nwlan1:wifi:connected:DOSO-Hotspot\n")
+                    }
+                    ["-g", "IP4.ADDRESS", "dev", "show", "wlan0"] => ok("192.168.66.13/24\n"),
+                    [
+                        "-t",
+                        "-f",
+                        "IN-USE,SSID,SIGNAL,SECURITY",
+                        "dev",
+                        "wifi",
+                        "list",
+                        "--rescan",
+                        "no",
+                        "ifname",
+                        "wlan0",
+                    ] => ok("*:Lab-0:86:WPA2\n"),
+                    _ => panic!("unexpected nmcli fork when keyfiles are available: {args:?}"),
+                }
+            }
+            fn nm_connections_dir(&self) -> Option<&Path> {
+                Some(&self.dir)
+            }
+        }
+
+        let runner = KeyfileNmcli {
+            dir: dir.path().to_path_buf(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let plan = detect_interface_plan(&runner);
+        assert_eq!(plan.mode, "dual");
+        assert!(plan.hotspot_active);
+        assert_eq!(plan.hotspot_ssid.as_deref(), Some("DOSO-K8M4X9"));
+        assert_eq!(plan.saved_profiles.len(), 10);
+
+        let hs = plan
+            .saved_profiles
+            .iter()
+            .find(|p| p.name == "DOSO-Hotspot")
+            .unwrap();
+        assert_eq!(hs.band.as_deref(), Some("5G"));
+        assert_eq!(hs.channel, Some(149));
+        assert_eq!(hs.key_mgmt.as_deref(), Some("wpa-psk"));
+        assert_eq!(hs.ipv4_address.as_deref(), Some("192.168.50.1"));
+        assert_eq!(hs.psk.as_deref(), Some("dosorobotics"));
+
+        let st = build_status_from_plan(&runner, &plan);
+        assert_eq!(st.saved_ssids.len(), 9);
+        // Only dev status, ip4 show wlan0, and cached signal list (ZERO `con show` forks!).
+        assert_eq!(runner.calls.lock().unwrap().len(), 3);
     }
 }

@@ -19,7 +19,7 @@ KillMode=process
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
-ReadWritePaths=/opt/doso /ota /var/lib/doso-ota -/run/doso
+ReadWritePaths=/opt/doso /ota /var/lib/doso-ota -/run/doso -/etc/doso -/etc/avahi/services
 
 [Install]
 WantedBy=multi-user.target

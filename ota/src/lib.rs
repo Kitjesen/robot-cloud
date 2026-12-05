@@ -4,6 +4,7 @@ pub mod cloud;
 mod download;
 pub mod hardware;
 mod health;
+pub mod hotspot;
 mod manifest;
 pub mod policy;
 mod server;
@@ -26,6 +27,13 @@ pub use hardware::{
 pub use health::{
     ComponentHttpHealthCheck, HealthCheck, HealthReport, HttpSafetyPreCheck, SafetyPreCheck,
     SafetyStatus, SystemHealthCheck, decode_signed_health,
+};
+pub use hotspot::{
+    DEFAULT_AVAHI_SERVICE_FILE, DEFAULT_HOTSPOT_IDENTITY_FILE, DEFAULT_HOTSPOT_PASSWORD,
+    DEFAULT_HOTSPOT_RELOAD_DELAY_MS, HotspotPasswordRequest, HotspotPasswordResponse,
+    HotspotPasswordUpdateOutcome, HotspotSsidRequest, HotspotSsidResponse,
+    HotspotSsidUpdateOutcome, HotspotStatusResponse, MAX_HOTSPOT_PASSWORD_LEN,
+    MAX_HOTSPOT_SSID_SUFFIX_LEN, MIN_HOTSPOT_PASSWORD_LEN, MIN_HOTSPOT_SSID_SUFFIX_LEN,
 };
 pub use manifest::{
     ArtifactType, BundleItem, DeltaSpec, Manifest, ManifestEnvelope, RollbackPolicy,
@@ -56,6 +64,7 @@ pub use system_slot::{
     UBootAbSlotBackend, UserspaceOnlyBackend, system_slot_backend_for_kind,
 };
 pub use wifi::{
-    CmdOutput, NmcliRunner, SystemNmcliRunner, WifiConnectRequest, WifiConnectResponse,
-    WifiForgetRequest, WifiForgetResponse, WifiNetworkEntry, WifiScanResponse, WifiStatusResponse,
+    CmdOutput, NmcliRunner, SelfLoopRemediation, SystemNmcliRunner, WifiConnectRequest,
+    WifiConnectResponse, WifiForgetRequest, WifiForgetResponse, WifiNetworkEntry, WifiScanResponse,
+    WifiStatusResponse, remediate_self_hotspot_loop,
 };

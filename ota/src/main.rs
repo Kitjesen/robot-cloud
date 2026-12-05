@@ -130,6 +130,15 @@ async fn main() -> Result<()> {
                 updater = updater.with_health_check(Arc::new(h.clone()));
             }
             let cloud = CloudPollConfig::from_env();
+            let wifi_fix = doso_ota::remediate_self_hotspot_loop(&doso_ota::SystemNmcliRunner);
+            if !wifi_fix.disabled_autoconnect_profiles.is_empty()
+                || wifi_fix.disconnected_self_loop_iface.is_some()
+            {
+                eprintln!(
+                    "ota_wifi_self_loop_remediated: disabled_autoconnect={:?} disconnected_iface={:?}",
+                    wifi_fix.disabled_autoconnect_profiles, wifi_fix.disconnected_self_loop_iface
+                );
+            }
             serve_with_options(
                 updater,
                 bind,
