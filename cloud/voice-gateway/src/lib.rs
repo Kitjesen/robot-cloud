@@ -3,7 +3,9 @@ pub mod chat;
 pub mod config;
 pub mod failover;
 pub mod metering;
+pub mod model_router;
 pub mod remote_config;
+mod routes_admin;
 pub mod telemetry;
 pub mod ws_relay;
 
@@ -22,6 +24,7 @@ use crate::auth::{AudioStreamLimiter, AuthStore};
 use crate::config::VoiceGatewayConfig;
 use crate::failover::CircuitBreakerRegistry;
 use crate::metering::MeteringStore;
+use crate::model_router::ModelRouter;
 use crate::remote_config::RemoteConfigStore;
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ pub struct AppState {
     pub circuits: CircuitBreakerRegistry,
     pub metering: MeteringStore,
     pub remote_config: RemoteConfigStore,
+    pub model_router: Arc<ModelRouter>,
     pub http_client: reqwest::Client,
     pub metrics: Arc<GatewayMetrics>,
     pub started_at: Instant,
@@ -80,6 +84,7 @@ impl AppState {
         );
         let remote_config =
             RemoteConfigStore::new(config.remote_config_path.clone(), config.state_dir.clone());
+        let model_router = ModelRouter::new(config.routes_path.clone(), config.state_dir.clone())?;
 
         Ok(Arc::new(Self {
             config,
@@ -88,6 +93,7 @@ impl AppState {
             circuits,
             metering,
             remote_config,
+            model_router,
             http_client,
             metrics: Arc::new(GatewayMetrics::default()),
             started_at: Instant::now(),
@@ -96,7 +102,13 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let routes = get(routes_admin::get_routes).put(routes_admin::put_routes);
+    let rollback = post(routes_admin::rollback_routes);
     Router::new()
+        .route("/voice/admin/v1/routes", routes.clone())
+        .route("/admin/v1/routes", routes)
+        .route("/voice/admin/v1/routes/rollback", rollback.clone())
+        .route("/admin/v1/routes/rollback", rollback)
         .route("/healthz", get(healthz))
         .route("/voice/healthz", get(healthz))
         .route("/metrics", get(metrics_json))
@@ -153,6 +165,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let chat_configured = if state.config.routes_path.is_some() {
+        state.model_router.active().is_some_and(|policy| {
+            policy
+                .routes
+                .values()
+                .flat_map(|r| &r.chain)
+                .any(|d| policy.providers[&d.provider].api_key().is_some())
+        })
+    } else {
+        state.config.chat_upstream_configured()
+    };
     let (active_total, active_asr, active_tts, active_rt) = state.streams.active_counts();
     Json(json!({
         "ok": true,
@@ -160,7 +183,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
         "version": "v2",
         "uptime_sec": state.started_at.elapsed().as_secs(),
         "upstreams": {
-            "chat": state.config.chat_upstream_configured(),
+            "chat": chat_configured,
             "asr": state.config.asr_upstream_configured(),
             "tts": state.config.tts_upstream_configured(),
             "realtime": state.config.realtime_upstream_configured(),

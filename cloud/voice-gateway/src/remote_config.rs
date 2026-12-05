@@ -140,14 +140,20 @@ struct CachedRemoteConfig {
 #[derive(Debug)]
 pub enum AdminConfigError {
     Unconfigured,
+    RoutesUnconfigured,
     BadRequest(&'static str, String),
     NotFound(&'static str, String),
     Internal(String),
 }
 
 impl AdminConfigError {
-    fn into_response(self) -> Response {
+    pub(crate) fn into_response(self) -> Response {
         match self {
+            Self::RoutesUnconfigured => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "routes_unconfigured",
+                "DOSO_VOICE_ROUTES_FILE is not configured on this gateway",
+            ),
             Self::Unconfigured => json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "remote_config_unconfigured",
@@ -331,26 +337,7 @@ impl RemoteConfigStore {
         let Some(history_dir) = &self.history_dir else {
             return Ok(Vec::new());
         };
-        if !history_dir.exists() {
-            return Ok(Vec::new());
-        }
-        let entries = std::fs::read_dir(history_dir).map_err(|e| {
-            AdminConfigError::Internal(format!("failed to list config history directory: {e}"))
-        })?;
-        let mut names = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(name) = path.file_name().and_then(|s| s.to_str())
-                && is_safe_snapshot_name(name)
-            {
-                names.push(name.to_string());
-            }
-        }
-        names.sort_by(|a, b| b.cmp(a));
-        Ok(names)
+        snapshot_names(history_dir)
     }
 
     fn snapshot_existing_file(&self, path: &Path) -> Result<Option<String>, AdminConfigError> {
@@ -601,7 +588,7 @@ fn resolve_for_device_encoded(file: &RemoteConfigFile, device_id: &str) -> (Valu
     (payload, Bytes::from(canonical), etag)
 }
 
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AdminConfigError> {
+pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AdminConfigError> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -635,26 +622,32 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), AdminConfigErro
     Ok(())
 }
 
-fn prune_history_dir(history_dir: &Path, keep: usize) -> Result<(), AdminConfigError> {
-    let entries = std::fs::read_dir(history_dir).map_err(|e| {
-        AdminConfigError::Internal(format!("failed to read config history directory: {e}"))
-    })?;
+pub(crate) fn snapshot_names(history_dir: &Path) -> Result<Vec<String>, AdminConfigError> {
+    let io_error = |e| AdminConfigError::Internal(format!("failed to read config history: {e}"));
+    let entries = match std::fs::read_dir(history_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error(e)),
+    };
     let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file()
-            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+    for entry in entries {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_type().map_err(io_error)?.is_file()
+            && let Some(name) = entry.file_name().to_str()
             && is_safe_snapshot_name(name)
         {
             names.push(name.to_string());
         }
     }
-    names.sort();
-    if names.len() > keep {
-        let remove_count = names.len() - keep;
-        for old_name in names.into_iter().take(remove_count) {
-            let _ = std::fs::remove_file(history_dir.join(old_name));
-        }
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(names)
+}
+
+pub(crate) fn prune_history_dir(history_dir: &Path, keep: usize) -> Result<(), AdminConfigError> {
+    for name in snapshot_names(history_dir)?.into_iter().skip(keep) {
+        std::fs::remove_file(history_dir.join(name)).map_err(|e| {
+            AdminConfigError::Internal(format!("failed to prune config history: {e}"))
+        })?;
     }
     Ok(())
 }
@@ -674,7 +667,7 @@ fn sanitize_version_for_filename(raw: &str) -> String {
     out.trim_matches('.').to_string()
 }
 
-fn is_safe_snapshot_name(name: &str) -> bool {
+pub(crate) fn is_safe_snapshot_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 160
         && name.ends_with(".json")
@@ -767,7 +760,7 @@ fn ct_eq_secret(provided: &str, expected: &str) -> bool {
         && provided.len() == expected.len()
 }
 
-fn verify_admin_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+pub(crate) fn verify_admin_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let Some(expected) = state
         .config
         .admin_token
@@ -800,7 +793,7 @@ fn verify_admin_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> 
     None
 }
 
-fn admin_json_ok(payload: Value) -> Response {
+pub(crate) fn admin_json_ok(payload: Value) -> Response {
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -925,31 +918,11 @@ pub async fn handle_admin_rollback_config(
     if !state.remote_config.is_configured() {
         return AdminConfigError::Unconfigured.into_response();
     }
-    let bytes = match axum::body::to_bytes(body, MAX_ADMIN_SMALL_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(_) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                "rollback request body too large",
-            );
-        }
+    let snapshot = match rollback_snapshot(body).await {
+        Ok(snapshot) => snapshot,
+        Err(response) => return response,
     };
-    let req = if bytes.iter().all(u8::is_ascii_whitespace) {
-        RollbackRequest::default()
-    } else {
-        match serde_json::from_slice::<RollbackRequest>(&bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    format!("invalid rollback request JSON: {e}"),
-                );
-            }
-        }
-    };
-    match state.remote_config.rollback_config(req.snapshot.as_deref()) {
+    match state.remote_config.rollback_config(snapshot.as_deref()) {
         Ok((restored_snapshot, config, snapshots)) => {
             let version = config
                 .global
@@ -967,6 +940,31 @@ pub async fn handle_admin_rollback_config(
         }
         Err(err) => err.into_response(),
     }
+}
+
+pub(crate) async fn rollback_snapshot(body: Body) -> Result<Option<String>, Response> {
+    let bytes = match axum::body::to_bytes(body, MAX_ADMIN_SMALL_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "rollback request body too large",
+            ));
+        }
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice::<RollbackRequest>(&bytes)
+        .map(|req| req.snapshot)
+        .map_err(|e| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("invalid rollback request JSON: {e}"),
+            )
+        })
 }
 
 pub async fn handle_admin_put_device_tenant(

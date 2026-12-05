@@ -9,6 +9,7 @@ pub const DEFAULT_DASHSCOPE_URL: &str =
     "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
 pub const DEFAULT_DASHSCOPE_FALLBACK_MODEL: &str = "qwen-flash";
 pub const DEFAULT_MOONSHOT_URL: &str = "https://api.moonshot.cn/v1/chat/completions";
+pub const DEFAULT_DEEPSEEK_URL: &str = "https://api.deepseek.com/v1/chat/completions";
 pub const DEFAULT_VOLC_ASR_WS_URL: &str =
     "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
 pub const DEFAULT_VOLC_ASR_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
@@ -27,11 +28,14 @@ pub struct VoiceGatewayConfig {
     pub admin_token: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub remote_config_path: Option<PathBuf>,
+    pub routes_path: Option<PathBuf>,
     pub dashscope_url: String,
     pub dashscope_api_key: Option<String>,
     pub dashscope_fallback_model: Option<String>,
     pub moonshot_url: String,
     pub moonshot_api_key: Option<String>,
+    pub deepseek_url: String,
+    pub deepseek_api_key: Option<String>,
     pub fallback_chat_url: Option<String>,
     pub fallback_chat_api_key: Option<String>,
     pub fallback_chat_model: Option<String>,
@@ -92,6 +96,7 @@ impl VoiceGatewayConfig {
         let realtime_api_key =
             env_opt("DOSO_VOICE_REALTIME_API_KEY").or_else(|| dashscope_api_key.clone());
 
+        let routes_path = env_opt("DOSO_VOICE_ROUTES_FILE").map(PathBuf::from);
         let model_routes = match env_opt("DOSO_VOICE_MODEL_ROUTES") {
             Some(raw) => serde_json::from_str::<HashMap<String, String>>(&raw)
                 .context("DOSO_VOICE_MODEL_ROUTES must be a JSON object mapping alias -> model")?,
@@ -107,6 +112,7 @@ impl VoiceGatewayConfig {
             admin_token: env_opt("DOSO_VOICE_ADMIN_TOKEN"),
             state_dir: env_opt("DOSO_VOICE_STATE_DIR").map(PathBuf::from),
             remote_config_path: env_opt("DOSO_VOICE_REMOTE_CONFIG").map(PathBuf::from),
+            routes_path,
             dashscope_url: env_opt("DASHSCOPE_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_DASHSCOPE_URL.to_string()),
             dashscope_api_key,
@@ -118,6 +124,9 @@ impl VoiceGatewayConfig {
             moonshot_url: env_opt("MOONSHOT_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_MOONSHOT_URL.to_string()),
             moonshot_api_key: env_opt("MOONSHOT_API_KEY"),
+            deepseek_url: env_opt("DEEPSEEK_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_DEEPSEEK_URL.to_string()),
+            deepseek_api_key: env_opt("DEEPSEEK_API_KEY"),
             fallback_chat_url: env_opt("DOSO_VOICE_FALLBACK_CHAT_URL"),
             fallback_chat_api_key: env_opt("DOSO_VOICE_FALLBACK_API_KEY"),
             fallback_chat_model: env_opt("DOSO_VOICE_FALLBACK_MODEL"),
@@ -158,6 +167,7 @@ impl VoiceGatewayConfig {
     pub fn chat_upstream_configured(&self) -> bool {
         self.dashscope_api_key.is_some()
             || self.moonshot_api_key.is_some()
+            || self.deepseek_api_key.is_some()
             || (self.fallback_chat_url.is_some() && self.fallback_chat_api_key.is_some())
     }
 

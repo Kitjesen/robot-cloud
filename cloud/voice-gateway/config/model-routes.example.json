@@ -1,0 +1,43 @@
+{
+  "version": "2026-12",
+  "providers": {
+    "dashscope": {
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      "api_key_env": "DASHSCOPE_API_KEY"
+    },
+    "moonshot": {
+      "base_url": "https://api.moonshot.cn/v1/chat/completions",
+      "api_key_env": "MOONSHOT_API_KEY"
+    },
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1/chat/completions",
+      "api_key_env": "DEEPSEEK_API_KEY"
+    }
+  },
+  "routes": {
+    "chat": {
+      "timeout_ms": 10000,
+      "chain": [
+        { "provider": "dashscope", "model": "qwen3.8-flash" },
+        { "provider": "dashscope", "model": "qwen3.5-flash" },
+        { "provider": "deepseek", "model": "deepseek-flash" }
+      ]
+    },
+    "vision": {
+      "timeout_ms": 45000,
+      "chain": [
+        { "provider": "dashscope", "model": "qwen3-vl-plus" },
+        { "provider": "moonshot", "model": "kimi-k3.1-pro" }
+      ]
+    },
+    "nav_plan": {
+      "timeout_ms": 90000,
+      "chain": [
+        { "provider": "moonshot", "model": "kimi-k3.1-pro" },
+        { "provider": "dashscope", "model": "qwen4-max" },
+        { "provider": "dashscope", "model": "qwen3.8-max" },
+        { "provider": "deepseek", "model": "deepseek-v4-pro" }
+      ]
+    }
+  }
+}
