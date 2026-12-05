@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -14,13 +15,38 @@ use tokio::sync::mpsc;
 use crate::AppState;
 use crate::auth::{AuthError, Channel};
 
-#[derive(Debug, Clone)]
+use crate::config::VoiceGatewayConfig;
+use crate::model_router::{Deployment, ModelAlias, RoutePolicy};
+
 struct ChatCandidate {
-    name: &'static str,
+    deployment: Deployment,
+    upstream_label: Option<&'static str>,
     url: String,
     api_key: String,
-    model: String,
+    headers: BTreeMap<String, String>,
     is_failover: bool,
+}
+
+impl ChatCandidate {
+    fn upstream(&self) -> &str {
+        self.upstream_label.unwrap_or(&self.deployment.provider)
+    }
+}
+
+struct ChatRoute {
+    purpose: String,
+    timeout: Duration,
+    retry_on: Option<Vec<u16>>,
+    candidates: Vec<ChatCandidate>,
+}
+
+impl ChatRoute {
+    fn retries(&self, status: StatusCode) -> bool {
+        match &self.retry_on {
+            Some(statuses) => statuses.contains(&status.as_u16()),
+            None => status.is_server_error() || matches!(status.as_u16(), 403 | 404 | 408 | 429),
+        }
+    }
 }
 
 pub async fn handle_chat_completions(
@@ -72,9 +98,7 @@ pub async fn handle_chat_completions(
         .get("x-voice-purpose")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("chat")
-        .to_string();
+        .filter(|v| !v.is_empty());
     let turn_id = headers
         .get("x-turn-id")
         .and_then(|v| v.to_str().ok())
@@ -91,7 +115,6 @@ pub async fn handle_chat_completions(
         .unwrap_or_default()
         .trim()
         .to_string();
-    let resolved_model = state.config.resolve_model_route(&purpose, &requested_model);
     let stream_requested = parsed
         .get("stream")
         .and_then(Value::as_bool)
@@ -109,8 +132,26 @@ pub async fn handle_chat_completions(
         );
     }
 
-    let candidates = build_candidates(&state, &resolved_model);
-    if candidates.is_empty() {
+    let plan = if state.config.routes_path.is_some() {
+        state.model_router.active().and_then(|policy| {
+            configured_route(
+                &policy,
+                purpose,
+                &requested_model,
+                state.config.chat_timeout,
+            )
+        })
+    } else {
+        let purpose = purpose.unwrap_or("chat");
+        let model = state.config.resolve_model_route(purpose, &requested_model);
+        Some(ChatRoute {
+            purpose: purpose.to_owned(),
+            timeout: state.config.chat_timeout,
+            retry_on: None,
+            candidates: legacy_candidates(&state.config, &model),
+        })
+    };
+    let Some(plan) = plan.filter(|plan| !plan.candidates.is_empty()) else {
         state
             .metrics
             .upstream_errors
@@ -118,9 +159,10 @@ pub async fn handle_chat_completions(
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream_unconfigured",
-            "chat upstream API key is not configured on gateway",
+            "no configured LLM deployment is available for this purpose",
         );
-    }
+    };
+    let purpose = &plan.purpose;
 
     state.metrics.chat_requests.fetch_add(1, Ordering::Relaxed);
 
@@ -130,28 +172,44 @@ pub async fn handle_chat_completions(
         "application/json"
     };
 
-    // Prefer closed-circuit candidates first; if all are open, still probe primary so recovery works.
-    let mut ordered: Vec<&ChatCandidate> = candidates
+    let mut ordered: Vec<_> = plan
+        .candidates
         .iter()
-        .filter(|c| !state.circuits.is_open(c.name))
+        .map(|candidate| {
+            let key = format!(
+                "{}:{}",
+                candidate.deployment.provider, candidate.deployment.model
+            );
+            (candidate, key)
+        })
         .collect();
+    let declarative = plan.retry_on.is_some();
+    // Legacy mode has always probed an upstream when the entire chain is open.
+    if declarative || ordered.iter().any(|(_, key)| !state.circuits.is_open(key)) {
+        ordered.retain(|(_, key)| !state.circuits.is_open(key));
+    }
     if ordered.is_empty() {
-        ordered.extend(candidates.iter());
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "circuit_open",
+            "all routed LLM deployments are in cooldown",
+        );
     }
 
     let mut last_error_resp: Option<Response> = None;
 
-    for (attempt_idx, cand) in ordered.iter().enumerate() {
+    for (attempt_idx, (cand, key)) in ordered.iter().enumerate() {
         let failover_used = cand.is_failover || attempt_idx > 0;
-        let send_body = match serialize_for_candidate(&parsed, &cand.model) {
+        let send_body = match serialize_for_candidate(&parsed, &cand.deployment.model) {
             Ok(b) => b,
             Err(_) => body.clone(),
         };
 
-        let upstream_resp = match state
-            .http_client
-            .post(&cand.url)
-            .timeout(state.config.chat_timeout)
+        let mut request = state.http_client.post(&cand.url).timeout(plan.timeout);
+        for (name, value) in &cand.headers {
+            request = request.header(name, value);
+        }
+        let upstream_resp = match request
             .header(header::AUTHORIZATION, format!("Bearer {}", cand.api_key))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, accept_val)
@@ -159,16 +217,17 @@ pub async fn handle_chat_completions(
             .send()
             .await
         {
-            Ok(r) => r,
+            Ok(response) => response,
             Err(err) => {
                 state
                     .metrics
                     .upstream_errors
                     .fetch_add(1, Ordering::Relaxed);
-                state.circuits.record_failure(cand.name);
+                state.circuits.record_failure(key);
                 eprintln!(
-                    "voice-gateway chat upstream error upstream={} device={} purpose={} model={}: {err}",
-                    cand.name, device.device_id, purpose, cand.model
+                    "voice-gateway chat upstream error deployment={key} device={} purpose={purpose}: {}",
+                    device.device_id,
+                    err.without_url()
                 );
                 last_error_resp = Some(json_error(
                     StatusCode::BAD_GATEWAY,
@@ -179,48 +238,28 @@ pub async fn handle_chat_completions(
             }
         };
 
-        let status = StatusCode::from_u16(upstream_resp.status().as_u16())
-            .unwrap_or(StatusCode::BAD_GATEWAY);
-        let has_more = attempt_idx + 1 < ordered.len();
-
-        // Failover on 5xx, 429, or primary model-unavailable (403/404) when a backup candidate exists.
-        if should_failover(status, has_more) {
+        let status = upstream_resp.status();
+        let retry = plan.retries(status);
+        let failure = if declarative {
+            retry
+        } else {
+            status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+        };
+        if failure {
             state
                 .metrics
                 .upstream_errors
                 .fetch_add(1, Ordering::Relaxed);
-            if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-                state.circuits.record_failure(cand.name);
-            }
-            eprintln!(
-                "voice-gateway failover triggered upstream={} status={} device={} model={}",
-                cand.name,
-                status.as_u16(),
-                device.device_id,
-                cand.model
-            );
-            let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
-            last_error_resp = Some(
-                Response::builder()
-                    .status(status)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(err_bytes))
-                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
-            );
-            continue;
+            state.circuits.record_failure(key);
         }
-
-        if status.is_success() {
-            state.circuits.record_success(cand.name);
-            if failover_used {
-                state.metrics.chat_failovers.fetch_add(1, Ordering::Relaxed);
+        if retry && attempt_idx + 1 < ordered.len() {
+            if !failure {
+                state
+                    .metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
             }
-        } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-            state
-                .metrics
-                .upstream_errors
-                .fetch_add(1, Ordering::Relaxed);
-            state.circuits.record_failure(cand.name);
+            continue;
         }
 
         let content_type = upstream_resp
@@ -239,26 +278,69 @@ pub async fn handle_chat_completions(
             .status(status)
             .header(header::CONTENT_TYPE, content_type)
             .header("x-doso-gateway", "voice-v2")
-            .header("x-doso-upstream", cand.name);
+            .header("x-doso-upstream", cand.upstream());
         if !turn_id.is_empty()
             && let Ok(val) = HeaderValue::from_str(&turn_id)
         {
             builder = builder.header("x-turn-id", val);
         }
-        if failover_used {
+        if status.is_success() {
+            for (name, value) in [
+                ("x-doso-provider", cand.deployment.provider.as_str()),
+                ("x-doso-model", cand.deployment.model.as_str()),
+                ("x-doso-route-purpose", purpose.as_str()),
+            ] {
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    builder = builder.header(name, value);
+                }
+            }
+        }
+        if declarative || !failover_used {
+            builder = builder.header(
+                "x-doso-failover",
+                if failover_used { "true" } else { "false" },
+            );
+        } else {
             builder = builder.header("x-doso-failover", "1");
         }
 
+        let record_success = || {
+            if status.is_success() {
+                state.circuits.record_success(key);
+                if failover_used {
+                    state.metrics.chat_failovers.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+
         if !stream_requested {
-            let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+            let resp_bytes = match upstream_resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    if !failure {
+                        state
+                            .metrics
+                            .upstream_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        state.circuits.record_failure(key);
+                    }
+                    last_error_resp = Some(json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_unreachable",
+                        "failed to read upstream LLM response",
+                    ));
+                    continue;
+                }
+            };
+            record_success();
             let (pt, cached_t, ct, tt) = extract_usage_from_json(&resp_bytes);
             let duration_ms = started.elapsed().as_millis() as u64;
             state.metering.record_chat(
                 &device.device_id,
                 &turn_id,
-                &purpose,
-                cand.name,
-                &cand.model,
+                purpose,
+                cand.upstream(),
+                &cand.deployment.model,
                 status.as_u16(),
                 Some(duration_ms),
                 duration_ms,
@@ -275,14 +357,15 @@ pub async fn handle_chat_completions(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
 
+        record_success();
         // Zero-buffering SSE pass-through with background usage & TTFT tap.
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         let state_bg = Arc::clone(&state);
         let device_id = device.device_id.clone();
         let turn_id_bg = turn_id.clone();
         let purpose_bg = purpose.clone();
-        let upstream_name = cand.name;
-        let model_bg = cand.model.clone();
+        let upstream_name = cand.upstream().to_owned();
+        let model_bg = cand.deployment.model.clone();
         let status_u16 = status.as_u16();
 
         tokio::spawn(async move {
@@ -326,7 +409,7 @@ pub async fn handle_chat_completions(
                 &device_id,
                 &turn_id_bg,
                 &purpose_bg,
-                upstream_name,
+                &upstream_name,
                 &model_bg,
                 status_u16,
                 ttft_ms,
@@ -361,99 +444,187 @@ pub async fn handle_chat_completions(
     })
 }
 
-fn build_candidates(state: &AppState, model: &str) -> Vec<ChatCandidate> {
-    let mut out = Vec::new();
-    let lower = model.to_ascii_lowercase();
-    let wants_moonshot = lower.contains("kimi") || lower.contains("moonshot");
-
-    if wants_moonshot {
-        if let Some(key) = &state.config.moonshot_api_key {
-            out.push(ChatCandidate {
-                name: "moonshot",
-                url: state.config.moonshot_url.clone(),
-                api_key: key.clone(),
-                model: model.to_string(),
-                is_failover: false,
+fn configured_route(
+    policy: &RoutePolicy,
+    purpose: Option<&str>,
+    model: &str,
+    default_timeout: Duration,
+) -> Option<ChatRoute> {
+    let route = policy
+        .routes
+        .get_key_value(purpose.unwrap_or("chat"))
+        .or_else(|| policy.routes.get_key_value("default"));
+    let mut plan = ChatRoute {
+        purpose: route
+            .map_or(purpose.unwrap_or("chat"), |(name, _)| name.as_str())
+            .to_owned(),
+        timeout: route
+            .and_then(|(_, route)| route.timeout_ms)
+            .map(Duration::from_millis)
+            .unwrap_or(default_timeout),
+        retry_on: Some(
+            route.map_or_else(crate::model_router::default_retry_statuses, |(_, route)| {
+                route.retry_on_statuses.clone()
+            }),
+        ),
+        candidates: Vec::new(),
+    };
+    let mut add = |deployment: &Deployment, is_failover: bool| {
+        let provider = &policy.providers[&deployment.provider];
+        if let Some(key) = provider.api_key() {
+            plan.candidates.push(ChatCandidate {
+                deployment: deployment.clone(),
+                upstream_label: None,
+                url: provider.base_url.clone(),
+                api_key: key,
+                headers: provider.default_headers.clone(),
+                is_failover,
             });
         }
-        if let Some(key) = &state.config.dashscope_api_key {
-            let fb_model = state
-                .config
-                .dashscope_fallback_model
-                .clone()
-                .unwrap_or_else(|| "qwen-flash".to_string());
-            out.push(ChatCandidate {
-                name: "dashscope",
-                url: state.config.dashscope_url.clone(),
-                api_key: key.clone(),
-                model: fb_model,
-                is_failover: true,
-            });
-        }
-    } else {
-        if let Some(key) = &state.config.dashscope_api_key {
-            out.push(ChatCandidate {
-                name: "dashscope",
-                url: state.config.dashscope_url.clone(),
-                api_key: key.clone(),
-                model: model.to_string(),
-                is_failover: false,
-            });
-            if let Some(fb_model) = &state.config.dashscope_fallback_model
-                && !fb_model.eq_ignore_ascii_case(model)
-            {
-                out.push(ChatCandidate {
-                    name: "dashscope-fallback",
-                    url: state.config.dashscope_url.clone(),
-                    api_key: key.clone(),
-                    model: fb_model.clone(),
-                    is_failover: true,
-                });
+    };
+    if purpose.is_none()
+        && let Some(alias) = policy.model_aliases.get(model)
+    {
+        match alias {
+            ModelAlias::Deployment(d) => add(d, false),
+            ModelAlias::Model(model) => {
+                // Prefer a same-name deployment in this route before searching other routes.
+                let matching = route
+                    .into_iter()
+                    .flat_map(|(_, r)| &r.chain)
+                    .chain(policy.routes.values().flat_map(|r| &r.chain))
+                    .find(|d| &d.model == model);
+                if let Some(deployment) = matching {
+                    add(deployment, false);
+                } else {
+                    let first = route?.1.chain.first()?;
+                    add(
+                        &Deployment {
+                            provider: first.provider.clone(),
+                            model: model.clone(),
+                        },
+                        false,
+                    );
+                }
             }
         }
-        if let Some(key) = &state.config.moonshot_api_key {
-            out.push(ChatCandidate {
-                name: "moonshot",
-                url: state.config.moonshot_url.clone(),
-                api_key: key.clone(),
-                model: state
-                    .config
-                    .fallback_chat_model
-                    .clone()
-                    .unwrap_or_else(|| "moonshot-v1-8k".to_string()),
-                is_failover: !out.is_empty(),
-            });
+    } else {
+        for (index, deployment) in route?.1.chain.iter().enumerate() {
+            add(deployment, index != 0);
         }
     }
-
-    if let (Some(url), Some(key)) = (
-        &state.config.fallback_chat_url,
-        &state.config.fallback_chat_api_key,
-    ) {
-        out.push(ChatCandidate {
-            name: "custom-fallback",
-            url: url.clone(),
-            api_key: key.clone(),
-            model: state
-                .config
-                .fallback_chat_model
-                .clone()
-                .unwrap_or_else(|| model.to_string()),
-            is_failover: !out.is_empty(),
-        });
-    }
-
-    out
+    Some(plan)
 }
 
-fn should_failover(status: StatusCode, has_more: bool) -> bool {
-    if !has_more {
-        return false;
+fn legacy_candidates(config: &VoiceGatewayConfig, model: &str) -> Vec<ChatCandidate> {
+    let mut out = Vec::new();
+    let mut add = |provider: &str,
+                   label: Option<&'static str>,
+                   url: &str,
+                   key: Option<&String>,
+                   model: &str,
+                   fallback: bool| {
+        if let Some(key) = key {
+            out.push(ChatCandidate {
+                deployment: Deployment {
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                },
+                upstream_label: label,
+                url: url.to_owned(),
+                api_key: key.clone(),
+                headers: BTreeMap::new(),
+                is_failover: fallback || !out.is_empty(),
+            });
+        }
+    };
+    let lower = model.to_ascii_lowercase();
+    let moonshot = lower.contains("kimi") || lower.contains("moonshot");
+    let deepseek = lower.contains("deepseek");
+    let dashscope_fallback = config.dashscope_fallback_model.as_deref();
+    if deepseek {
+        add(
+            "deepseek",
+            None,
+            &config.deepseek_url,
+            config.deepseek_api_key.as_ref(),
+            model,
+            false,
+        );
     }
-    status.is_server_error()
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || status == StatusCode::NOT_FOUND
-        || status == StatusCode::FORBIDDEN
+    if moonshot {
+        add(
+            "moonshot",
+            None,
+            &config.moonshot_url,
+            config.moonshot_api_key.as_ref(),
+            model,
+            false,
+        );
+    }
+    if moonshot || deepseek {
+        add(
+            "dashscope",
+            None,
+            &config.dashscope_url,
+            config.dashscope_api_key.as_ref(),
+            dashscope_fallback.unwrap_or("qwen-flash"),
+            true,
+        );
+    } else {
+        add(
+            "dashscope",
+            None,
+            &config.dashscope_url,
+            config.dashscope_api_key.as_ref(),
+            model,
+            false,
+        );
+        if let Some(fallback) = dashscope_fallback.filter(|f| !f.eq_ignore_ascii_case(model)) {
+            add(
+                "dashscope",
+                Some("dashscope-fallback"),
+                &config.dashscope_url,
+                config.dashscope_api_key.as_ref(),
+                fallback,
+                true,
+            );
+        }
+    }
+    if !moonshot {
+        add(
+            "moonshot",
+            None,
+            &config.moonshot_url,
+            config.moonshot_api_key.as_ref(),
+            config
+                .fallback_chat_model
+                .as_deref()
+                .unwrap_or("kimi-k3.1-pro-highspeed"),
+            false,
+        );
+    }
+    if let Some(url) = &config.fallback_chat_url {
+        add(
+            "custom-fallback",
+            None,
+            url,
+            config.fallback_chat_api_key.as_ref(),
+            config.fallback_chat_model.as_deref().unwrap_or(model),
+            false,
+        );
+    }
+    if !deepseek {
+        add(
+            "deepseek",
+            None,
+            &config.deepseek_url,
+            config.deepseek_api_key.as_ref(),
+            "deepseek-flash",
+            false,
+        );
+    }
+    out
 }
 
 fn serialize_for_candidate(base: &Value, model: &str) -> Result<Bytes, serde_json::Error> {

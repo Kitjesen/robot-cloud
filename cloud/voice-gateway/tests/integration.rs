@@ -254,6 +254,9 @@ fn test_config(
         admin_token: None,
         state_dir,
         remote_config_path,
+        routes_path: None,
+        deepseek_api_key: None,
+        deepseek_url: format!("{up_http}/deepseek/chat/completions"),
         dashscope_url: format!("{up_http}/dashscope/chat/completions"),
         dashscope_api_key: Some("vendor-dashscope-secret".to_string()),
         dashscope_fallback_model: Some("qwen-flash".to_string()),
@@ -1403,4 +1406,427 @@ async fn admin_remote_config_crud_live_reload_device_tenant_and_rollback() {
     assert_eq!(final_get["snapshots"].as_array().unwrap().len(), 20);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+mod model_routing {
+    use super::*;
+    use axum::extract::Path;
+    use reqwest::Method;
+
+    const ADMIN: &str = "test-route-admin";
+
+    struct Fixture {
+        gateway: String,
+        client: reqwest::Client,
+        dir: std::path::PathBuf,
+        policy: Value,
+        attempts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fixture {
+        async fn start(outcomes: &[(&'static str, StatusCode, Duration)]) -> Self {
+            let outcomes: HashMap<_, _> = outcomes
+                .iter()
+                .map(|&(model, status, delay)| (model, (status, delay)))
+                .collect();
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&attempts);
+            let upstreams = Router::new().route(
+                "/{provider}/chat/completions",
+                post(move |Path(provider): Path<String>, headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let captured = Arc::clone(&captured);
+                    let model = body["model"].as_str().unwrap().to_owned();
+                    let (status, delay) = outcomes.get(model.as_str()).copied()
+                        .unwrap_or((StatusCode::OK, Duration::ZERO));
+                    async move {
+                        captured.lock().await.push(format!("{provider}:{model}"));
+                        assert_eq!(headers[header::AUTHORIZATION], concat!("Bearer ", env!("CARGO_PKG_NAME")));
+                        assert_eq!(headers["x-test-provider"], provider);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        if status.is_success() && body["stream"] == true {
+                            assert_eq!(body["stream_options"]["include_usage"], true);
+                            return (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                "data: {\"choices\":[],\"usage\":{\"total_tokens\":17}}\n\ndata: [DONE]\n\n",
+                            ).into_response();
+                        }
+                        (status, axum::Json(json!({"model":model}))).into_response()
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, upstreams).await.unwrap() });
+
+            // Exercise the shipped chains against separate local provider endpoints.
+            let mut policy: Value =
+                serde_json::from_str(include_str!("../config/model-routes.example.json")).unwrap();
+            for (name, provider) in policy["providers"].as_object_mut().unwrap() {
+                provider["base_url"] = json!(format!("http://{addr}/{name}/chat/completions"));
+                // Cargo exports this non-secret value in the test process. No shared env mutation.
+                provider["api_key_env"] = json!("CARGO_PKG_NAME");
+                provider["default_headers"] = json!({"x-test-provider": name});
+            }
+            let dir = std::env::temp_dir().join(format!("doso-routes-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let routes_path = dir.join("routes.json");
+            std::fs::write(&routes_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+            let mut config =
+                test_config(&format!("http://{addr}"), "", None, Some(dir.clone()), None);
+            config.routes_path = Some(routes_path);
+            config.shared_token = Some("device-token".into());
+            config.admin_token = Some(ADMIN.into());
+            config.cb_failure_threshold = 1;
+            let (gateway, _, _) = spawn_gateway(config).await;
+            Self {
+                gateway,
+                client: reqwest::Client::new(),
+                dir,
+                policy,
+                attempts,
+            }
+        }
+
+        fn admin(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+            self.client
+                .request(method, format!("{}{path}", self.gateway))
+                .bearer_auth(ADMIN)
+        }
+
+        async fn chat(&self, purpose: &str, model: &str, stream: bool) -> reqwest::Response {
+            let mut req = self
+                .client
+                .post(format!("{}/voice/v1/chat/completions", self.gateway))
+                .bearer_auth("device-token")
+                .header("X-Device-Id", "route-test-dog");
+            if !purpose.is_empty() {
+                req = req.header("X-Voice-Purpose", purpose);
+            }
+            req.json(&json!({"model": model, "stream": stream, "messages":[{"role":"user","content":"test"}]}))
+                .send()
+                .await
+                .unwrap()
+        }
+
+        async fn check_attempts(&self, expected: &[&str]) {
+            let mut actual = self.attempts.lock().await;
+            assert_eq!(actual.as_slice(), expected);
+            actual.clear();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn check_headers(
+        response: &reqwest::Response,
+        purpose: &str,
+        provider: &str,
+        model: &str,
+        failover: bool,
+    ) {
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers["x-doso-route-purpose"], purpose);
+        assert_eq!(headers["x-doso-provider"], provider);
+        assert_eq!(headers["x-doso-model"], model);
+        assert_eq!(
+            headers["x-doso-failover"],
+            if failover { "true" } else { "false" }
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_chat_fails_over_within_chain_and_meters_stream() {
+        let fixture = Fixture::start(&[
+            ("qwen3.8-flash", StatusCode::REQUEST_TIMEOUT, Duration::ZERO),
+            (
+                "qwen3.5-flash",
+                StatusCode::TOO_MANY_REQUESTS,
+                Duration::ZERO,
+            ),
+        ])
+        .await;
+        let response = fixture.chat("chat", "", true).await;
+        check_headers(&response, "chat", "deepseek", "deepseek-flash", true);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        assert!(response.text().await.unwrap().ends_with("data: [DONE]\n\n"));
+        fixture
+            .check_attempts(&[
+                "dashscope:qwen3.8-flash",
+                "dashscope:qwen3.5-flash",
+                "deepseek:deepseek-flash",
+            ])
+            .await;
+        let metrics = fixture
+            .client
+            .get(format!("{}/metrics/prom", fixture.gateway))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics.contains("doso_voice_daily_tokens_total 17\n"));
+    }
+
+    #[tokio::test]
+    async fn smart_failover_opens_only_failed_deployments() {
+        let fixture = Fixture::start(&[
+            (
+                "kimi-k3.1-pro",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Duration::ZERO,
+            ),
+            ("qwen4-max", StatusCode::TOO_MANY_REQUESTS, Duration::ZERO),
+        ])
+        .await;
+        let response = fixture.chat("nav_plan", "qwen3.8-flash", false).await;
+        check_headers(&response, "nav_plan", "dashscope", "qwen3.8-max", true);
+        fixture
+            .check_attempts(&[
+                "moonshot:kimi-k3.1-pro",
+                "dashscope:qwen4-max",
+                "dashscope:qwen3.8-max",
+            ])
+            .await;
+        let response = fixture.chat("nav_plan", "", false).await;
+        check_headers(&response, "nav_plan", "dashscope", "qwen3.8-max", true);
+        fixture.check_attempts(&["dashscope:qwen3.8-max"]).await;
+
+        let response = fixture.chat("chat", "", false).await;
+        check_headers(&response, "chat", "dashscope", "qwen3.8-flash", false);
+        fixture.check_attempts(&["dashscope:qwen3.8-flash"]).await;
+        let view: Value = fixture
+            .admin(Method::GET, "/admin/v1/routes")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(view["circuits"]["dashscope:qwen4-max"]["state"], "open");
+        assert_eq!(
+            view["circuits"]["dashscope:qwen3.8-flash"]["state"],
+            "closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_admin_put_and_rollback_change_next_chat() {
+        let fixture = Fixture::start(&[]).await;
+        let view: Value = fixture
+            .admin(Method::GET, "/voice/admin/v1/routes")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            view["policy"]["routes"]["chat"]["chain"],
+            fixture.policy["routes"]["chat"]["chain"]
+        );
+        assert_eq!(view["snapshots"], json!([]));
+        assert_eq!(view["providers"]["dashscope"], true);
+        assert!(!view.to_string().contains(env!("CARGO_PKG_NAME")));
+        assert_eq!(
+            fixture
+                .client
+                .get(format!("{}/admin/v1/routes", fixture.gateway))
+                .bearer_auth("device-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let response = fixture.chat("chat", "", false).await;
+        check_headers(&response, "chat", "dashscope", "qwen3.8-flash", false);
+        let mut policy = fixture.policy.clone();
+        policy["routes"]["chat"]["chain"] =
+            json!([{"provider":"deepseek","model":"reloaded-chat"}]);
+        policy["providers"]["standby"] = json!({
+            "base_url": policy["providers"]["deepseek"]["base_url"],
+            "api_key_env": format!("DOSO_TEST_MISSING_{:X}", uuid::Uuid::new_v4().simple()),
+        });
+        let mut invalid = policy.clone();
+        invalid["providers"]["deepseek"]["api_key"] = json!("invalid-inline-credential");
+        let bad = fixture
+            .admin(Method::PUT, "/voice/admin/v1/routes")
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let oversized = fixture
+            .admin(Method::PUT, "/voice/admin/v1/routes")
+            .body(" ".repeat(256 * 1024 + 1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let put = fixture
+            .admin(Method::PUT, "/voice/admin/v1/routes")
+            .json(&policy)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let response = fixture.chat("chat", "", false).await;
+        check_headers(&response, "chat", "deepseek", "reloaded-chat", false);
+        let view: Value = fixture
+            .admin(Method::GET, "/admin/v1/routes")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(view["providers"]["standby"], false);
+        let snapshots = view["snapshots"].as_array().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let path = fixture
+            .dir
+            .join("model-routes-history")
+            .join(snapshots[0].as_str().unwrap());
+        let snapshot: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(snapshot, fixture.policy);
+
+        let rollback = fixture
+            .admin(Method::POST, "/voice/admin/v1/routes/rollback")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rollback.status(), StatusCode::OK);
+        let response = fixture.chat("chat", "", false).await;
+        check_headers(&response, "chat", "dashscope", "qwen3.8-flash", false);
+        fixture
+            .check_attempts(&[
+                "dashscope:qwen3.8-flash",
+                "deepseek:reloaded-chat",
+                "dashscope:qwen3.8-flash",
+            ])
+            .await;
+    }
+
+    #[tokio::test]
+    async fn routes_apply_timeout_and_status_overrides() {
+        let fixture = Fixture::start(&[
+            ("slow", StatusCode::OK, Duration::from_secs(3)),
+            ("busy", StatusCode::SERVICE_UNAVAILABLE, Duration::ZERO),
+            ("conflict", StatusCode::CONFLICT, Duration::ZERO),
+        ])
+        .await;
+        let mut policy = fixture.policy.clone();
+        for primary in ["slow", "busy", "conflict"] {
+            policy["routes"][primary] = json!({
+                "timeout_ms": 600, "retry_on_statuses": [409],
+                "chain": [{"provider":"dashscope","model":primary},{"provider":"deepseek","model":"backup"}]
+            });
+        }
+        let put = fixture
+            .admin(Method::PUT, "/admin/v1/routes")
+            .json(&policy)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        for purpose in ["slow", "conflict"] {
+            let response = fixture.chat(purpose, "", false).await;
+            check_headers(&response, purpose, "deepseek", "backup", true);
+            fixture
+                .check_attempts(&[&format!("dashscope:{purpose}"), "deepseek:backup"])
+                .await;
+        }
+        assert_eq!(
+            fixture.chat("busy", "", false).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        fixture.check_attempts(&["dashscope:busy"]).await;
+    }
+
+    #[tokio::test]
+    async fn aliases_without_purpose_and_explicit_route_precedence() {
+        let fixture = Fixture::start(&[]).await;
+        let mut policy = fixture.policy.clone();
+        policy["model_aliases"] = json!({
+            "direct": {"provider": "deepseek", "model": "direct-model"},
+            "by-name": "kimi-k3.1-pro",
+            "new-name": "new-model"
+        });
+        policy["routes"]["default"] = json!({
+            "chain": [{"provider": "deepseek", "model": "catch-all"}]
+        });
+        let put = fixture
+            .admin(Method::PUT, "/admin/v1/routes")
+            .json(&policy)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        for (purpose, alias, selected_route, provider, model) in [
+            ("", "direct", "chat", "deepseek", "direct-model"),
+            ("", "by-name", "chat", "moonshot", "kimi-k3.1-pro"),
+            ("", "new-name", "chat", "dashscope", "new-model"),
+            (
+                "nav_plan",
+                "direct",
+                "nav_plan",
+                "moonshot",
+                "kimi-k3.1-pro",
+            ),
+            ("unknown", "direct", "default", "deepseek", "catch-all"),
+        ] {
+            let response = fixture.chat(purpose, alias, false).await;
+            check_headers(&response, selected_route, provider, model, false);
+            fixture
+                .check_attempts(&[&format!("{provider}:{model}")])
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn route_admin_requires_token_and_file_setting() {
+        let path =
+            std::env::temp_dir().join(format!("doso-routes-off-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, include_bytes!("../config/model-routes.example.json")).unwrap();
+        let client = reqwest::Client::new();
+        for token in [None, Some(ADMIN.into())] {
+            let disabled = token.is_none();
+            let mut config = test_config("", "", None, None, None);
+            config.admin_token = token;
+            config.routes_path = disabled.then(|| path.clone());
+            let (gateway, _, _) = spawn_gateway(config).await;
+            for (method, path) in [
+                (Method::GET, "/voice/admin/v1/routes"),
+                (Method::PUT, "/admin/v1/routes"),
+                (Method::POST, "/admin/v1/routes/rollback"),
+            ] {
+                let response = client
+                    .request(method, format!("{gateway}{path}"))
+                    .bearer_auth(ADMIN)
+                    .body("{")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                if disabled {
+                    let error: Value = response.json().await.unwrap();
+                    assert_eq!(error["error"]["code"], "admin_api_disabled");
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }
