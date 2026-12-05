@@ -1,0 +1,291 @@
+name: DOSO OTA Agent Release (Universal ARM64)
+
+on:
+  push:
+    tags:
+      - "ota-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. ota-v0.1.1; defaults to current manifest version)"
+        required: false
+        type: string
+      channel:
+        description: "DOSO Cloud OTA channel (auto, stable, qa, dev)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - stable
+          - qa
+          - dev
+      publish_github_release:
+        description: "Create/update GitHub Release with build archives"
+        required: false
+        default: true
+        type: boolean
+      sync_ota:
+        description: "Sync OTA agent archive to DOSO private OSS & Cloud OTA (when secrets configured)"
+        required: false
+        default: true
+        type: boolean
+      auto_rollout:
+        description: "Auto-rollout mode after sync (canary or none)"
+        required: false
+        default: "canary"
+        type: choice
+        options:
+          - canary
+          - none
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag (e.g. ota-v0.1.1 or ota-v0.1.0-qa.42)"
+        required: true
+        type: string
+      channel:
+        description: "DOSO Cloud OTA channel (auto, stable, qa, dev)"
+        required: false
+        default: "auto"
+        type: string
+      publish_github_release:
+        description: "Create/update GitHub Release with build archives"
+        required: false
+        default: true
+        type: boolean
+      sync_ota:
+        description: "Sync OTA agent archive to DOSO private OSS & Cloud OTA (when secrets configured)"
+        required: false
+        default: true
+        type: boolean
+      auto_rollout:
+        description: "Auto-rollout mode after sync (canary or none)"
+        required: false
+        default: "canary"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ota-release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-ota-arm64:
+    runs-on: ubuntu-24.04
+    environment: ota-release
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag, version, and channel
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER="$(python3 -c 'import json; print(json.load(open(".release-please-manifest.json"))["."])')"
+            TAG="ota-v${VER}"
+          fi
+          VERSION="${TAG#ota-}"
+          VERSION="${VERSION#v}"
+          IS_PRERELEASE="false"
+          if [ "${{ inputs.prerelease }}" = "true" ] || [[ "${TAG,,}" =~ -(qa|rc|beta|alpha|pre|dev) ]]; then
+            IS_PRERELEASE="true"
+          fi
+          REQ_CH="${{ inputs.channel || 'auto' }}"
+          if [ "${REQ_CH}" = "auto" ]; then
+            if [[ "${TAG,,}" == *"-dev"* ]]; then
+              CHANNEL="dev"
+            elif [[ "${TAG,,}" =~ -(qa|rc|beta|alpha|pre) ]]; then
+              CHANNEL="qa"
+            else
+              CHANNEL="stable"
+            fi
+          else
+            CHANNEL="${REQ_CH}"
+          fi
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "channel=${CHANNEL}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "OTA release tag=${TAG} version=${VERSION} channel=${CHANNEL} prerelease=${IS_PRERELEASE} commit=${SHORT_SHA}"
+
+      - name: Setup Rust toolchain (aarch64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo registry & targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-ota-arm64-${{ hashFiles('Cargo.lock', 'ota/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-ota-arm64-
+
+      - name: Install zig and cargo-zigbuild
+        shell: bash
+        run: |
+          pip3 install --user --break-system-packages ziglang==0.14.1 || pip3 install --user ziglang==0.14.1
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            cargo install --locked cargo-zigbuild
+          fi
+
+      - name: Run doso-ota & deploy ops tests
+        shell: bash
+        run: |
+          cargo test -p doso-ota -- --test-threads=1
+          python3 -m unittest tools/deploy/test_doso_ota_ops.py
+
+      - name: Cross-compile doso-ota for universal ARM64 (GLIBC 2.31+)
+        shell: bash
+        run: |
+          cargo zigbuild --release --locked \
+            --target aarch64-unknown-linux-gnu.2.31 \
+            -p doso-ota
+
+      - name: Verify AArch64 ELF & GLIBC <= 2.31 compatibility
+        shell: bash
+        run: |
+          python3 - target/aarch64-unknown-linux-gnu/release/doso-ota <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          MAX_GLIBC = (2, 31, 0)
+          bin_path = sys.argv[1]
+          hdr = subprocess.check_output(["readelf", "-h", bin_path], text=True)
+          if "AArch64" not in hdr:
+              raise SystemExit(f"ERROR: {bin_path} is not an AArch64 ELF binary")
+          ver_out = subprocess.check_output(["readelf", "-V", bin_path], text=True)
+          versions = {
+              (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+              for m in re.finditer(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", ver_out)
+          }
+          too_new = sorted(v for v in versions if v > MAX_GLIBC)
+          if too_new:
+              bad = ", ".join(f"GLIBC_{a}.{b}" + (f".{c}" if c else "") for a, b, c in too_new)
+              raise SystemExit(f"ERROR: {bin_path} requires newer glibc symbols: {bad}")
+          print(f"{bin_path}: AArch64 ELF GLIBC <= 2.31 OK")
+          PY
+
+      - name: Stage & package immutable doso-ota archive
+        shell: bash
+        run: |
+          rm -rf staging dist
+          mkdir -p staging/ota/bin dist
+          cp target/aarch64-unknown-linux-gnu/release/doso-ota staging/ota/bin/doso-ota
+          chmod 0755 staging/ota/bin/doso-ota
+          cp ota/doso-ota.service staging/ota/doso-ota.service
+          cp ota/env.example staging/ota/env.example
+          ARCHIVE="dist/doso-ota-${{ steps.meta.outputs.tag }}-linux-arm64.tar.gz"
+          python3 tools/deploy/doso-ota-ops.py package \
+            --type component_release \
+            --component ota \
+            --source-dir staging/ota \
+            --output "${ARCHIVE}"
+          (cd dist && sha256sum doso-ota-*.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: ${{ (github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call') || inputs.publish_github_release != false }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+          COMMIT_SHORT: ${{ steps.meta.outputs.commit }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/doso-ota-*.tar.gz dist/SHA256SUMS.txt --clobber
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              gh release edit "${RELEASE_TAG}" --prerelease
+            else
+              gh release edit "${RELEASE_TAG}" --prerelease=false --latest
+            fi
+          else
+            FLAGS=()
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              FLAGS+=(--prerelease)
+            else
+              FLAGS+=(--latest)
+            fi
+            gh release create "${RELEASE_TAG}" dist/doso-ota-*.tar.gz dist/SHA256SUMS.txt \
+              --target "${TARGET_SHA}" \
+              --title "DOSO OTA Agent ${RELEASE_TAG}" \
+              --notes "Automated DOSO OTA Agent ARM64 release \`${RELEASE_TAG}\` (${COMMIT_SHORT})." \
+              "${FLAGS[@]}"
+          fi
+
+      - name: Sync doso-ota tarball to DOSO Cloud OTA & Private OSS
+        if: ${{ (github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call') || inputs.sync_ota != false }}
+        shell: bash
+        env:
+          DOSO_OTA_CLOUD_URL: ${{ vars.DOSO_OTA_CLOUD_URL || 'https://api.dosorobotics.com/ota' }}
+          DOSO_OSS_BUCKET: ${{ vars.DOSO_OSS_BUCKET || 'doso-ota-prod-shanghai' }}
+          DOSO_OSS_ENDPOINT: ${{ vars.DOSO_OSS_ENDPOINT || 'oss-cn-shanghai.aliyuncs.com' }}
+          DOSO_OSS_ACCESS_KEY_ID: ${{ secrets.DOSO_OSS_ACCESS_KEY_ID }}
+          DOSO_OSS_ACCESS_KEY_SECRET: ${{ secrets.DOSO_OSS_ACCESS_KEY_SECRET }}
+          DOSO_RELEASE_API_TOKEN: ${{ secrets.DOSO_RELEASE_API_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          AUTO_ROLLOUT: ${{ inputs.auto_rollout || 'canary' }}
+        run: |
+          if [ -z "${DOSO_OSS_ACCESS_KEY_ID}" ] || [ -z "${DOSO_OSS_ACCESS_KEY_SECRET}" ] || [ -z "${DOSO_RELEASE_API_TOKEN}" ]; then
+            echo "OTA/OSS secrets not set in ota-release environment; GitHub Release published and Cloud OTA sync skipped."
+            exit 0
+          fi
+          NEXT_SEQ="$(python3 - <<'PY'
+          import json, os, urllib.request
+          url = os.environ["DOSO_OTA_CLOUD_URL"].rstrip("/") + "/v1/releases"
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["DOSO_RELEASE_API_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          max_seq = max((int(r.get("sequence") or 0) for r in data if isinstance(r, dict)), default=200)
+          print(max(max_seq + 1, 201))
+          PY
+          )"
+          ROLLOUT_ARGS=()
+          if [ "${AUTO_ROLLOUT}" = "canary" ]; then
+            ROLLOUT_ARGS=(--rollout-id "ro-${RELEASE_TAG}")
+          fi
+          python3 tools/deploy/doso-ota-ops.py \
+            --base-url "${DOSO_OTA_CLOUD_URL}" \
+            publish \
+            --type component_release \
+            --component ota \
+            --systemd-unit doso-ota.service \
+            --health-url http://127.0.0.1:13147/v1/ota/health \
+            --artifact "dist/doso-ota-${RELEASE_TAG}-linux-arm64.tar.gz" \
+            --release-id "${RELEASE_TAG}" \
+            --version "${RELEASE_VER}" \
+            --sequence "${NEXT_SEQ}" \
+            --channel "${RELEASE_CHANNEL}" \
+            --hardware-revision arm64-universal \
+            --skip-github-release \
+            --overwrite \
+            "${ROLLOUT_ARGS[@]}"
