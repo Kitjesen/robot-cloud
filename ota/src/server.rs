@@ -1,8 +1,9 @@
 use crate::{
     ArtifactType, CloudPollConfig, ComponentHttpHealthCheck, HardwareProbeConfig,
-    HardwareStatusCache, JobOrigin, JobPhase, LiveSafetySummary, ManifestEnvelope, NmcliRunner,
-    SystemHealthCheck, SystemNmcliRunner, Updater, WifiConnectRequest, WifiForgetRequest, cloud,
-    summarize_live_safety, wifi,
+    HardwareStatusCache, HotspotPasswordRequest, HotspotSsidRequest, HotspotStatusResponse,
+    JobOrigin, JobPhase, LiveSafetySummary, ManifestEnvelope, NmcliRunner, SystemHealthCheck,
+    SystemNmcliRunner, Updater, WifiConnectRequest, WifiForgetRequest, WifiStatusResponse, cloud,
+    hotspot, summarize_live_safety, wifi,
 };
 use axum::{
     Json, Router,
@@ -18,6 +19,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -33,6 +35,21 @@ const MAX_JSON_BODY_BYTES: usize = 256 * 1024;
 const MAX_UPLOAD_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_SAFE_WINDOW_POLL_MS: u64 = 2_000;
 const SAFE_WINDOW_MAX_WAIT_SECS: u64 = 600;
+const WIFI_STATE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct CachedWifiSnapshot {
+    fetched_at: Instant,
+    plan: wifi::InterfacePlan,
+    wifi_status: Option<WifiStatusResponse>,
+    hotspot_status: Option<HotspotStatusResponse>,
+}
+
+fn invalidate_wifi_cache(cache: &std::sync::Mutex<Option<CachedWifiSnapshot>>) {
+    if let Ok(mut guard) = cache.lock() {
+        *guard = None;
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServerOptions {
@@ -65,7 +82,11 @@ struct ApiState {
     updater: Arc<Mutex<Updater>>,
     upload_lock: Arc<Mutex<()>>,
     wifi_lock: Arc<Mutex<()>>,
+    wifi_plan_lock: Arc<Mutex<()>>,
+    wifi_cache: Arc<std::sync::Mutex<Option<CachedWifiSnapshot>>>,
     wifi_runner: Arc<dyn NmcliRunner>,
+    hotspot_identity_path: Option<PathBuf>,
+    hotspot_reload_delay: Duration,
     safe_waiter_job: Arc<Mutex<Option<String>>>,
     hardware_cache: Arc<HardwareStatusCache>,
     token: Option<String>,
@@ -213,11 +234,35 @@ fn build_router_with_wifi_runner(
     options: ServerOptions,
     wifi_runner: Arc<dyn NmcliRunner>,
 ) -> Router {
+    build_router_with_wifi_and_hotspot(
+        updater,
+        token,
+        health,
+        options,
+        wifi_runner,
+        None,
+        Duration::from_millis(hotspot::DEFAULT_HOTSPOT_RELOAD_DELAY_MS),
+    )
+}
+
+fn build_router_with_wifi_and_hotspot(
+    updater: Arc<Mutex<Updater>>,
+    token: Option<String>,
+    health: Option<Arc<SystemHealthCheck>>,
+    options: ServerOptions,
+    wifi_runner: Arc<dyn NmcliRunner>,
+    hotspot_identity_path: Option<PathBuf>,
+    hotspot_reload_delay: Duration,
+) -> Router {
     let state = ApiState {
         updater,
         upload_lock: Arc::new(Mutex::new(())),
         wifi_lock: Arc::new(Mutex::new(())),
+        wifi_plan_lock: Arc::new(Mutex::new(())),
+        wifi_cache: Arc::new(std::sync::Mutex::new(None)),
         wifi_runner,
+        hotspot_identity_path,
+        hotspot_reload_delay,
         safe_waiter_job: Arc::new(Mutex::new(None)),
         hardware_cache: Arc::new(HardwareStatusCache::new(HardwareProbeConfig::default())),
         token,
@@ -237,6 +282,9 @@ fn build_router_with_wifi_runner(
         .route("/v1/wifi/scan", get(wifi_scan))
         .route("/v1/wifi/connect", post(wifi_connect))
         .route("/v1/wifi/forget", post(wifi_forget))
+        .route("/v1/hotspot/status", get(hotspot_status))
+        .route("/v1/hotspot/ssid", post(hotspot_ssid))
+        .route("/v1/hotspot/password", post(hotspot_password))
         .route("/v1/ota/jobs", post(start))
         .route("/v1/ota/jobs/{job_id}/download", post(download))
         .route("/v1/ota/jobs/{job_id}/install", post(install))
@@ -395,10 +443,87 @@ async fn hardware_status(State(state): State<ApiState>) -> Response {
     (StatusCode::OK, Json(report)).into_response()
 }
 
-async fn wifi_status(State(state): State<ApiState>) -> Response {
+async fn get_or_refresh_interface_plan(state: &ApiState) -> Result<wifi::InterfacePlan, String> {
+    if let Ok(guard) = state.wifi_cache.lock()
+        && let Some(ref snap) = *guard
+        && snap.fetched_at.elapsed() < WIFI_STATE_CACHE_TTL
+    {
+        return Ok(snap.plan.clone());
+    }
+    let _plan_guard = state.wifi_plan_lock.lock().await;
+    if let Ok(guard) = state.wifi_cache.lock()
+        && let Some(ref snap) = *guard
+        && snap.fetched_at.elapsed() < WIFI_STATE_CACHE_TTL
+    {
+        return Ok(snap.plan.clone());
+    }
     let runner = state.wifi_runner.clone();
-    match tokio::task::spawn_blocking(move || wifi::get_wifi_status(runner.as_ref())).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+    let plan = tokio::task::spawn_blocking(move || wifi::detect_interface_plan(runner.as_ref()))
+        .await
+        .map_err(|e| format!("wifi_plan_join_error: {e}"))?;
+    if let Ok(mut guard) = state.wifi_cache.lock() {
+        *guard = Some(CachedWifiSnapshot {
+            fetched_at: Instant::now(),
+            plan: plan.clone(),
+            wifi_status: None,
+            hotspot_status: None,
+        });
+    }
+    Ok(plan)
+}
+
+async fn wifi_status(State(state): State<ApiState>) -> Response {
+    if let Ok(guard) = state.wifi_cache.lock()
+        && let Some(ref snap) = *guard
+        && snap.fetched_at.elapsed() < WIFI_STATE_CACHE_TTL
+        && let Some(ref report) = snap.wifi_status
+    {
+        return (StatusCode::OK, Json(report.clone())).into_response();
+    }
+    let _plan_guard = state.wifi_plan_lock.lock().await;
+    let cached_plan = if let Ok(guard) = state.wifi_cache.lock()
+        && let Some(ref snap) = *guard
+        && snap.fetched_at.elapsed() < WIFI_STATE_CACHE_TTL
+    {
+        if let Some(ref report) = snap.wifi_status {
+            return (StatusCode::OK, Json(report.clone())).into_response();
+        }
+        Some((
+            snap.fetched_at,
+            snap.plan.clone(),
+            snap.hotspot_status.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let runner = state.wifi_runner.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let (fetched_at, plan, hotspot_status) = match cached_plan {
+            Some((ts, plan, hs)) => (ts, plan, hs),
+            None => (
+                Instant::now(),
+                wifi::detect_interface_plan(runner.as_ref()),
+                None,
+            ),
+        };
+        let report = wifi::build_status_from_plan(runner.as_ref(), &plan);
+        (fetched_at, plan, report, hotspot_status)
+    })
+    .await;
+
+    match outcome {
+        Ok((fetched_at, plan, report, hotspot_status)) => {
+            if let Ok(mut guard) = state.wifi_cache.lock() {
+                *guard = Some(CachedWifiSnapshot {
+                    fetched_at,
+                    plan,
+                    wifi_status: Some(report.clone()),
+                    hotspot_status,
+                });
+            }
+            (StatusCode::OK, Json(report)).into_response()
+        }
         Err(error) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("wifi_status_join_error: {error}"),
@@ -408,8 +533,16 @@ async fn wifi_status(State(state): State<ApiState>) -> Response {
 
 async fn wifi_scan(State(state): State<ApiState>) -> Response {
     let _guard = state.wifi_lock.lock().await;
+    let plan = match get_or_refresh_interface_plan(&state).await {
+        Ok(plan) => plan,
+        Err(msg) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    };
     let runner = state.wifi_runner.clone();
-    match tokio::task::spawn_blocking(move || wifi::scan_wifi_networks(runner.as_ref())).await {
+    match tokio::task::spawn_blocking(move || {
+        wifi::scan_wifi_networks_with_plan(runner.as_ref(), &plan)
+    })
+    .await
+    {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(error) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -434,8 +567,12 @@ async fn wifi_connect(
         )
             .into_response();
     };
+    invalidate_wifi_cache(&state.wifi_cache);
     let runner = state.wifi_runner.clone();
-    match tokio::task::spawn_blocking(move || wifi::connect_wifi(runner.as_ref(), &request)).await {
+    let res =
+        tokio::task::spawn_blocking(move || wifi::connect_wifi(runner.as_ref(), &request)).await;
+    invalidate_wifi_cache(&state.wifi_cache);
+    match res {
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err((code, msg))) => (
             StatusCode::BAD_REQUEST,
@@ -470,8 +607,12 @@ async fn wifi_forget(
         )
             .into_response();
     };
+    invalidate_wifi_cache(&state.wifi_cache);
     let runner = state.wifi_runner.clone();
-    match tokio::task::spawn_blocking(move || wifi::forget_wifi(runner.as_ref(), &request)).await {
+    let res =
+        tokio::task::spawn_blocking(move || wifi::forget_wifi(runner.as_ref(), &request)).await;
+    invalidate_wifi_cache(&state.wifi_cache);
+    match res {
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
         Ok(Err((code, msg))) => {
             let status = if code == "cannot_forget_hotspot" {
@@ -493,6 +634,223 @@ async fn wifi_forget(
         Err(error) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("wifi_forget_join_error: {error}"),
+        ),
+    }
+}
+
+async fn hotspot_status(State(state): State<ApiState>) -> Response {
+    if let Ok(guard) = state.wifi_cache.lock()
+        && let Some(ref snap) = *guard
+        && snap.fetched_at.elapsed() < WIFI_STATE_CACHE_TTL
+        && let Some(ref report) = snap.hotspot_status
+    {
+        return (StatusCode::OK, Json(report.clone())).into_response();
+    }
+    let _plan_guard = state.wifi_plan_lock.lock().await;
+    let cached_plan = if let Ok(guard) = state.wifi_cache.lock()
+        && let Some(ref snap) = *guard
+        && snap.fetched_at.elapsed() < WIFI_STATE_CACHE_TTL
+    {
+        if let Some(ref report) = snap.hotspot_status {
+            return (StatusCode::OK, Json(report.clone())).into_response();
+        }
+        Some((snap.fetched_at, snap.plan.clone(), snap.wifi_status.clone()))
+    } else {
+        None
+    };
+
+    let runner = state.wifi_runner.clone();
+    let identity_path = state
+        .hotspot_identity_path
+        .clone()
+        .unwrap_or_else(hotspot::default_identity_path);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let (fetched_at, plan, wifi_status) = match cached_plan {
+            Some((ts, plan, ws)) => (ts, plan, ws),
+            None => (
+                Instant::now(),
+                wifi::detect_interface_plan(runner.as_ref()),
+                None,
+            ),
+        };
+        let report =
+            hotspot::build_hotspot_status_from_plan(runner.as_ref(), &plan, &identity_path);
+        (fetched_at, plan, wifi_status, report)
+    })
+    .await;
+
+    match outcome {
+        Ok((fetched_at, plan, wifi_status, report)) => {
+            if let Ok(mut guard) = state.wifi_cache.lock() {
+                *guard = Some(CachedWifiSnapshot {
+                    fetched_at,
+                    plan,
+                    wifi_status,
+                    hotspot_status: Some(report.clone()),
+                });
+            }
+            (StatusCode::OK, Json(report)).into_response()
+        }
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("hotspot_status_join_error: {error}"),
+        ),
+    }
+}
+
+async fn hotspot_ssid(
+    State(state): State<ApiState>,
+    Json(request): Json<HotspotSsidRequest>,
+) -> Response {
+    let Ok(_guard) = state.wifi_lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "wifi_operation_in_progress",
+                "errorCode": "wifi_operation_in_progress",
+                "message": "正在配置网络"
+            })),
+        )
+            .into_response();
+    };
+    invalidate_wifi_cache(&state.wifi_cache);
+    let runner = state.wifi_runner.clone();
+    let identity_path = state
+        .hotspot_identity_path
+        .clone()
+        .unwrap_or_else(hotspot::default_identity_path);
+    let avahi_path = hotspot::default_avahi_service_path();
+    let reload_delay = state.hotspot_reload_delay;
+    let reload_delay_ms = reload_delay.as_millis().min(u64::MAX as u128) as u64;
+
+    let res = tokio::task::spawn_blocking(move || {
+        hotspot::update_hotspot_ssid_with_paths(
+            runner.as_ref(),
+            &request,
+            &identity_path,
+            &avahi_path,
+            reload_delay_ms,
+        )
+    })
+    .await;
+    invalidate_wifi_cache(&state.wifi_cache);
+
+    match res {
+        Ok(Ok(outcome)) => {
+            if let Some(conn_name) = outcome.reload_connection {
+                let bg_runner = state.wifi_runner.clone();
+                let bg_lock = state.wifi_lock.clone();
+                let bg_cache = state.wifi_cache.clone();
+                tokio::spawn(async move {
+                    if !reload_delay.is_zero() {
+                        tokio::time::sleep(reload_delay).await;
+                    }
+                    let _reload_guard = bg_lock.lock().await;
+                    invalidate_wifi_cache(&bg_cache);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        hotspot::reload_hotspot_connection(bg_runner.as_ref(), &conn_name)
+                    })
+                    .await;
+                    invalidate_wifi_cache(&bg_cache);
+                });
+            }
+            (StatusCode::OK, Json(outcome.response)).into_response()
+        }
+        Ok(Err((code, msg))) => {
+            let status = if code == "hotspot_ssid_conflicts_wifi" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(json!({
+                    "ok": false,
+                    "error": code,
+                    "errorCode": code,
+                    "message": msg
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("hotspot_ssid_join_error: {error}"),
+        ),
+    }
+}
+
+async fn hotspot_password(
+    State(state): State<ApiState>,
+    Json(request): Json<HotspotPasswordRequest>,
+) -> Response {
+    let Ok(_guard) = state.wifi_lock.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "wifi_operation_in_progress",
+                "errorCode": "wifi_operation_in_progress",
+                "message": "正在配置网络"
+            })),
+        )
+            .into_response();
+    };
+    invalidate_wifi_cache(&state.wifi_cache);
+    let runner = state.wifi_runner.clone();
+    let identity_path = state
+        .hotspot_identity_path
+        .clone()
+        .unwrap_or_else(hotspot::default_identity_path);
+    let reload_delay = state.hotspot_reload_delay;
+    let reload_delay_ms = reload_delay.as_millis().min(u64::MAX as u128) as u64;
+
+    let res = tokio::task::spawn_blocking(move || {
+        hotspot::update_hotspot_password_with_identity(
+            runner.as_ref(),
+            &request,
+            &identity_path,
+            reload_delay_ms,
+        )
+    })
+    .await;
+    invalidate_wifi_cache(&state.wifi_cache);
+
+    match res {
+        Ok(Ok(outcome)) => {
+            if let Some(conn_name) = outcome.reload_connection {
+                let bg_runner = state.wifi_runner.clone();
+                let bg_lock = state.wifi_lock.clone();
+                let bg_cache = state.wifi_cache.clone();
+                tokio::spawn(async move {
+                    if !reload_delay.is_zero() {
+                        tokio::time::sleep(reload_delay).await;
+                    }
+                    let _reload_guard = bg_lock.lock().await;
+                    invalidate_wifi_cache(&bg_cache);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        hotspot::reload_hotspot_connection(bg_runner.as_ref(), &conn_name)
+                    })
+                    .await;
+                    invalidate_wifi_cache(&bg_cache);
+                });
+            }
+            (StatusCode::OK, Json(outcome.response)).into_response()
+        }
+        Ok(Err((code, msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": code,
+                "errorCode": code,
+                "message": msg
+            })),
+        )
+            .into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("hotspot_password_join_error: {error}"),
         ),
     }
 }
@@ -2330,7 +2688,477 @@ mod tests {
         assert_eq!(st["boardProfile"]["systemSlotBackend"], "rauc");
         assert_eq!(st["systemSlot"]["backend"], "rauc");
         assert_eq!(st["systemSlot"]["osAbSupported"], true);
+        srv.abort();
+    }
 
+    struct TrackingHotspotNmcli {
+        ssid: std::sync::Mutex<String>,
+        psk: std::sync::Mutex<String>,
+        reloaded: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TrackingHotspotNmcli {
+        fn new(initial_psk: &str) -> Self {
+            Self {
+                ssid: std::sync::Mutex::new("DOSO-K8M4X9".to_string()),
+                psk: std::sync::Mutex::new(initial_psk.to_string()),
+                reloaded: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl NmcliRunner for TrackingHotspotNmcli {
+        fn run(&self, args: &[&str]) -> std::io::Result<crate::CmdOutput> {
+            let ok = |stdout: &str| {
+                Ok(crate::CmdOutput {
+                    success: true,
+                    stdout: stdout.to_string(),
+                    stderr: String::new(),
+                })
+            };
+            if args.starts_with(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"]) {
+                return ok("wlan0:wifi:connected:Office-5G\nwlan1:wifi:connected:DOSO-Hotspot\n");
+            }
+            if args.starts_with(&["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"]) {
+                return ok("Office-5G:802-11-wireless:wlan0\nDOSO-Hotspot:802-11-wireless:wlan1\n");
+            }
+            if args.starts_with(&[
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "Office-5G",
+            ]) {
+                return ok("Office-5G\ninfrastructure\nauto\n\n");
+            }
+            if args.starts_with(&[
+                "-g",
+                "802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "DOSO-Hotspot",
+            ]) {
+                let ssid = self.ssid.lock().unwrap().clone();
+                return ok(&format!("{ssid}\nap\nshared\n192.168.50.1/24\n"));
+            }
+            if args.starts_with(&[
+                "-g",
+                "802-11-wireless.band,802-11-wireless.channel,802-11-wireless-security.key-mgmt,ipv4.addresses",
+                "con",
+                "show",
+                "id",
+                "DOSO-Hotspot",
+            ]) {
+                return ok("a\n149\nwpa-psk\n192.168.50.1/24\n");
+            }
+            if args.starts_with(&["-g", "IP4.ADDRESS", "dev", "show", "wlan1"]) {
+                return ok("192.168.50.1/24\n");
+            }
+            if args.starts_with(&[
+                "-s",
+                "-g",
+                "802-11-wireless-security.psk",
+                "con",
+                "show",
+                "id",
+                "DOSO-Hotspot",
+            ]) {
+                let psk = self.psk.lock().unwrap().clone();
+                return ok(&format!("{psk}\n"));
+            }
+            if args.starts_with(&["con", "modify", "id", "DOSO-Hotspot"]) {
+                if let Some(pos) = args
+                    .iter()
+                    .position(|a| *a == "802-11-wireless-security.psk")
+                    && let Some(val) = args.get(pos + 1)
+                {
+                    *self.psk.lock().unwrap() = (*val).to_string();
+                }
+                if let Some(pos) = args.iter().position(|a| *a == "802-11-wireless.ssid")
+                    && let Some(val) = args.get(pos + 1)
+                {
+                    *self.ssid.lock().unwrap() = (*val).to_string();
+                }
+                return ok("");
+            }
+            if args.starts_with(&["con", "up", "id", "DOSO-Hotspot"]) {
+                self.reloaded
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return ok("Connection successfully activated\n");
+            }
+            ok("")
+        }
+    }
+
+    #[tokio::test]
+    async fn hotspot_routes_support_status_password_update_deferred_reload_and_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_file = dir.path().join("hotspot-identity.env");
+        let key = SigningKey::from_bytes(&[99; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let runner = Arc::new(TrackingHotspotNmcli::new(hotspot::DEFAULT_HOTSPOT_PASSWORD));
+
+        let app_lan = build_router_with_wifi_and_hotspot(
+            updater.clone(),
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                ..ServerOptions::default()
+            },
+            runner.clone(),
+            Some(identity_file.clone()),
+            Duration::from_millis(25),
+        );
+        let listener_lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_lan = listener_lan.local_addr().unwrap();
+        let srv_lan = tokio::spawn(async move {
+            let _ = axum::serve(listener_lan, app_lan).await;
+        });
+
+        let st_resp = client
+            .get(format!("http://{addr_lan}/v1/hotspot/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_text = st_resp.text().await.unwrap();
+        assert!(!st_text.contains(hotspot::DEFAULT_HOTSPOT_PASSWORD));
+        let st: serde_json::Value = serde_json::from_str(&st_text).unwrap();
+        assert_eq!(st["available"], true);
+        assert_eq!(st["active"], true);
+        assert_eq!(st["ssid"], "DOSO-K8M4X9");
+        assert_eq!(st["band"], "5G");
+        assert_eq!(st["channel"], 149);
+        assert_eq!(st["usingDefaultPassword"], true);
+
+        // Short password rejected with 400.
+        let bad_resp = client
+            .post(format!("http://{addr_lan}/v1/hotspot/password"))
+            .json(&json!({ "password": "short" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_body: serde_json::Value = bad_resp.json().await.unwrap();
+        assert_eq!(bad_body["errorCode"], "invalid_hotspot_password");
+
+        // Valid password returns 200 immediately and triggers deferred reload shortly after.
+        let upd_resp = client
+            .post(format!("http://{addr_lan}/v1/hotspot/password"))
+            .json(&json!({ "password": "MyNewDogPass26" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let upd_body: serde_json::Value = upd_resp.json().await.unwrap();
+        assert_eq!(upd_body["ok"], true);
+        assert_eq!(upd_body["usingDefaultPassword"], false);
+        assert_eq!(upd_body["identityPersisted"], true);
+        assert_eq!(upd_body["reloadScheduled"], true);
+        assert_eq!(upd_body["reloadDelayMs"], 25);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(runner.reloaded.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let env_saved = std::fs::read_to_string(&identity_file).unwrap();
+        assert!(env_saved.contains("DOSO_HOTSPOT_PSK=MyNewDogPass26\n"));
+
+        // Reset back to default password.
+        let reset_resp = client
+            .post(format!("http://{addr_lan}/v1/hotspot/password"))
+            .json(&json!({ "resetToDefault": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+        let reset_body: serde_json::Value = reset_resp.json().await.unwrap();
+        assert_eq!(reset_body["usingDefaultPassword"], true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(runner.reloaded.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Invalid hotspot SSID rejected with 400.
+        let bad_ssid = client
+            .post(format!("http://{addr_lan}/v1/hotspot/ssid"))
+            .json(&json!({ "ssid": "dosorobotics" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ssid.status(), StatusCode::BAD_REQUEST);
+        let bad_ssid_body: serde_json::Value = bad_ssid.json().await.unwrap();
+        assert_eq!(bad_ssid_body["errorCode"], "invalid_hotspot_ssid");
+
+        // Valid hotspot SSID rename updates identity env and schedules deferred AP reload.
+        let rename_resp = client
+            .post(format!("http://{addr_lan}/v1/hotspot/ssid"))
+            .json(&json!({ "ssid": "doso-Field01" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rename_resp.status(), StatusCode::OK);
+        let rename_body: serde_json::Value = rename_resp.json().await.unwrap();
+        assert_eq!(rename_body["ok"], true);
+        assert_eq!(rename_body["ssid"], "DOSO-Field01");
+        assert_eq!(rename_body["previousSsid"], "DOSO-K8M4X9");
+        assert_eq!(rename_body["reloadScheduled"], true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(runner.reloaded.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let env_after_rename = std::fs::read_to_string(&identity_file).unwrap();
+        assert!(env_after_rename.contains("DOSO_HOTSPOT_SSID=DOSO-Field01\n"));
+        srv_lan.abort();
+
+        // Auth enforcement when lan_signed_only=false.
+        let app_tok = build_router_with_wifi_and_hotspot(
+            updater,
+            Some("admin-tok".into()),
+            None,
+            ServerOptions {
+                lan_signed_only: false,
+                ..ServerOptions::default()
+            },
+            runner,
+            Some(identity_file),
+            Duration::from_millis(25),
+        );
+        let listener_tok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_tok = listener_tok.local_addr().unwrap();
+        let srv_tok = tokio::spawn(async move {
+            let _ = axum::serve(listener_tok, app_tok).await;
+        });
+        let r_unauth = client
+            .get(format!("http://{addr_tok}/v1/hotspot/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+        let r_post_unauth = client
+            .post(format!("http://{addr_tok}/v1/hotspot/password"))
+            .json(&json!({ "password": "MyNewDogPass26" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_post_unauth.status(), StatusCode::UNAUTHORIZED);
+        let r_ssid_unauth = client
+            .post(format!("http://{addr_tok}/v1/hotspot/ssid"))
+            .json(&json!({ "ssid": "DOSO-Field01" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ssid_unauth.status(), StatusCode::UNAUTHORIZED);
+        srv_tok.abort();
+    }
+
+    #[tokio::test]
+    async fn wifi_cache_and_keyfile_fast_path_coalesce_and_accelerate_status_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_file = dir.path().join("hotspot-identity.env");
+        let nm_dir = dir.path().join("system-connections");
+        std::fs::create_dir_all(&nm_dir).unwrap();
+        std::fs::write(
+            nm_dir.join("DOSO-Hotspot.nmconnection"),
+            "[connection]\nid=DOSO-Hotspot\ntype=wifi\n\n[wifi]\nmode=ap\nssid=DOSO-K8M4X9\nband=a\nchannel=149\n\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=dosorobotics\n\n[ipv4]\nmethod=shared\naddress1=192.168.50.1/24\n",
+        )
+        .unwrap();
+        for i in 0..9 {
+            std::fs::write(
+                nm_dir.join(format!("Lab-{i}.nmconnection")),
+                format!(
+                    "[connection]\nid=Lab-{i}\ntype=wifi\n\n[wifi]\nmode=infrastructure\nssid=Lab-{i}\n\n[ipv4]\nmethod=auto\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        // Baseline: simulated 10-profile nmcli-only cold path (15ms per fork, matching RDK S100P nmcli latency).
+        struct SlowNmcliOnly {
+            fork_delay: Duration,
+            forks: std::sync::atomic::AtomicUsize,
+        }
+        impl NmcliRunner for SlowNmcliOnly {
+            fn run(&self, args: &[&str]) -> std::io::Result<crate::CmdOutput> {
+                self.forks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(self.fork_delay);
+                let ok = |stdout: &str| {
+                    Ok(crate::CmdOutput {
+                        success: true,
+                        stdout: stdout.to_string(),
+                        stderr: String::new(),
+                    })
+                };
+                if args.starts_with(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"])
+                {
+                    return ok("wlan0:wifi:connected:Lab-0\nwlan1:wifi:connected:DOSO-Hotspot\n");
+                }
+                if args.starts_with(&["-t", "-f", "NAME,TYPE,DEVICE", "con", "show"]) {
+                    let mut rows = String::from("DOSO-Hotspot:802-11-wireless:wlan1\n");
+                    for i in 0..9 {
+                        rows.push_str(&format!("Lab-{i}:802-11-wireless:wlan0\n"));
+                    }
+                    return ok(&rows);
+                }
+                if args.contains(
+                    &"802-11-wireless.ssid,802-11-wireless.mode,ipv4.method,ipv4.addresses",
+                ) {
+                    if args.last() == Some(&"DOSO-Hotspot") {
+                        return ok("DOSO-K8M4X9\nap\nshared\n192.168.50.1/24\n");
+                    }
+                    return ok("Lab-0\ninfrastructure\nauto\n\n");
+                }
+                if args.contains(&"802-11-wireless.band,802-11-wireless.channel,802-11-wireless-security.key-mgmt,ipv4.addresses") {
+                    return ok("a\n149\nwpa-psk\n192.168.50.1/24\n");
+                }
+                if args.starts_with(&["-s", "-g", "802-11-wireless-security.psk"]) {
+                    return ok("dosorobotics\n");
+                }
+                if args.starts_with(&["-g", "IP4.ADDRESS", "dev", "show", "wlan0"]) {
+                    return ok("192.168.66.13/24\n");
+                }
+                if args.starts_with(&["-g", "IP4.ADDRESS", "dev", "show", "wlan1"]) {
+                    return ok("192.168.50.1/24\n");
+                }
+                if args.contains(&"wifi") && args.contains(&"list") {
+                    return ok("*:Lab-0:84:WPA2\n");
+                }
+                ok("")
+            }
+        }
+
+        // Optimized: same 15ms nmcli fork cost + keyfile fast-path + server WifiStateCache.
+        struct FastKeyfileNmcli {
+            dir: PathBuf,
+            fork_delay: Duration,
+            forks: std::sync::atomic::AtomicUsize,
+        }
+        impl NmcliRunner for FastKeyfileNmcli {
+            fn run(&self, args: &[&str]) -> std::io::Result<crate::CmdOutput> {
+                self.forks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(self.fork_delay);
+                let ok = |stdout: &str| {
+                    Ok(crate::CmdOutput {
+                        success: true,
+                        stdout: stdout.to_string(),
+                        stderr: String::new(),
+                    })
+                };
+                if args.starts_with(&["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"])
+                {
+                    return ok("wlan0:wifi:connected:Lab-0\nwlan1:wifi:connected:DOSO-Hotspot\n");
+                }
+                if args.starts_with(&["-g", "IP4.ADDRESS", "dev", "show", "wlan0"]) {
+                    return ok("192.168.66.13/24\n");
+                }
+                if args.contains(&"wifi") && args.contains(&"list") {
+                    return ok("*:Lab-0:84:WPA2\n");
+                }
+                panic!("unexpected nmcli fork on keyfile+cache path: {args:?}");
+            }
+            fn nm_connections_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.dir)
+            }
+        }
+
+        let key = SigningKey::from_bytes(&[101; 32]);
+        let updater = make_test_updater(dir.path(), &key);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let slow_runner = Arc::new(SlowNmcliOnly {
+            fork_delay: Duration::from_millis(12),
+            forks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let slow_t0 = Instant::now();
+        let _ = wifi::get_wifi_status(slow_runner.as_ref());
+        let _ = hotspot::get_hotspot_status_with_identity(slow_runner.as_ref(), &identity_file);
+        let slow_elapsed = slow_t0.elapsed();
+        let slow_forks = slow_runner.forks.load(std::sync::atomic::Ordering::SeqCst);
+
+        let fast_runner = Arc::new(FastKeyfileNmcli {
+            dir: nm_dir,
+            fork_delay: Duration::from_millis(12),
+            forks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let app = build_router_with_wifi_and_hotspot(
+            updater,
+            None,
+            None,
+            ServerOptions {
+                lan_signed_only: true,
+                ..ServerOptions::default()
+            },
+            fast_runner.clone(),
+            Some(identity_file),
+            Duration::from_millis(25),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Concurrent initial Promise.all(/v1/wifi/status, /v1/hotspot/status) coalesces onto 1 plan!
+        let (r_w, r_h) = tokio::join!(
+            client.get(format!("http://{addr}/v1/wifi/status")).send(),
+            client
+                .get(format!("http://{addr}/v1/hotspot/status"))
+                .send(),
+        );
+        let rw0 = r_w.unwrap();
+        assert_eq!(rw0.status(), StatusCode::OK);
+        let _ = rw0.bytes().await.unwrap();
+        let rh0 = r_h.unwrap();
+        assert_eq!(rh0.status(), StatusCode::OK);
+        let hs_json: serde_json::Value = rh0.json().await.unwrap();
+        assert_eq!(hs_json["ssid"], "DOSO-K8M4X9");
+        assert_eq!(hs_json["band"], "5G");
+        assert_eq!(hs_json["channel"], 149);
+        assert_eq!(hs_json["usingDefaultPassword"], true);
+        let fast_cold_forks = fast_runner.forks.load(std::sync::atomic::Ordering::SeqCst);
+        // Only dev status + wlan0 ip + wlan0 signal = 3 forks across BOTH endpoints (vs 30+ legacy forks).
+        assert_eq!(fast_cold_forks, 3);
+
+        // Prime both keep-alive HTTP connections cleanly, then measure warm cached pair latency.
+        for _ in 0..2 {
+            let (rw, rh) = tokio::join!(
+                client.get(format!("http://{addr}/v1/wifi/status")).send(),
+                client
+                    .get(format!("http://{addr}/v1/hotspot/status"))
+                    .send(),
+            );
+            let _ = rw.unwrap().bytes().await.unwrap();
+            let _ = rh.unwrap().bytes().await.unwrap();
+        }
+        let warm_t0 = Instant::now();
+        for _ in 0..10 {
+            let (rw, rh) = tokio::join!(
+                client.get(format!("http://{addr}/v1/wifi/status")).send(),
+                client
+                    .get(format!("http://{addr}/v1/hotspot/status"))
+                    .send(),
+            );
+            let rw = rw.unwrap();
+            let rh = rh.unwrap();
+            assert_eq!(rw.status(), StatusCode::OK);
+            assert_eq!(rh.status(), StatusCode::OK);
+            let _ = rw.bytes().await.unwrap();
+            let _ = rh.bytes().await.unwrap();
+        }
+        let warm_per_pair = warm_t0.elapsed() / 10;
+        assert_eq!(
+            fast_runner.forks.load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+
+        let speedup = slow_elapsed.as_secs_f64() / warm_per_pair.as_secs_f64().max(1e-9);
+        println!(
+            "[ota-bench] legacy_uncached={:?} ({} forks) warm_cached_pair={:?} (0 forks) speedup={:.1}x",
+            slow_elapsed, slow_forks, warm_per_pair, speedup
+        );
+        let min_speedup = if cfg!(debug_assertions) { 50.0 } else { 100.0 };
+        assert!(
+            speedup >= min_speedup,
+            "expected >={min_speedup}x speedup on cached pair, got {speedup:.1}x"
+        );
         srv.abort();
     }
 }
